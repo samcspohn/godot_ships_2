@@ -39,6 +39,7 @@ var _ids := PackedInt64Array()
 var _trace := OS.has_environment("SHIPS_BOT5_TRACE")
 var _gates: Dictionary = {}
 var _data := PackedFloat32Array()
+var _aims := PackedVector2Array()
 var _frame_us := PackedInt32Array()
 ## Per frame, GD_PHASES µs: register, ships, pairs, live, inputs, tick, apply.
 var _gd_ph := PackedInt32Array()
@@ -55,6 +56,10 @@ func add_ship(ship: Ship, team_data: Dictionary) -> void:
 
 func is_v5(ship: Ship) -> bool:
 	return _slot_of.has(ship)
+
+
+func debug_of(ship: Ship) -> Dictionary:
+	return world.debug_bot(_slot_of[ship])
 
 
 ## ExposureStats mode label.
@@ -179,6 +184,7 @@ func _register(ship: Ship, cfg: Dictionary) -> void:
 		team = ship.team.team_id,
 		hull_class = int(ship.ship_class),
 		playstyle = int(cfg.get("playstyle", -1)),
+		brawler = 1.0 if _brawler(ship) else 0.0,
 		aptitude = int(cfg.get("aptitude", BotAptitude.Level.REGULAR)),
 		turning_circle_radius = kp.turning_circle_radius,
 		rudder_response_time = kp.rudder_response_time,
@@ -323,6 +329,16 @@ static func _torp_static(ship: Ship) -> Array:
 ## [range, damage per minute at half range on its own hull]; the GDScript solve, so once per scene.
 static var _sec_cache: Dictionary = {}
 
+## BotBehavior.brawler(): secondaries at half their range on a hull like ours rival the mains.
+static func _brawler(ship: Ship) -> bool:
+	var sec := _sec_static(ship)
+	if float(sec[1]) <= 0.0 or ship.artillery_controller == null:
+		return false
+	var r: float = float(sec[0]) * 0.5
+	var mains: float = SkillStance._expected(ship, ship, r, BotBehavior.guns_bear_aspect(ship)).x
+	return float(sec[1]) / 60.0 >= BotBehavior.BRAWLER_SEC_SHARE * maxf(mains, 0.0)
+
+
 static func _sec_static(ship: Ship) -> Array:
 	var sec = ship.secondary_controller
 	if not is_instance_valid(sec) or sec.sub_controllers.is_empty():
@@ -351,6 +367,7 @@ func _push_ships(now: float) -> void:
 		_static_t = now
 	_ids.resize(ships.size())
 	_data.resize(ships.size() * STRIDE)
+	_aims.resize(ships.size())
 	var i := 0
 	for s: Ship in ships:
 		if not is_instance_valid(s) or s.team == null:
@@ -401,10 +418,14 @@ func _push_ships(now: float) -> void:
 		_data[o + 43] = cp.bloom_duration if cp else 0.0
 		_data[o + 44] = 1.0 if s.concealment != null and s.concealment.bloom_value > 0.0 else 0.0
 		_data[o + 45] = s.concealment.last_fired_time if s.concealment != null else -1e9
+		var aim: Vector3 = s.artillery_controller.aim_point if s.artillery_controller != null else Vector3.INF
+		_aims[i] = Vector2(aim.x, aim.z)
 		i += 1
 	_ids.resize(i)
 	_data.resize(i * STRIDE)
+	_aims.resize(i)
 	world.set_ships(_ids, _data)
+	world.set_aims(_ids, _aims)
 
 
 ## Point-table keys and loading (PointTables), the v4 solver never involved.

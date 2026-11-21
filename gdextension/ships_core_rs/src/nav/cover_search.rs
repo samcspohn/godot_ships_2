@@ -304,6 +304,45 @@ impl VisibilityGrid {
         dist
     }
 
+    /// water_route with each step weighed by the mean of `w` at its ends (v4 route_field), out to `max_m` straight from `from`.
+    pub(crate) fn water_route_by(&self, from: Vector2, clearance: f32, max_m: f32, w: &dyn Fn(usize) -> f32) -> Vec<f32> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let mut dist = vec![f32::INFINITY; self.centres.len()];
+        let (ox, oz) = self.grid_of(from);
+        let Some(start) = self.water(ox, oz) else { return dist };
+        let mut weight = vec![f32::NAN; self.centres.len()];
+        dist[start] = 0.0;
+        let mut heap = BinaryHeap::new();
+        heap.push(Reverse((0u32, start)));
+        while let Some(Reverse((bits, k))) = heap.pop() {
+            let d = f32::from_bits(bits);
+            if d > dist[k] {
+                continue;
+            }
+            if weight[k].is_nan() {
+                weight[k] = w(k);
+            }
+            let (ix, iz) = self.grid_of(self.centres[k]);
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                let Some(n) = self.water(ix + dx, iz + dz) else { continue };
+                if self.sdf_c[n] < clearance && n != start || self.centres[n].distance_to(from) > max_m {
+                    continue;
+                }
+                if weight[n].is_nan() {
+                    weight[n] = w(n);
+                }
+                let step = self.cell * if dx != 0 && dz != 0 { std::f32::consts::SQRT_2 } else { 1.0 };
+                let nd = d + step * 0.5 * (weight[k] + weight[n]);
+                if nd < dist[n] {
+                    dist[n] = nd;
+                    heap.push(Reverse((nd.to_bits(), n)));
+                }
+            }
+        }
+        dist
+    }
+
     /// `a` timed along the water route from its forecast's origin, so a cell is judged as we would reach it.
     pub(crate) fn routed(&self, a: &CoverArgs, clearance: f32) -> CoverArgs {
         let mut a = a.clone();

@@ -53,6 +53,7 @@ var spotting_count: int = 0
 var spotting_damage: float = 0
 
 var potential_damage: float = 0
+var potential_from: Dictionary = {}
 
 const XP_SCALE: float = 1000.0
 const XP_DAMAGE: float = 5.0
@@ -93,6 +94,8 @@ func _damage_xp(victim: Ship, damage: float) -> float:
 
 func add_potential(damage: float, source: Ship) -> void:
 	potential_damage += damage
+	var src := "none" if source == null else String(Ship.ShipClass.keys()[source.ship_class])
+	potential_from[src] = float(potential_from.get(src, 0.0)) + damage
 	var tier_gap: int = source.tier - _ship.tier if source != null else 0
 	xp_potential += damage * XP_POTENTIAL / _ship.tier * pow(XP_POTENTIAL_TIER_STEP, tier_gap)
 

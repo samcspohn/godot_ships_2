@@ -8,7 +8,7 @@ pub const STEP_M: f32 = 250.0;
 const WIN_TIE: f32 = 0.05;
 /// The band runs over the ranges trading within this share of the chosen one.
 const BAND_TIE: f32 = 0.1;
-const BAND_MIN_M: f32 = 1000.0;
+pub const BAND_MIN_M: f32 = 1000.0;
 const EVEN_TRADE: f32 = 0.8;
 const AGGRESSION_TRADE: f32 = 0.5;
 const LOSE_MARGIN_M: f32 = 500.0;
@@ -17,8 +17,6 @@ const HURT_PUSH: f32 = 1.0;
 const TORP_LANE_RAD: f32 = 0.012;
 const TORP_DODGE_KEEP: f32 = 0.2;
 const TORP_COURSE_SHIFTS: f32 = 6.0;
-/// Secondaries this share of the mains at half their range make a brawler.
-const BRAWLER_SEC_SHARE: f32 = 0.75;
 pub const BRAWL_RANGE_M: f32 = 4000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,16 +67,6 @@ pub fn guns_at(f: &Fire, r: f32, aspect: f32) -> f32 {
     let sec = f.sec_at(r);
     let mains = if r <= f.gun_range() { (f.at(r, aspect) - sec).max(0.0) } else { 0.0 };
     mains + sec
-}
-
-/// Secondaries at half their range carry BRAWLER_SEC_SHARE of the mains there, on a hull lying as `f`'s does.
-pub fn brawler(f: &Fire, me: &ShipState, aspect: f32) -> bool {
-    if me.sec_range <= 0.0 || me.sec_dpm <= 0.0 {
-        return false;
-    }
-    let r = 0.5 * me.sec_range;
-    let mains = (f.at(r, aspect) - f.sec_at(r)).max(0.0);
-    me.sec_dpm >= BRAWLER_SEC_SHARE * mains
 }
 
 pub struct Side<'a> {

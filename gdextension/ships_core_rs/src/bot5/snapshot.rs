@@ -106,6 +106,11 @@ impl ShipState {
             && (self.conceal <= 0.0 || self.torp_range * TORP_ENGAGE_RATIO >= self.conceal * SPOT_SAFE * TORP_BAND_RATIO)
     }
 
+    /// v4 DDBehavior.threat_free_range: a torpedo boat fights from past its detection, inside its tubes.
+    pub fn threat_free_range(&self) -> Option<f32> {
+        self.torp_boat().then(|| (self.conceal * SPOT_SAFE).min(self.torp_range * TORP_ENGAGE_RATIO))
+    }
+
     fn from_row(id: i64, r: &[f32]) -> Self {
         ShipState {
             id,

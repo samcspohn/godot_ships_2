@@ -1498,6 +1498,7 @@ func _build_leaderboard() -> Array[Dictionary]:
 			"flood_damage": stats.flood_damage,
 			"spotting_damage": stats.spotting_damage,
 			"potential_damage": stats.potential_damage,
+			"potential_from": stats.potential_from,
 			"xp": stats.xp(),
 		}
 		entry.merge(stats.xp_breakdown())

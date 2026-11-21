@@ -42,6 +42,11 @@ const SPREAD_FULL: f32 = std::f32::consts::FRAC_PI_3;
 const REFINE: usize = 24;
 const KEEP_MARGIN: f32 = 0.1;
 const MOVE_ON_M: f32 = 1500.0;
+/// v4 FightStation move cost: per weighted metre from the last station, of its score (floored, HP share per minute);
+/// route weights per metre seen and shot, hidden with a target in reach, hidden.
+const MOVE_COST_PER_M: f32 = 0.1 / 1000.0;
+const MOVE_COST_FLOOR: f32 = 0.002 * 60.0;
+const ROUTE_W: [f32; 3] = [3.0, 0.2, 0.4];
 /// Candidates exact-checked for a shot, best first, before the scan gives up on fighting from here.
 const VERIFY: usize = 32;
 const RING_BEARINGS: usize = 36;
@@ -271,6 +276,11 @@ pub struct Threat<'a> {
     pub presumed: bool,
     /// Harm price share: 1, or v4's presumed-mode certainty weight.
     pub weight: f32,
+    /// v4 _front: its range to our nearest lit ally (INF none), and our HP over that ally's when we are the tankier (else 0).
+    pub front: f32,
+    pub front_hp: f32,
+    /// v4 _aggro: 1 while it shoots us, else one over our lit ships its guns reach, us included.
+    pub aggro: f32,
 }
 
 
@@ -312,6 +322,48 @@ pub fn exposure_w(threats: &[Threat], seen: bool, k: usize, p: Vector2, aimed: b
     }).sum()
 }
 
+const HARM_FOCUS: f32 = 0.25;
+const HARM_CROSSFIRE: f32 = 1.0;
+const CROSSFIRE_FREE: f32 = std::f32::consts::FRAC_PI_3;
+const CROSSFIRE_FULL: f32 = std::f32::consts::PI;
+const CROSSFIRE_MIN_SHARE: f32 = 0.1;
+
+/// v4 fight_search exposure_by, per minute in cell k while seen: each threat whose shells land there in full where we
+/// would be its nearest target (less what a tankier lit ally there would take), else at its aggro; grown by HARM_FOCUS
+/// per shooter past the first and by HARM_CROSSFIRE as their arc widens past CROSSFIRE_FREE.
+pub fn harm_at(threats: &[Threat], seen: bool, k: usize, p: Vector2) -> f32 {
+    if !seen {
+        return 0.0;
+    }
+    let (mut harm, mut shooters) = (0.0f32, 0.0f32);
+    let mut b: Vec<(f32, f32)> = Vec::new();
+    for t in threats {
+        let d = t.at.distance_to(p);
+        if d > t.range || !t.row.is_none_or(|r| r[k / 64].load(Relaxed) >> (k % 64) & 1 != 0) {
+            continue;
+        }
+        let dps = t.fire.mean_at(d) * t.weight;
+        if dps <= 0.0 {
+            continue;
+        }
+        let h = if d < t.front {
+            let spared = if t.front.is_finite() { t.fire.mean_at(t.front) * t.weight * t.front_hp } else { 0.0 };
+            (dps - spared).max(0.0)
+        } else {
+            t.aggro * dps
+        };
+        harm += h;
+        shooters += h / dps;
+        if h > 0.0 {
+            b.push(((t.at.x - p.x).atan2(t.at.y - p.y), h));
+        }
+    }
+    let top = b.iter().map(|x| x.1).fold(0.0f32, f32::max);
+    let mut arc: Vec<f32> = b.iter().filter(|x| x.1 >= top * CROSSFIRE_MIN_SHARE).map(|x| x.0).collect();
+    let spread = ((arc_of(&mut arc) - CROSSFIRE_FREE) / (CROSSFIRE_FULL - CROSSFIRE_FREE)).clamp(0.0, 1.0);
+    harm * (1.0 + HARM_FOCUS * (shooters - 1.0).max(0.0)) * (1.0 + HARM_CROSSFIRE * spread)
+}
+
 pub struct Req {
     pub anchor: Vector2,
     /// The hive's target: a station must have it in gun range with a shot.
@@ -335,6 +387,8 @@ pub struct Req {
     pub presumed: bool,
     /// Engaging under fire: a station only within FIRE_CONE_HALF of one of these bearings from us. Empty: no limit.
     pub fire_cones: Vec<f32>,
+    /// v4 anchor: the last station (else us) and its net; cells pay the move cost from it.
+    pub moved_from: Option<(Vector2, f32)>,
 }
 
 /// A believed enemy position at one moment.
@@ -381,6 +435,9 @@ pub struct Scan<'a> {
     /// Presumed and lost enemies and the flank centre, with our gun-matrix column there: cover's targets before any contact.
     pub aims: Vec<(Vector2, Arc<[u64]>)>,
     pub route: std::cell::OnceCell<Vec<f32>>,
+    pub moved: std::cell::OnceCell<Vec<f32>>,
+    /// Why a fighting scan found nothing, for telemetry.
+    pub why: std::cell::RefCell<Vec<&'static str>>,
     pub my: Vector2,
     pub speed: f32,
     pub conceal: f32,
@@ -537,7 +594,7 @@ impl Scan<'_> {
                     e.net = f32::NEG_INFINITY;
                     break;
                 }
-                let x = exposure_at(&self.threats[m], has(&self.seen[m][dark as usize], k), k, p) * self.k_in / self.my_hp;
+                let x = harm_at(&self.threats[m], has(&self.seen[m][dark as usize], k), k, p) * self.k_in / self.my_hp;
                 if m == 0 {
                     (e.value, e.spot, e.exposure) = (value, spot, x);
                 }
@@ -698,12 +755,27 @@ impl Scan<'_> {
     }
 
 
+    /// Weighted route metres from `from` (v4 route_field weights).
+    fn moved(&self, from: Vector2) -> &[f32] {
+        self.moved.get_or_init(|| {
+            let w = |k: usize| if has(&self.seen[0][0], k) && has(self.shot, k) { ROUTE_W[0] }
+                else if self.foes.iter().any(|f| f.at[0].col.as_ref().is_some_and(|c| has(c, k))) { ROUTE_W[1] } else { ROUTE_W[2] };
+            self.vis.water_route_by(from, self.clearance, WINDOW_M + from.distance_to(self.my), &w)
+        })
+    }
+
+    fn move_cost(&self, req: &Req, k: usize, p: Vector2) -> f32 {
+        let Some((from, held)) = req.moved_from else { return 0.0 };
+        let m = self.moved(from).get(k).copied().filter(|c| c.is_finite()).unwrap_or(from.distance_to(p) * ROUTE_W[0]);
+        MOVE_COST_PER_M * held.max(MOVE_COST_FLOOR) * m
+    }
+
     fn rank(&self, req: &Req, cells: &[(usize, u8)], here: f32, need: usize, d: &mut Diag) -> Vec<Cand> {
-        let score = |p: Vector2, net: f32, sail: bool| {
+        let score = |k: usize, p: Vector2, net: f32, sail: bool| {
             let m = if sail { self.vis.sail_route(self.my, p) } else { None };
             let t = m.unwrap_or_else(|| self.my.distance_to(p)) / self.speed.max(1.0) * self.cone_ratio(req, p).unwrap_or(1.0);
             // The sail there earns about the mean of where we are and where we go.
-            ((t * 0.5 * (here + net) + DWELL_S * net) / (t + DWELL_S), t)
+            ((t * 0.5 * (here + net) + DWELL_S * net) / (t + DWELL_S) - self.move_cost(req, k, p), t)
         };
         let mut quick: Vec<Cand> = Vec::with_capacity(cells.len());
         for &(k, kind) in cells {
@@ -711,7 +783,7 @@ impl Scan<'_> {
             d.evaluated += 1;
             let Some(e) = self.eval(k, req, need, false) else { continue };
             let p = self.vis.centres[k];
-            let (s, t) = score(p, e.net, false);
+            let (s, t) = score(k, p, e.net, false);
             quick.push(Cand { k, p, e, score: s, transit_s: t });
         }
         let keep = req.keep.and_then(|q| self.vis.cell_of(q));
@@ -722,10 +794,70 @@ impl Scan<'_> {
                 continue;
             }
             let Some(e) = self.eval(c.k, req, need, true) else { continue };
-            let (s, t) = score(c.p, e.net, true);
+            let (s, t) = score(c.k, c.p, e.net, true);
             out.push(Cand { k: c.k, p: c.p, e, score: s, transit_s: t });
         }
         out
+    }
+
+    /// Lattice cells passing each usable() gate alone ("gate_none_*" when none does), else the eval gate most cells fail.
+    fn why_empty(&self, req: &Req, cands: usize) {
+        let mut why = self.why.borrow_mut();
+        if cands > 0 {
+            why.push("empty_exact");
+            return;
+        }
+        let cells: Vec<usize> = self.feats.lattice.iter().map(|&k| k as usize).filter(|&k| self.vis.centres[k].distance_to(self.my) <= WINDOW_M + 2000.0).collect();
+        let near = |p: Vector2, f: &Foe| { let d = p.distance_to(f.at[0].at); d >= f.band.0 && d <= f.band.1 };
+        let in_cone = |p: Vector2, cs: &[f32], half: f32| {
+            let b = (p.x - self.my.x).atan2(p.y - self.my.y);
+            cs.is_empty() || cs.iter().any(|&c| wrap(b - c).abs() <= half)
+        };
+        let gates: [(&'static str, &dyn Fn(usize, Vector2) -> bool); 10] = [
+            ("gate_none_band", &|_, p| match self.foes.iter().find(|f| f.must) {
+                Some(f) => self.spots_must(p) && near(p, f),
+                None => self.foes.iter().any(|f| near(p, f)),
+            }),
+            ("gate_none_avoid", &|_, p| !req.avoid.is_some_and(|q| q.distance_to(p) < MOVE_ON_M)),
+            ("gate_none_target_reach", &|_, p| req.target.is_none() || self.foes.iter().any(|f| f.primary && p.distance_to(f.at[0].at) <= self.reach)),
+            ("gate_none_clear", &|k, _| self.vis.sdf_c[k] >= self.clearance),
+            ("gate_none_fire_cone", &|_, p| in_cone(p, &req.fire_cones, FIRE_CONE_HALF)),
+            ("gate_none_cone", &|_, p| in_cone(p, &req.cones.iter().map(|c| c.0).collect::<Vec<_>>(), CONE_HALF)),
+            ("gate_none_window", &|_, p| p.distance_to(self.my) <= WINDOW_M),
+            ("gate_none_ring", &|_, p| !self.ringed(p)),
+            ("gate_none_front", &|_, p| !self.past_front(p)),
+            ("gate_none_mates", &|_, p| self.taken.iter().all(|q| q.distance_to(p) >= MATE_SEP_M)),
+        ];
+        let usable: Vec<usize> = cells.iter().copied().filter(|&k| self.usable(k, req)).collect();
+        if usable.is_empty() {
+            let mut any = false;
+            for (name, g) in gates.iter() {
+                if !cells.iter().any(|&k| g(k, self.vis.centres[k])) {
+                    why.push(name);
+                    any = true;
+                }
+            }
+            why.push(if any { "empty_gates" } else { "empty_gates_combo" });
+            const BIND: [&str; 10] = ["bind_band", "bind_avoid", "bind_target_reach", "bind_clear", "bind_fire_cone", "bind_cone",
+                "bind_window", "bind_ring", "bind_front", "bind_mates"];
+            for (i, b) in BIND.iter().enumerate() {
+                if cells.iter().any(|&k| gates.iter().enumerate().all(|(j, (_, g))| j == i || g(k, self.vis.centres[k]))) {
+                    why.push(b);
+                }
+            }
+            return;
+        }
+        let need = MIN_IN_RANGE.min(self.foes.len()).max(1);
+        let mut fails = [0usize; 4];
+        for &k in &usable {
+            let p = self.vis.centres[k];
+            let (_, _, n_range, n_band, primary) = self.offence(k, p, 0, req, false);
+            let i = if !primary { 0 } else if n_range < 1 { 1 } else if n_band < 1 { 2 } else { 3 };
+            fails[i] += 1;
+        }
+        let names = ["eval_no_primary", "eval_none_in_range", "eval_none_in_band", "eval_crossfire_or_cover"];
+        why.push("empty_eval");
+        why.push(names[(0..4).max_by_key(|&i| fails[i]).unwrap()]);
     }
 
     /// Station by average net rate (HP share per minute) over the sail there and DWELL_S held; the top few
@@ -743,7 +875,7 @@ impl Scan<'_> {
         }
         let mut d = Diag::default();
         let here = v.cell_of(self.my).and_then(|k| self.eval(k, req, 1, true)).map_or_else(
-            || -self.risk * v.cell_of(self.my).map_or(0.0, |k| exposure_at(&self.threats[0], has(&self.seen[0][0], k), k, self.my)) * self.k_in / self.my_hp,
+            || -self.risk * v.cell_of(self.my).map_or(0.0, |k| harm_at(&self.threats[0], has(&self.seen[0][0], k), k, self.my)) * self.k_in / self.my_hp,
             |e| e.net);
         let lattice = || -> Vec<(usize, u8)> { self.feats.lattice.iter().map(|&k| (k as usize, 2u8)).filter(|&(k, _)| self.usable(k, req)).collect() };
         let needs = [MIN_IN_RANGE.min(self.foes.len()), 1];
@@ -802,6 +934,9 @@ impl Scan<'_> {
             }));
             d.us = t0.elapsed().as_micros() as u64;
             *out = d;
+        }
+        if chosen.is_none() && !req.escape && req.only.is_none() && req.hide.is_none() && !self.foes.is_empty() {
+            self.why_empty(req, n);
         }
         let fire = !req.escape && req.target.is_some();
         let mut ok = |p: Vector2| !fire || exact(p);
