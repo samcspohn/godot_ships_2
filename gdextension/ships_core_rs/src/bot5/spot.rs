@@ -166,13 +166,7 @@ impl Ask<'_> {
                     st.station = self.vis.centres[k];
                     mask = m;
                 }
-                let budget = REFINE_BUDGET_M / 2f32.powi(st.count.saturating_sub(1) as i32);
-                if let Some((k, m)) = self.walk(st.station, self.danger, false, &any, st.count + 1, budget).found {
-                    d.plus = true;
-                    st.station = self.vis.centres[k];
-                    st.count = m.count_ones();
-                    mask = m;
-                }
+                self.plus(st, &any, &mut mask, d);
             } else {
                 *st = SpotState::default();
             }
@@ -185,11 +179,23 @@ impl Ask<'_> {
                 if let Some((k, m)) = self.fresh(&inp).found {
                     *st = SpotState { station: self.vis.centres[k], count: m.count_ones() };
                     mask = m;
+                    self.plus(st, &self.inputs(|e| e.mine || e.wanted), &mut mask, d);
                     break;
                 }
             }
         }
         st.on().then_some(mask)
+    }
+
+    /// v4 _walk_station's count + 1 walk from the station.
+    fn plus(&self, st: &mut SpotState, any: &SpotInputs, mask: &mut u64, d: &mut Diag) {
+        let budget = REFINE_BUDGET_M / 2f32.powi(st.count.saturating_sub(1) as i32);
+        if let Some((k, m)) = self.walk(st.station, self.danger, false, any, st.count + 1, budget).found {
+            d.plus = true;
+            st.station = self.vis.centres[k];
+            st.count = m.count_ones();
+            *mask = m;
+        }
     }
 }
 

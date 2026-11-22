@@ -9,6 +9,12 @@ use super::cover::{self, CoverArgs};
 use super::station::{Found, Req, WINDOW_M};
 
 const HOLD_S: f64 = 20.0;
+/// SHIPS_BOT5_RESCAN_S: open-water engage stations are searched afresh this often and arriving does not end them;
+/// unset or 0 keeps HOLD_S and re-plans on arrival.
+fn rescan_s() -> Option<f64> {
+    static S: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("SHIPS_BOT5_RESCAN_S").ok().and_then(|v| v.parse::<f64>().ok()).filter(|&s| s > 0.0))
+}
 /// v4 COVER_IDLE_S: idle in cover this long, over aggression, ratchets the cap CHECKPOINT_STEP_M nearer the anchor.
 const CHECKPOINT_IDLE_S: f64 = 5.0;
 const CHECKPOINT_STEP_M: f32 = 1000.0;
@@ -600,14 +606,15 @@ pub fn resolve(m: &Member, snap: &Snapshot, belief: &Belief, committed: &[Commit
     // v4 _keep_mode STATION, checked every pass while cover is preferred.
     if let Some(p) = m.plan.filter(|p| !engage_cover(p)) {
         let blocked = blocked(m, &p, my, assign.target);
-        let arrived = p.posture == Posture::Engage && p.station.distance_to(my) < p.hold_radius;
+        let rescan = rescan_s().is_some() && p.posture == Posture::Engage && !p.cover;
+        let arrived = p.posture == Posture::Engage && !rescan && p.station.distance_to(my) < p.hold_radius;
         let moved = p.anchor.distance_to(anchor) >= ANCHOR_MOVE_M;
         let recheck = moved || p.cover && p.posture == Posture::Disengage || prefer && p.posture == Posture::Engage && !p.kite;
         let fine = p.posture == posture && !blocked && (!recheck || still_good(&p, scan)) && !lost_shot(&p, shot) && !off_cone(&p) && (p.posture != Posture::Engage || p.kite == kite.is_some())
             && !went_dark(&p)
             && (p.shot || p.posture != Posture::Engage || shot_target.is_none());
         // A disengage cover still hidden is kept: searched again from a turned bow, it flips to the other end.
-        let again = fine && (now >= p.hold_until || arrived) && (posture == Posture::Engage || p.cover && posture == Posture::Disengage)
+        let again = fine && !rescan && (now >= p.hold_until || arrived) && (posture == Posture::Engage || p.cover && posture == Posture::Disengage)
             && still_good(&p, scan);
         if fine && ((now < p.hold_until && !arrived) || again) {
             assign.source = (p.posture == Posture::Engage).then_some(if p.cover { "src_held_cover" } else { "src_held" });
@@ -632,7 +639,7 @@ pub fn resolve(m: &Member, snap: &Snapshot, belief: &Belief, committed: &[Commit
         Some(p) if went_dark(&p) => "went_dark",
         Some(p) if p.posture == Posture::Engage && !p.cover && p.kite != kite.is_some() => "kite_end",
         Some(p) if p.posture == Posture::Engage && !p.shot && shot_target.is_some() => "unshot",
-        Some(p) if p.station.distance_to(my) < p.hold_radius => "arrived",
+        Some(p) if p.station.distance_to(my) < p.hold_radius && (rescan_s().is_none() || p.posture != Posture::Engage || p.cover) => "arrived",
         Some(p) if now < p.hold_until => if prefer { "station_not_ok" } else { "no_shot" },
         Some(_) => "expired",
     };
@@ -654,12 +661,12 @@ pub fn resolve(m: &Member, snap: &Snapshot, belief: &Belief, committed: &[Commit
             let keep = prev.filter(|_| matches!(reason, "expired" | "anchor_moved")).map(|p| p.station);
             let avoid = prev.filter(|_| matches!(reason, "arrived" | "blocked")).map(|p| p.station);
             let station_plan = |f: &Found| Plan { posture, station: f.station, anchor, heading: broadside(my, anchor, me.heading()),
-                heading_weight: 0.0, hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + HOLD_S, serial: 0,
+                heading_weight: 0.0, hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + rescan_s().unwrap_or(HOLD_S), serial: 0,
                 shot: f.shot, score: f.net, dark: f.dark, anchor_id: picked.and_then(|c| c.0), kite: false, cover: false, deep: false };
             if let Some(a) = kite {
                 assign.source = Some("src_kite");
                 return (Some(Plan { posture, station: kite_leg(a), anchor, heading: broadside(my, anchor, me.heading()),
-                    heading_weight: 0.0, hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + HOLD_S, serial: 0, shot: true, score: 0.0,
+                    heading_weight: 0.0, hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + rescan_s().unwrap_or(HOLD_S), serial: 0, shot: true, score: 0.0,
                     dark: false, anchor_id: picked.and_then(|c| c.0), kite: true, cover: false, deep: false }), assign, Some(reason));
             }
             // Open water, unless one was too exposed within SHELTER_S and threat has not fallen.
@@ -708,18 +715,17 @@ pub fn resolve(m: &Member, snap: &Snapshot, belief: &Belief, committed: &[Commit
             if picked.and_then(|c| c.0).is_some() {
                 if let Some(p) = prev.filter(|p| p.shot && !p.kite && !lost_shot(p, shot)) {
                     assign.source = Some("src_no_shot_station");
-                    return (Some(Plan { hold_until: now + HOLD_S, ..p }), assign, Some("no_shot_station"));
+                    return (Some(Plan { hold_until: now + rescan_s().unwrap_or(HOLD_S), ..p }), assign, Some("no_shot_station"));
                 }
             }
             // v4 _close_in: the presumed enemy's station, else _advance up to a window toward the anchor.
             let presumed = belief.presumed_end(my).and_then(|q| scan(&Req { anchor: q, target: None, presumed: true, ..req(None, None, None) }));
-            assign.source = Some(if presumed.is_some() { "src_presumed" } else if picked.and_then(|c| c.0).is_some() { "src_advance_target" } else { "src_advance" });
+            assign.source = Some(if presumed.is_some() { "src_presumed" } else if picked.and_then(|c| c.0).is_some() { "src_sit_target" } else { "src_sit" });
             match presumed {
                 Some(f) => station_plan(&f),
                 None => {
-                    let band = anchor + dir_or(my - anchor, Vector2::new(0.0, 1.0)) * ((lo + hi) * 0.5);
-                    Plan { posture, station: my + (band - my).limit_length(Some(WINDOW_M)), anchor, heading: broadside(my, anchor, me.heading()),
-                        heading_weight: 0.0, hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + HOLD_S, serial: 0,
+                    Plan { posture, station: my, anchor, heading: broadside(my, anchor, me.heading()),
+                        heading_weight: 0.0, hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + rescan_s().unwrap_or(HOLD_S), serial: 0,
                         shot: false, score: 0.0, dark: false, anchor_id: picked.and_then(|c| c.0), kite: false, cover: false, deep: false }
                 }
             }
