@@ -1703,6 +1703,14 @@ impl World {
             if let Some(k) = assign.source {
                 self.tel.count(k);
             }
+            if let Some(k) = assign.moved_fail {
+                self.tel.count(match k {
+                    "kept" => "moved_kept", "posture" => "moved_posture", "blocked" => "moved_blocked", "hidden_lost" => "moved_hidden_lost",
+                    "unscored" => "moved_unscored", "negative" => "moved_negative", "weaker" => "moved_weaker", "dark_changed" => "moved_dark_changed",
+                    "lost_shot" => "moved_lost_shot", "off_cone" => "moved_off_cone", "kite" => "moved_kite", "went_dark" => "moved_went_dark",
+                    _ => "moved_unshot",
+                });
+            }
             for (k, on) in [("spot_pass", m.spot_dd), ("spot_held", spot_d.held), ("spot_snapped", spot_d.snapped), ("spot_plus", spot_d.plus), ("spot_fresh", spot_d.fresh)] {
                 if on {
                     self.tel.count(k);

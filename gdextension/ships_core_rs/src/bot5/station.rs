@@ -389,6 +389,8 @@ pub struct Req {
     pub fire_cones: Vec<f32>,
     /// v4 anchor: the last station (else us) and its net; cells pay the move cost from it.
     pub moved_from: Option<(Vector2, f32)>,
+    /// Held-station re-check after the anchor moved: any foe in range will do, no band.
+    pub loose: bool,
 }
 
 /// A believed enemy position at one moment.
@@ -590,7 +592,7 @@ impl Scan<'_> {
             let mut worst_x = 0.0f32;
             for m in 0..1 + full as usize {
                 let (value, spot, n_range, n_band, primary) = self.offence(k, p, m, req, dark);
-                if m == 0 && !(if dark { spot > 0.0 } else { primary && n_range >= need && n_band >= 1 }) {
+                if m == 0 && !(if dark { spot > 0.0 } else { primary && n_range >= need && (req.loose || n_band >= 1) }) {
                     e.net = f32::NEG_INFINITY;
                     break;
                 }
