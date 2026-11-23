@@ -257,6 +257,9 @@ pub struct Danger {
     pub spotting: bool,
     /// Exposure (HP share per minute) a station may carry and still score under REENGAGE_THREAT.
     pub safe_x: f32,
+    /// Telemetry: threat and ttd with lost contacts priced whether or not they shoot us.
+    pub lost_threat: f32,
+    pub lost_ttd: f32,
 }
 
 impl Danger {

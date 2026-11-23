@@ -542,7 +542,7 @@ fn threats_of<'a>(field: &'a TeamField, bot: &Bot, snap: &'a Snapshot, curves: &
         let row = matrices.get(&s.id).and_then(|m| m.row(s.cell));
         out.push(Threat { at: s.at, range: f.ship.gun_range, row, fire: f, aim: 1.0, ring: 0.0, spread: s.spread, certainty: s.certainty,
             seen: s.seen, presumed: s.presumed, weight: 1.0,
-            front: f32::INFINITY, front_hp: 0.0, aggro: 1.0 });
+            front: f32::INFINITY, front_hp: 0.0, aggro: 1.0, focus: None });
     }
     out
 }
@@ -1188,6 +1188,42 @@ impl World {
     }
 
     /// Per enemy in the field, the band v4's trade holds bot `i` to, and whether its secondaries win it up close.
+    /// Per believed enemy not shooting us: the farm value of the ally it last hit, else of the best seen ally in its
+    /// reach, as a mean_at level on us (INFINITY: we never outbid it); None when we would be its only target.
+    fn focus_of(&self, i: usize, team: i32, now: f64) -> HashMap<i64, Option<f32>> {
+        let b = &self.bots[i];
+        let mut out = HashMap::new();
+        let Some(me) = self.snap.get(b.ship_id) else { return out };
+        let cap_us = (me.hp_frac * me.hp_max).max(1.0) * station::FARM_CAP_PER_MIN;
+        let field = &self.teams[&team].field;
+        let mates: Vec<&Bot> = self.bots.iter().filter(|o| o.team == team && o.ship_id != me.id).collect();
+        for (list, id, now_i, _) in believed(field) {
+            let Some(e) = self.snap.get(id).filter(|e| e.alive) else { continue };
+            let s = e.reload as f64 * ON_US_RELOADS;
+            if b.reads.on_us(id, now, s) {
+                continue;
+            }
+            let at = list[now_i].at;
+            let value = |o: &Bot| {
+                let a = self.snap.get(o.ship_id).filter(|a| a.alive)?;
+                let f = fire_of(&self.snap, &self.curves, id, a.id, o.threats.get(&id))?;
+                Some(station::farm(&f, a.p2().distance_to(at), (a.hp_frac * a.hp_max).max(1.0)))
+            };
+            let hit = mates.iter().filter(|o| o.reads.on_us(id, now, s))
+                .max_by(|a, b| a.reads.last_land(id).unwrap_or(0.0).total_cmp(&b.reads.last_land(id).unwrap_or(0.0)));
+            let v = match hit {
+                Some(o) => {
+                    let Some(v) = value(o) else { continue };
+                    Some(v)
+                }
+                None => mates.iter().filter(|o| self.snap.get(o.ship_id).is_some_and(|a| a.alive && a.seen && a.p2().distance_to(at) <= e.gun_range))
+                    .filter_map(|o| value(o)).reduce(f32::max),
+            };
+            out.insert(id, v.map(|v| if v >= cap_us { f32::INFINITY } else { v }));
+        }
+        out
+    }
+
     fn aggression(&self, i: usize) -> f32 {
         self.bots[i].style.style().aggression
     }
@@ -1304,7 +1340,8 @@ impl World {
                 FlankView { ids, centre }
             });
             let mut holds = self.holds(i, team, me);
-            let (mut danger, dtel) = self.danger(i, team, &p.spot, &holds, now);
+            let focus = self.focus_of(i, team, now);
+            let (mut danger, dtel) = self.danger(i, team, &p.spot, &holds, &focus, now);
             let engage_r = smoothed_engagement_range(&mut self.bots[i], me, engagement_range(me, danger.threat), now);
             for w in dtel {
                 self.tel.count(w);
@@ -1454,6 +1491,7 @@ impl World {
                     if busy.contains(&t.fire.ship.id) {
                         (t.aggro, t.front, t.front_hp) = (ENGAGED_AGGRO, f32::INFINITY, 0.0);
                     }
+                    t.focus = focus.get(&t.fire.ship.id).copied().flatten();
                     t.ring = holds.get(&t.fire.ship.id).map_or(0.0, |h| (h.ring - t.spread).max(0.0));
                     if req.presumed && !t.seen {
                         t.weight = presumed_weight(t.certainty);
@@ -1710,6 +1748,51 @@ impl World {
                     "lost_shot" => "moved_lost_shot", "off_cone" => "moved_off_cone", "kite" => "moved_kite", "went_dark" => "moved_went_dark",
                     _ => "moved_unshot",
                 });
+            }
+            if m.me.class == HullClass::Bb {
+                let d = &m.danger;
+                let my = m.me.p2();
+                let near = |q: Vector2| snap.enemies_of(team).filter(|e| e.alive && e.threatens()).map(|e| e.p2().distance_to(q)).fold(f32::INFINITY, f32::min);
+                let toward = |st: Vector2| near(st) < near(my) - 1000.0;
+                let would_hold = d.lost_threat > hive::REENGAGE_THREAT || d.ttw.is_some_and(|w| d.lost_ttd < w * hive::STAY_MARGIN);
+                let hid = d.lost_threat - d.threat > 0.1;
+                let mut c: Vec<&'static str> = vec!["bb_pass"];
+                if hid {
+                    c.push("bb_lost_hidden");
+                }
+                if engagement_range(m.me, d.threat) < engagement_range(m.me, d.lost_threat) - 1000.0 {
+                    c.push("bb_engr_short_lost");
+                }
+                let was_dis = m.plan.is_some_and(|p| p.posture == Posture::Disengage);
+                if let Some(p) = plan {
+                    if was_dis && p.posture != Posture::Disengage {
+                        c.push(if !m.me.seen { "bb_dis_exit_dark" } else { "bb_dis_exit_calm" });
+                        if would_hold {
+                            c.push(if !m.me.seen { "bb_dis_exit_dark_would_hold" } else { "bb_dis_exit_calm_would_hold" });
+                        }
+                        if toward(p.station) {
+                            c.push("bb_dis_exit_toward");
+                            if would_hold {
+                                c.push("bb_dis_exit_toward_would_hold");
+                            }
+                        }
+                    }
+                    if reason.is_some() && p.posture == Posture::Engage {
+                        c.push("bb_engage_replan");
+                        if toward(p.station) {
+                            c.push("bb_engage_toward");
+                            if hid {
+                                c.push("bb_engage_toward_lost");
+                            }
+                            if snap.enemies_of(team).any(|e| busy.contains(&e.id) && e.p2().distance_to(my) <= e.gun_range) {
+                                c.push("bb_engage_toward_busy");
+                            }
+                        }
+                    }
+                }
+                for k in c {
+                    self.tel.count(k);
+                }
             }
             for (k, on) in [("spot_pass", m.spot_dd), ("spot_held", spot_d.held), ("spot_snapped", spot_d.snapped), ("spot_plus", spot_d.plus), ("spot_fresh", spot_d.fresh)] {
                 if on {
@@ -2011,7 +2094,8 @@ impl World {
 
     /// v4's threat on bot i: each enemy whose shells land on us while we are seen (firing), at our aspect to it, now or
     /// FORECAST_S ahead, times the share of its aim we draw against lit allies in its range (nearer pulls harder).
-    fn danger(&self, i: usize, team: i32, spot: &HashMap<i64, SpotNeed>, holds: &HashMap<i64, Hold>, now: f64) -> (Danger, Vec<&'static str>) {
+    fn danger(&self, i: usize, team: i32, spot: &HashMap<i64, SpotNeed>, holds: &HashMap<i64, Hold>,
+            focus: &HashMap<i64, Option<f32>>, now: f64) -> (Danger, Vec<&'static str>) {
         let b = &self.bots[i];
         let (Some(me), Some(vis)) = (self.snap.get(b.ship_id), &self.vis) else { return Default::default() };
         let vis = vis.bind();
@@ -2029,11 +2113,13 @@ impl World {
         let ahead_t = threats_of(field, b, &self.snap, &self.curves, &self.matrices, &mut tel, true);
         let lands = |t: &Threat| t.row.is_none_or(|r| r[k / 64].load(std::sync::atomic::Ordering::Relaxed) >> (k % 64) & 1 != 0);
         let aim = |at: Vector2, range: f32| aim_share(&self.snap, team, me, at, range);
-        // v4 _threat_from: an unseen identified ship counts only while shooting at us, no nearer than it could hide.
+        // v4 _threat_from, plus: an unseen identified ship counts where we would outbid its focus.
+        let drawn = |t: &Threat| focus.get(&t.fire.ship.id)
+            .is_some_and(|v| v.is_none_or(|v| t.fire.mean_at(t.at.distance_to(my).max(t.fire.ship.conceal)) > v));
         let share = |t: &Threat| {
             let e = t.fire.ship;
             let (w, floor) = if t.seen { (1.0, 0.0) } else if t.presumed { (UNKNOWN_CERTAINTY, 0.0) }
-                else if b.reads.on_us(e.id, now, e.reload as f64 * ON_US_RELOADS) {
+                else if b.reads.on_us(e.id, now, e.reload as f64 * ON_US_RELOADS) || drawn(t) {
                     (LKP_CERTAINTY.0 + (LKP_CERTAINTY.1 - LKP_CERTAINTY.0) * t.certainty, e.conceal)
                 } else { (0.0, 0.0) };
             let d = t.at.distance_to(my).max(floor);
@@ -2045,22 +2131,36 @@ impl World {
         };
         let rate: f32 = now_t.iter().zip(&ahead_t).map(|(a, f)| share(a).max(share(f))).sum();
         let threat = 1.0 - (-horizon * rate).exp();
+        let share_lost = |t: &Threat| {
+            if t.seen || t.presumed {
+                return share(t);
+            }
+            let d = t.at.distance_to(my).max(t.fire.ship.conceal);
+            if !seen || d > t.range || !lands(t) {
+                return 0.0;
+            }
+            let aspect = stance::wrap(stance::bearing(my, t.at) - me.heading()).abs().to_degrees();
+            (LKP_CERTAINTY.0 + (LKP_CERTAINTY.1 - LKP_CERTAINTY.0) * t.certainty) * t.fire.at(d, aspect) * k_in / hp / 60.0 * aim(t.at, t.range)
+        };
+        let lost_rate: f32 = now_t.iter().zip(&ahead_t).map(|(a, f)| share_lost(a).max(share_lost(f))).sum();
         let ttd = if rate > 0.0 { 1.0 / rate } else { f32::INFINITY };
         let kill = |t: &ShipState, d: f32| fire_of(&self.snap, &self.curves, me.id, t.id, b.gun.pairs.get(&t.id).map(|q| &q.keys)).map(|f| {
             f.mean_at(d) * *self.calib_out.get(&format!("{:?}>{:?}", me.class, t.class)).unwrap_or(&1.0) / (t.hp_frac * t.hp_max).max(1.0) / 60.0
         });
         let tgt = b.assign.target.and_then(|id| self.snap.get(id)).filter(|t| t.alive);
-        // v4 time_to_win: the target, else the quickest of the rest, each from the trade's range on it.
-        let beat = |t: &ShipState| {
-            let want = holds.get(&t.id)?.trade.range;
-            let r = kill(t, want).filter(|&r| r > 0.0)?;
-            let close = (my.distance_to(t.p2()) - me.gun_range.max(want)).max(0.0);
-            Some(close / me.max_speed.max(1.0) + 1.0 / r)
-        };
-        let ttw = match tgt {
-            Some(t) => beat(t),
-            None => holds.keys().filter_map(|id| self.snap.get(*id).filter(|t| t.alive)).filter_map(|t| beat(t)).min_by(f32::total_cmp),
-        };
+        // Every enemy in ttd, killed one after another: the nearest close, then each kill time in turn.
+        let mut shooters: Vec<i64> = now_t.iter().zip(&ahead_t).filter(|(a, f)| share(a) > 0.0 || share(f) > 0.0).map(|(a, _)| a.fire.ship.id).collect();
+        shooters.sort_unstable();
+        shooters.dedup();
+        let mut close = f32::INFINITY;
+        let mut kills = 0.0f32;
+        for t in shooters.iter().filter_map(|id| self.snap.get(*id).filter(|t| t.alive)) {
+            let Some(want) = holds.get(&t.id).map(|h| h.trade.range) else { tel.push("ttw_shooter_no_hold"); continue };
+            let Some(r) = kill(t, want).filter(|&r| r > 0.0) else { tel.push("ttw_shooter_no_kill"); continue };
+            close = close.min((my.distance_to(t.p2()) - me.gun_range.max(want)).max(0.0));
+            kills += 1.0 / r;
+        }
+        let ttw = (kills > 0.0).then(|| close / me.max_speed.max(1.0) + kills);
         // v4 torpedo_rate on top of the guns, from where we sit; tubes only on the target they would be launched at.
         let ttw_hold = tgt.and_then(|t| {
             let d = my.distance_to(t.p2());
@@ -2079,7 +2179,8 @@ impl World {
         });
         let target_lit_by_other = tgt.and_then(|t| spot.get(&t.id)).is_some_and(|n| n.lit_by.iter().any(|&l| l != me.id));
         let d = Danger { threat, ttd, ttw, ttw_hold, target_lit_by_other, cover_first: false, spotting: false,
-            safe_x: -(1.0 - hive::REENGAGE_THREAT).ln() / horizon.max(1.0) * 60.0 };
+            safe_x: -(1.0 - hive::REENGAGE_THREAT).ln() / horizon.max(1.0) * 60.0,
+            lost_threat: 1.0 - (-horizon * lost_rate).exp(), lost_ttd: if lost_rate > 0.0 { 1.0 / lost_rate } else { f32::INFINITY } };
         let alone_spotting = tgt.and_then(|t| spot.get(&t.id)).is_some_and(|n| !n.lit_by.is_empty() && n.lit_by.iter().all(|&l| l == me.id));
         let out_traded = now_t.iter().any(|t| {
             let dist = t.at.distance_to(my);

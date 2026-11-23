@@ -35,6 +35,10 @@ impl ShellReads {
         due.max(0.0) as f32
     }
 
+    pub fn last_land(&self, shooter: i64) -> Option<f64> {
+        self.by.get(&shooter).map(|x| x.last_land)
+    }
+
     /// Its shells landed on us within `s` seconds.
     pub fn on_us(&self, shooter: i64, now: f64, s: f64) -> bool {
         self.by.get(&shooter).is_some_and(|x| now - x.last_land <= s)

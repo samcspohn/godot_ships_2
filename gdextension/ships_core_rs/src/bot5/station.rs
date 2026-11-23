@@ -281,6 +281,16 @@ pub struct Threat<'a> {
     pub front_hp: f32,
     /// v4 _aggro: 1 while it shoots us, else one over our lit ships its guns reach, us included.
     pub aggro: f32,
+    /// Not on us: its farm value on the ally it would keep shooting; we draw its fire full where our mean_at beats it.
+    pub focus: Option<f32>,
+}
+
+/// v4 FARM_HP_S as a per-minute cap: a target is worth at most its HP over 30 s.
+pub const FARM_CAP_PER_MIN: f32 = 2.0;
+
+/// v4 farm_value of a target on its mean curve.
+pub fn farm(fire: &Fire, d: f32, hp: f32) -> f32 {
+    fire.mean_at(d).min(hp * FARM_CAP_PER_MIN)
 }
 
 
@@ -346,7 +356,9 @@ pub fn harm_at(threats: &[Threat], seen: bool, k: usize, p: Vector2) -> f32 {
         if dps <= 0.0 {
             continue;
         }
-        let h = if d < t.front {
+        let h = if let Some(v) = t.focus {
+            if t.fire.mean_at(d) > v { dps } else { t.aggro * dps }
+        } else if d < t.front {
             let spared = if t.front.is_finite() { t.fire.mean_at(t.front) * t.weight * t.front_hp } else { 0.0 };
             (dps - spared).max(0.0)
         } else {
