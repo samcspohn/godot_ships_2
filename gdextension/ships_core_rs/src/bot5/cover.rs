@@ -128,7 +128,7 @@ impl Scan<'_> {
         }
         let c = self.vis.centres[k];
         let mut dark = true;
-        for s in self.field.sources.iter().chain(&self.field.ghosts) {
+        for s in self.field.sources.iter() {
             let r = s.at.distance_to(c);
             if a.allow_dark && r >= self.conceal.max(s.at.distance_to(self.my) + DARK_MARGIN_M) {
                 continue;
@@ -207,7 +207,7 @@ impl Scan<'_> {
     fn mesh_hidden(&self, a: &CoverArgs, q: Vector2) -> bool {
         let Some(isl) = self.island else { return false };
         let r = if a.offense { self.reach.max(self.conceal) } else { self.conceal };
-        self.field.sources.iter().chain(&self.field.ghosts).all(|s| s.at.distance_to(q) > r || !isl.los(s.at, q))
+        self.field.sources.iter().all(|s| s.at.distance_to(q) > r || !isl.los(s.at, q))
     }
 
     /// v4 cover_ok_at: safe, and (offense) a target in reach from `p`.

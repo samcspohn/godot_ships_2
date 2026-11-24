@@ -5,10 +5,8 @@ use std::sync::Arc;
 use crate::nav::gun_matrix::GunMatrix;
 use crate::nav::visibility::VisibilityGrid;
 
-use super::belief::{certainty, radius, spread, Belief, FORGET_S};
-use super::snapshot::Snapshot;
+use super::enemies::{EnemyService, Know};
 
-pub const FORECAST_S: f32 = 60.0;
 const FORECAST_MIN_M: f32 = 300.0;
 /// Just past an enemy's range is not shelter: it closes.
 const SHIELD_EDGE_M: f32 = 2000.0;
@@ -76,98 +74,61 @@ pub fn has(bits: &[u64], k: usize) -> bool {
     bits[k / 64] >> (k % 64) & 1 != 0
 }
 
-/// One believed enemy position: now, or where a seen ship's course takes it.
+/// One believed enemy position: now, or FORECAST_S on.
 pub struct Source {
     pub id: i64,
     pub at: Vector2,
     pub cell: usize,
-    /// FORECAST_S ahead along its course.
     pub ahead: bool,
     range: f32,
     pub force: f32,
     matrix: Option<Arc<GunMatrix>>,
-    /// Never seen: a spawn-march guess.
+    pub know: Know,
+    pub seen: bool,
     pub presumed: bool,
-    /// v4 guess_spread and certainty; 0 and 1 while seen.
     pub spread: f32,
     pub certainty: f32,
-    pub seen: bool,
+    /// The service's price share on its value and fire.
+    pub weight: f32,
 }
 
-/// A team's picture of enemy sight and fire over the VisibilityGrid's water cells, from belief only.
+/// A team's picture of enemy sight and fire over the VisibilityGrid's water cells, every enemy placed by the service.
 #[derive(Default)]
 pub struct TeamField {
     pub sources: Vec<Source>,
-    /// Never-seen enemies where presumed and contacts lost past FORGET_S: they see and shoot, but are no one's target.
-    pub ghosts: Vec<Source>,
     /// Some enemy's shells land here.
     pub shot: Vec<u64>,
     pub missing_rows: u32,
 }
 
 impl TeamField {
-    pub(crate) fn build(&mut self, lay: &Layout, vis: &VisibilityGrid, belief: &Belief, snap: &Snapshot, now: f64,
+    pub(crate) fn build(&mut self, lay: &Layout, vis: &VisibilityGrid, en: &EnemyService,
             matrix: &mut dyn FnMut(i64) -> Option<Arc<GunMatrix>>) {
         self.sources.clear();
-        self.ghosts.clear();
-        let age = (now - belief.start) as f32;
-        for (id, at, ahead) in belief.presumed_now_ahead(FORECAST_S) {
-            let Some(s) = snap.get(id) else { continue };
-            let m = matrix(id);
-            let r = radius(age, s.max_speed);
-            let fc = (ahead.distance_to(at) > FORECAST_MIN_M).then_some(ahead);
-            for (p, later) in std::iter::once((at, false)).chain(fc.map(|f| (f, true))) {
-                if let Some(cell) = vis.cell_of(p) {
-                    self.ghosts.push(Source { id, at: p, cell, ahead: later, range: s.gun_range, force: s.force_spot, matrix: m.clone(),
-                        presumed: true, spread: spread(r), certainty: certainty(r), seen: false });
-                }
-            }
-        }
-        for (&id, c) in &belief.contacts {
-            if !c.seen_now && now - c.last_seen > FORGET_S {
-                if let Some(s) = snap.get(id).filter(|s| s.alive) {
-                    let at = belief.lost_at(c, s.max_speed, now);
-                    let r = radius((now - c.last_seen) as f32, s.max_speed);
-                    if let Some(cell) = vis.cell_of(at) {
-                        self.ghosts.push(Source { id, at, cell, ahead: false, range: s.gun_range, force: s.force_spot, matrix: matrix(id),
-                            presumed: false, spread: spread(r), certainty: certainty(r), seen: false });
-                    }
-                }
-            }
-        }
         self.missing_rows = 0;
-        for (&id, c) in &belief.contacts {
-            let Some(s) = snap.get(id).filter(|s| s.alive) else { continue };
-            if now - c.last_seen > FORGET_S {
-                continue;
-            }
-            let ahead = c.last_pos + Vector2::new(s.vel.x, s.vel.z) * FORECAST_S;
-            let fc = (c.seen_now && ahead.distance_to(c.last_pos) > FORECAST_MIN_M).then_some(ahead);
-            let m = matrix(id);
-            let (sp, ce) = if c.seen_now { (0.0, 1.0) } else {
-                let r = radius((now - c.last_seen) as f32, s.max_speed);
-                (spread(r), certainty(r))
-            };
-            for (at, ahead) in std::iter::once((c.last_pos, false)).chain(fc.map(|f| (f, true))) {
+        for t in en.tracks() {
+            let s = &t.ship;
+            let m = matrix(s.id);
+            let fc = (t.ahead.distance_to(t.pos()) > FORECAST_MIN_M).then_some(t.ahead);
+            for (at, ahead) in std::iter::once((t.pos(), false)).chain(fc.map(|f| (f, true))) {
                 let Some(cell) = vis.cell_of(at) else { continue };
-                self.sources.push(Source { id, at, cell, ahead, range: s.gun_range, force: s.force_spot, matrix: m.clone(),
-                    presumed: false, spread: sp, certainty: ce, seen: c.seen_now });
+                self.sources.push(Source { id: s.id, at, cell, ahead, range: s.gun_range, force: s.force_spot, matrix: m.clone(), know: t.know,
+                    seen: t.seen(), presumed: t.know == Know::Never, spread: t.spread, certainty: t.certainty, weight: t.weight() });
             }
         }
         self.shot.clear();
         self.shot.resize(lay.words, 0);
-        for (i, s) in self.sources.iter().chain(&self.ghosts).enumerate() {
+        for s in &self.sources {
             let row: Option<&[AtomicU64]> = s.matrix.as_ref().and_then(|m| m.row(s.cell));
-            if row.is_none() && i < self.sources.len() {
+            if row.is_none() {
                 self.missing_rows += 1;
             }
             let shot = &mut self.shot;
-            // A presumed enemy's guns are unknown: it hits what it sees.
+            // An unseen enemy's row may be unbuilt: it hits what it sees.
             let los = &vis.bits[s.cell * vis.stride..(s.cell + 1) * vis.stride];
-            let ghost = i >= self.sources.len();
             lay.spans(s.at, s.range, |a, b| match row {
                 Some(r) => or_span(shot, a, b, |w| r[w].load(Relaxed)),
-                None if ghost => or_span(shot, a, b, |w| los[w]),
+                None if !s.seen => or_span(shot, a, b, |w| los[w]),
                 None => or_span(shot, a, b, |_| !0),
             });
         }
@@ -176,7 +137,7 @@ impl TeamField {
     /// Seen or not, no enemy's shells land here and none sits just out of range of it.
     pub fn shielded(&self, vis: &VisibilityGrid, k: usize) -> bool {
         let c = vis.centres[k];
-        !has(&self.shot, k) && self.sources.iter().chain(&self.ghosts).all(|s| { let d = s.at.distance_to(c); d < s.range || d >= s.range + SHIELD_EDGE_M })
+        !has(&self.shot, k) && self.sources.iter().all(|s| { let d = s.at.distance_to(c); d < s.range || d >= s.range + SHIELD_EDGE_M })
     }
 
     /// Cells some enemy would detect a ship of detection radius `radius` in: its eyes need line of sight, radar and hydro do not.
@@ -186,7 +147,7 @@ impl TeamField {
 
     pub fn seen_by(&self, lay: &Layout, vis: &VisibilityGrid, radius: f32, by: impl Fn(&Source) -> bool) -> Vec<u64> {
         let mut out = vec![0u64; lay.words];
-        for s in self.sources.iter().chain(&self.ghosts).filter(|s| by(s)) {
+        for s in self.sources.iter().filter(|s| by(s)) {
             let los = &vis.bits[s.cell * vis.stride..(s.cell + 1) * vis.stride];
             lay.spans(s.at, radius, |a, b| or_span(&mut out, a, b, |w| los[w]));
             lay.spans(s.at, s.force, |a, b| or_span(&mut out, a, b, |_| !0));
@@ -194,16 +155,19 @@ impl TeamField {
         out
     }
 
-    /// seen_at counting ghosts too.
+    /// seen_at counting never-seen enemies too.
     pub fn seen_at_all(&self, vis: &VisibilityGrid, k: usize, radius: f32) -> bool {
-        let c = vis.centres[k];
-        self.seen_at(vis, k, radius) || self.ghosts.iter().any(|s| s.at.distance_to(c) <= radius && vis.visible_idx(s.cell, k))
+        self.sees(vis, k, radius, |_| true)
     }
 
-    /// One cell of `seen`.
+    /// One cell of `seen`, by enemies the team has identified.
     pub fn seen_at(&self, vis: &VisibilityGrid, k: usize, radius: f32) -> bool {
+        self.sees(vis, k, radius, |s| !s.presumed)
+    }
+
+    fn sees(&self, vis: &VisibilityGrid, k: usize, radius: f32, by: impl Fn(&Source) -> bool) -> bool {
         let c = vis.centres[k];
-        self.sources.iter().any(|s| { let d = s.at.distance_to(c); d <= s.force || d <= radius && vis.visible_idx(s.cell, k) })
+        self.sources.iter().filter(|s| by(s)).any(|s| { let d = s.at.distance_to(c); d <= s.force || d <= radius && vis.visible_idx(s.cell, k) })
     }
 
 }

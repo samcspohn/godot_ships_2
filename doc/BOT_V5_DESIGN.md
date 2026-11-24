@@ -170,8 +170,8 @@ Smoke (3v3 seed 1, v5 team 1): v5 Shimakaze fired 15 torps (0 hits) vs v4 55 (3 
 
 `bot5/flank.rs`. Replaces v4's priority-as-flank-keeper. The hive only decides which enemy group each bot answers for; stations stay per-bot.
 
-- Belief (`belief.rs`): presumed contacts. One per enemy spawn slot, marching down the spawn-to-mid lane at EnemyPresumption's advance speed, stopping 6 km short of the middle or at land. The first sighting of an enemy retires the nearest. Water within 8 km of our ships pushes them out and stops their march.
-- Groups: 1D k-means across the front (axis = own spawn → enemy spawn) over every live identified contact at its last known position (any age) plus presumed contacts. Starting k = 3 for 9+ enemies, 2 for 3+, else 1. Centres persist between passes, so flank ids are stable. A flank dies only when its ships sink.
+- Enemies come from the enemy service (see below).
+- Groups: 1D k-means across the front (axis = own spawn → enemy spawn) over every enemy track at its believed position. Starting k = 3 for 9+ enemies, 2 for 3+, else 1. Centres persist between passes, so flank ids are stable. A flank dies only when its ships sink.
 - Merge and split, at most one per pass, 4 groups max:
   - neighbours whose centres are within 4 km across the front for 10 s merge; a dead group merges at once;
   - a group whose members leave a gap over 7 km across the front for 10 s, with at least one full-HP ship each side, splits at the gap.
@@ -181,12 +181,28 @@ Smoke (3v3 seed 1, v5 team 1): v5 Shimakaze fired 15 torps (0 hits) vs v4 55 (3 
 - Changes: collapse (flank dead → nearest live; seam with one side dead → the other) for all aptitudes. Pressure = enemy / own. Rebalance: the most pressed flank ≥ 1.5 and ≥ 2x the calmest; a level 2+ bot from the calmest moves, if that leaves its flank calmer than the target. A live flank nobody holds pulls from level 1+. One move per 30 s per team, 60 s role hold.
 - Counters: `flank_assign`, `flank_merge`, `flank_split`, `seam_fill`, `flank_join`, `flank_collapse`, `seam_collapse`, `flank_rebalance`, `flank_abandoned`, `flank_imbalanced_pass` (max/min pressure > 2). Debug view: presumed circles, flank rings with pressure, role rings, role in summary. `SHIPS_BOT5_TRACE=1` prints flank state.
 
+## Enemy service (2026-11-23)
+
+`bot5/enemies.rs`, `EnemyService`, one per team. It replaces `belief.rs`. It is the only bot5 code that reads enemy rows from the snapshot. Everything else asks it.
+
+- One `Track` per enemy on the roster, keyed by the enemy's own id, for as long as it is afloat. `know` is Live, Lost or Never.
+  - **Live:** the true row.
+  - **Lost:** the last-seen row, with its position marched on from the LKP. The march runs along the spawn axis at half flank, stops at the stop line and steps back onto water.
+  - **Never:** spawns at the mirror of the ally of its class nearest where it starts. It then sails its water route to the midline at full speed.
+- Searched water: water within 8 km of our ships pushes Never tracks out. Lost tracks are pushed out of min(8 km, their concealment) only where that ally has line of sight. A pushed track holds there.
+- `ship(id)`: the believed row. Pose and HP come from belief while unseen; stats come from the roster. Never-seen enemies use their own point tables (the hub's mirrored-ally stand-ins are gone).
+- `weight()` is the price share for both value and fire: 1 while Live, 0.25–0.85 Lost, 0.15–0.6 Never, by certainty (the spread radius grows with unseen time). Field sources, threats (harm, danger, stance, threat axis), foe value and spot fire all use it.
+- Other API: `tracks()`, `live()`, `live_ship(id)`, `pos_at(id, now, delay)` (the aptitude view delay), `reckoned(now)` (dead reckoning for the torpedo pick) and `any_identified()`.
+- Because every enemy afloat is always placed, the hive always has a picked enemy and an anchor. Station scans always price every enemy. The presumed-mode scan, the sit-in-place plan and the hunt path are gone.
+- When the primary's band lies beyond `WINDOW_M`, the scan window grows to reach it.
+- If no station comes back, the bot keeps its plan and the pass counts `src_station_none`.
+
 ## Team field (2026-11-13)
 
 Shared base for cover, spotting, checkpoints and station search (`bot5/field.rs`). Built every hive pass from belief; nothing cached or rebuilt per enemy.
 
 - Cells: VisibilityGrid water cells (300 m), numbered row-major, so a disc is one index run per grid row (`Layout::spans`) and every test is a 64-cell word op.
-- Sources: each contact within FORGET_S at its believed position, plus its position 20 s ahead along its course while seen.
+- Sources: every service track at its believed position, plus its position FORECAST_S (60 s) ahead, each carrying the track's weight.
 - `shot` (team): OR over sources of the source's gun-matrix row (from its cell) clipped to its gun range. An unbuilt row counts its whole range disc as shot (`field_row_missing`).
 - `seen(radius)` (per bot): OR over sources of the LOS row clipped to `radius`, plus the radar/hydro disc without LOS. Radius is concealment when staying dark (spotting, torpedo DDs), gun range when firing (firing blooms to gun range).
 - Danger = seen & shot (one spotter lays every gun on us). Hidden = !seen. Shielded = seen & !shot.

@@ -395,14 +395,14 @@ pub struct Req {
     pub cones: Vec<(f32, f32)>,
     /// v4 island cover instead of a fighting station.
     pub hide: Option<super::cover::CoverArgs>,
-    /// v4 _close_in presumed mode: unseen enemies are live targets and threats at their certainty weight.
-    pub presumed: bool,
     /// Engaging under fire: a station only within FIRE_CONE_HALF of one of these bearings from us. Empty: no limit.
     pub fire_cones: Vec<f32>,
     /// v4 anchor: the last station (else us) and its net; cells pay the move cost from it.
     pub moved_from: Option<(Vector2, f32)>,
     /// Held-station re-check after the anchor moved: any foe in range will do, no band.
     pub loose: bool,
+    /// Where this bot views the target; the anchor may be its flank's centre.
+    pub aim: Option<Vector2>,
 }
 
 /// A believed enemy position at one moment.
@@ -450,6 +450,7 @@ pub struct Scan<'a> {
     pub aims: Vec<(Vector2, Arc<[u64]>)>,
     pub route: std::cell::OnceCell<Vec<f32>>,
     pub moved: std::cell::OnceCell<Vec<f32>>,
+    pub window: std::cell::OnceCell<f32>,
     /// Why a fighting scan found nothing, for telemetry.
     pub why: std::cell::RefCell<Vec<&'static str>>,
     pub my: Vector2,
@@ -568,7 +569,7 @@ impl Scan<'_> {
             Some(v) => v + rest.iter().zip(OPTION_W).map(|(r, w)| r * w).sum::<f32>(),
             None => rest[0] + rest[1..].iter().zip(OPTION_W).map(|(r, w)| r * w).sum::<f32>(),
         };
-        (value, spot, n_range, n_band, req.target.is_none() || primary.is_some())
+        (value, spot, n_range, n_band, !self.hard_primary(req) || primary.is_some())
     }
 
     /// Best of firing and staying dark at cell k: each scored at the worse of now and ahead. None when neither passes its gate.
@@ -679,9 +680,9 @@ impl Scan<'_> {
         let hi = req.hi.min(self.reach);
         let lo = req.lo.min(hi);
         let mut pts: Vec<Vector2> = [lo, 0.5 * (lo + hi), hi].iter().filter(|&&r| r > 0.0).flat_map(|&r| {
-            (0..RING_BEARINGS).map(move |i| req.anchor + Vector2::from_angle(i as f32 * std::f32::consts::TAU / RING_BEARINGS as f32) * r)
+            (0..RING_BEARINGS).map(move |i| req.aim.unwrap_or(req.anchor) + Vector2::from_angle(i as f32 * std::f32::consts::TAU / RING_BEARINGS as f32) * r)
         }).filter(|&p| self.vis.cell_of(p).is_some_and(|k| self.vis.sdf_c[k] >= self.clearance) && !self.ringed(p)
-            && p.distance_to(self.my) <= WINDOW_M && !self.past_front(p) && self.taken.iter().all(|q| q.distance_to(p) >= MATE_SEP_M)
+            && p.distance_to(self.my) <= self.window() && !self.past_front(p) && self.taken.iter().all(|q| q.distance_to(p) >= MATE_SEP_M)
             && self.cone_ratio(req, p).is_some() && self.spots_must(p)).collect();
         pts.sort_unstable_by(|a, b| a.distance_to(self.my).total_cmp(&b.distance_to(self.my)));
         pts.into_iter().take(VERIFY).find(|&p| ok(p))
@@ -735,7 +736,7 @@ impl Scan<'_> {
         let fighting = !req.escape && !self.foes.is_empty();
         placed && self.vis.sdf_c[k] >= self.clearance && self.cone_ratio(req, p).is_some()
             && !req.avoid.is_some_and(|q| q.distance_to(p) < MOVE_ON_M)
-            && (self.foes.is_empty() || p.distance_to(self.my) <= WINDOW_M)
+            && (self.foes.is_empty() || p.distance_to(self.my) <= self.window())
             && !(fighting && (self.ringed(p) || self.past_front(p)))
             && (req.escape || self.taken.iter().all(|q| q.distance_to(p) >= MATE_SEP_M))
     }
@@ -761,6 +762,23 @@ impl Scan<'_> {
         out.sort_unstable_by_key(|c| c.0);
         out.dedup_by_key(|c| c.0);
         out
+    }
+
+    /// A seen target binds every station to reach and shoot it; an unseen one only anchors and prices.
+    fn hard_primary(&self, req: &Req) -> bool {
+        req.target.is_some() && self.foes.iter().any(|f| f.primary && f.fire.ship.seen)
+    }
+
+    /// WINDOW_M, or out to the nearest point of the primary's band (else the nearest foe's) when that lies beyond it.
+    fn window(&self) -> f32 {
+        *self.window.get_or_init(|| {
+            let far = |f: &Foe| { let d = self.my.distance_to(f.at[0].at); (d - f.band.1).max(f.band.0 - d).max(0.0) + MOVE_ON_M };
+            let need = match self.foes.iter().find(|f| f.primary) {
+                Some(f) => far(f),
+                None => self.foes.iter().map(far).fold(f32::INFINITY, f32::min),
+            };
+            if need.is_finite() { WINDOW_M.max(need) } else { WINDOW_M }
+        })
     }
 
     /// Water-route metres from us, INF past WINDOW_M.
@@ -821,7 +839,7 @@ impl Scan<'_> {
             why.push("empty_exact");
             return;
         }
-        let cells: Vec<usize> = self.feats.lattice.iter().map(|&k| k as usize).filter(|&k| self.vis.centres[k].distance_to(self.my) <= WINDOW_M + 2000.0).collect();
+        let cells: Vec<usize> = self.feats.lattice.iter().map(|&k| k as usize).filter(|&k| self.vis.centres[k].distance_to(self.my) <= self.window() + 2000.0).collect();
         let near = |p: Vector2, f: &Foe| { let d = p.distance_to(f.at[0].at); d >= f.band.0 && d <= f.band.1 };
         let in_cone = |p: Vector2, cs: &[f32], half: f32| {
             let b = (p.x - self.my.x).atan2(p.y - self.my.y);
@@ -833,11 +851,11 @@ impl Scan<'_> {
                 None => self.foes.iter().any(|f| near(p, f)),
             }),
             ("gate_none_avoid", &|_, p| !req.avoid.is_some_and(|q| q.distance_to(p) < MOVE_ON_M)),
-            ("gate_none_target_reach", &|_, p| req.target.is_none() || self.foes.iter().any(|f| f.primary && p.distance_to(f.at[0].at) <= self.reach)),
+            ("gate_none_target_reach", &|_, p| !self.hard_primary(req) || self.foes.iter().any(|f| f.primary && p.distance_to(f.at[0].at) <= self.reach)),
             ("gate_none_clear", &|k, _| self.vis.sdf_c[k] >= self.clearance),
             ("gate_none_fire_cone", &|_, p| in_cone(p, &req.fire_cones, FIRE_CONE_HALF)),
             ("gate_none_cone", &|_, p| in_cone(p, &req.cones.iter().map(|c| c.0).collect::<Vec<_>>(), CONE_HALF)),
-            ("gate_none_window", &|_, p| p.distance_to(self.my) <= WINDOW_M),
+            ("gate_none_window", &|_, p| p.distance_to(self.my) <= self.window()),
             ("gate_none_ring", &|_, p| !self.ringed(p)),
             ("gate_none_front", &|_, p| !self.past_front(p)),
             ("gate_none_mates", &|_, p| self.taken.iter().all(|q| q.distance_to(p) >= MATE_SEP_M)),
@@ -884,7 +902,7 @@ impl Scan<'_> {
         if let Some(q) = req.only {
             let k = v.cell_of(q)?;
             let e = self.eval(k, req, MIN_IN_RANGE.min(self.foes.len()), true).or_else(|| self.eval(k, req, 1, true))?;
-            let needs = !req.escape && req.target.is_some();
+            let needs = !req.escape && self.hard_primary(req);
             return (!needs || exact(q)).then(|| found(&Cand { k, p: q, e, score: e.net, transit_s: 0.0 }, needs, e.net < 0.0, 1));
         }
         let mut d = Diag::default();
@@ -911,7 +929,7 @@ impl Scan<'_> {
         }
         cands.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then(a.transit_s.total_cmp(&b.transit_s)));
         let n = cands.len();
-        let needs_shot = |_: &Cand| !req.escape && req.target.is_some();
+        let needs_shot = |_: &Cand| !req.escape && self.hard_primary(req);
         let keep_k = req.keep.and_then(|q| v.cell_of(q));
         let mut point = |c: &Cand| -> Option<Vector2> { (!needs_shot(c) || exact(c.p)).then_some(c.p) };
         let mut chosen: Option<(usize, bool, Vector2)> = None;
@@ -952,7 +970,7 @@ impl Scan<'_> {
         if chosen.is_none() && !req.escape && req.only.is_none() && req.hide.is_none() && !self.foes.is_empty() {
             self.why_empty(req, n);
         }
-        let fire = !req.escape && req.target.is_some();
+        let fire = !req.escape && self.hard_primary(req);
         let mut ok = |p: Vector2| !fire || exact(p);
         if !req.cones.is_empty() && chosen.is_none() {
             return self.kite(req, self.turn_radius, &mut ok).map(|p| Found { station: p, shot: fire, value: 0.0, exposure: 0.0, net: 0.0,

@@ -1,7 +1,7 @@
 use godot::prelude::*;
 use std::collections::HashSet;
 
-use super::belief::Belief;
+use super::enemies::EnemyService;
 use super::params::Playstyle;
 
 const LLOYD_ITERS: usize = 4;
@@ -47,7 +47,6 @@ pub struct Group {
     pub enemy: f32,
     pub own: f32,
     pub ids: Vec<i64>,
-    pub presumed: Vec<Vector2>,
     /// Members' (lateral, weight).
     lats: Vec<(f32, f32)>,
     /// Since when this group and the next have been mergeable, and this one splittable.
@@ -108,12 +107,9 @@ impl Flanks {
         (p - self.origin).dot(self.right)
     }
 
-    /// Contacts count at their last position however old: a flank dies when its ships sink, not when we lose them.
-    pub fn update(&mut self, belief: &Belief, now: f64) {
-        let pts: Vec<(Vector2, f32, Option<i64>)> = belief.contacts.iter()
-            .map(|(&id, c)| (c.last_pos, c.last_hp.max(0.05), Some(id)))
-            .chain(belief.presumed.iter().map(|r| (r.pos, 1.0, None)))
-            .collect();
+    /// Every enemy where the service places it: a flank dies when its ships sink, not when we lose them.
+    pub fn update(&mut self, en: &EnemyService, now: f64) {
+        let pts: Vec<(Vector2, f32, i64)> = en.tracks().map(|t| (t.pos(), t.ship.hp_frac.max(0.05), t.ship.id)).collect();
         if self.groups.is_empty() {
             if pts.is_empty() {
                 return;
@@ -130,7 +126,7 @@ impl Flanks {
         }
     }
 
-    fn cluster(&mut self, pts: &[(Vector2, f32, Option<i64>)]) {
+    fn cluster(&mut self, pts: &[(Vector2, f32, i64)]) {
         let us: Vec<f32> = pts.iter().map(|p| self.lat(p.0)).collect();
         let nearest = |gs: &[Group], u: f32| (0..gs.len()).min_by(|&a, &b| (gs[a].u - u).abs().total_cmp(&(gs[b].u - u).abs())).unwrap();
         let mut of = vec![0usize; pts.len()];
@@ -150,7 +146,6 @@ impl Flanks {
         for g in self.groups.iter_mut() {
             g.enemy = 0.0;
             g.ids.clear();
-            g.presumed.clear();
             g.lats.clear();
         }
         let mut sum = vec![Vector2::ZERO; self.groups.len()];
@@ -159,10 +154,7 @@ impl Flanks {
             g.enemy += w;
             g.lats.push((us[i], w));
             sum[of[i]] += p * w;
-            match id {
-                Some(id) => g.ids.push(id),
-                None => g.presumed.push(p),
-            }
+            g.ids.push(id);
         }
         for (g, s) in self.groups.iter_mut().zip(sum) {
             if g.enemy > 0.0 {
@@ -414,8 +406,8 @@ mod tests {
         Seat { idx, pos: Vector2::new(x, 0.0), hp: 1.0, apt: 1, style: Playstyle::Dps, role: Some(role), since: 0.0 }
     }
 
-    fn pts(xs: &[f32]) -> Vec<(Vector2, f32, Option<i64>)> {
-        xs.iter().enumerate().map(|(i, &x)| (Vector2::new(x, 10000.0), 1.0, Some(i as i64))).collect()
+    fn pts(xs: &[f32]) -> Vec<(Vector2, f32, i64)> {
+        xs.iter().enumerate().map(|(i, &x)| (Vector2::new(x, 10000.0), 1.0, i as i64)).collect()
     }
 
     #[test]

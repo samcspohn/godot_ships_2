@@ -2,9 +2,9 @@ use godot::prelude::*;
 
 use std::collections::{HashMap, HashSet};
 
-use super::belief::Belief;
+use super::enemies::EnemyService;
 use super::params::Aptitude;
-use super::snapshot::{HullClass, ShipState, Snapshot};
+use super::snapshot::{HullClass, ShipState};
 use super::cover::{self, CoverArgs};
 use super::station::{Found, Req, WINDOW_M};
 
@@ -51,7 +51,6 @@ const FOCUS_BONUS: f32 = 0.3;
 /// A target our shells cannot clear terrain to from here keeps this share of its score.
 const NO_SHOT_W: f32 = 0.2;
 const HOLD_RADIUS_M: f32 = 400.0;
-const HUNT_M: f32 = 3000.0;
 /// Where a kite plan points until drive's per-tick kite takes over.
 const KITE_LEG_M: f32 = 3000.0;
 /// v4 BotDoctrine: the close arm's reach (ra), wider with a battleship on us, wider still hurt (BB, CA); CA push_threat.
@@ -209,8 +208,6 @@ pub struct Member<'a> {
     pub bands: HashMap<i64, (f32, f32)>,
     /// Secondaries win this fight up close: push, never kite.
     pub brawl: bool,
-    /// A spotter with nothing in the field: sail to where an enemy was last seen, then to its spawn.
-    pub hunt: bool,
     /// Bearing straight away from the enemies we are too close to by their trade; stations only within its cone.
     pub kite_axis: Option<f32>,
     /// v4 SkillDisengage._threat_axis toward the guns; None: the priority's bearing.
@@ -281,15 +278,15 @@ pub struct Committed {
 pub type SpotFn<'a> = dyn FnMut(&mut super::spot::SpotState, Vector2) -> Option<(Vector2, f32, bool)> + 'a;
 
 #[allow(clippy::too_many_arguments)]
-pub fn resolve(m: &Member, snap: &Snapshot, belief: &Belief, committed: &[Committed], now: f64,
+pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         ev: &mut dyn FnMut(&ShipState) -> Option<f32>, shot: &mut dyn FnMut(Vector2, Vector2) -> bool,
         scan: &mut dyn FnMut(&Req) -> Option<Found>, spot: &mut SpotFn, lane: &mut dyn FnMut(Vector2, &ShipState) -> bool)
         -> (Option<Plan>, Assignment, Option<&'static str>) {
     let me = m.me;
     let my = me.p2();
     let delay = m.apt.view_delay_s();
-    let view: Vec<(&ShipState, Vector2)> = snap.enemies_of(me.team)
-        .filter_map(|e| belief.pos_at(e.id, now, delay).map(|p| (e, p)))
+    let view: Vec<(&ShipState, Vector2)> = en.tracks()
+        .filter_map(|t| en.pos_at(t.ship.id, now, delay).map(|p| (&t.ship, p)))
         .collect();
 
     let mut assign = m.assign;
@@ -303,7 +300,7 @@ pub fn resolve(m: &Member, snap: &Snapshot, belief: &Belief, committed: &[Commit
     let d = &m.danger;
     if let Some((at, id)) = m.smoke_fight {
         assign.target = Some(id);
-        let tp = snap.get(id).map_or(at, |t| t.p2());
+        let tp = en.ship(id).map_or(at, |t| t.p2());
         let p = Plan { posture: Posture::Engage, station: at, anchor: tp, heading: broadside(my, tp, me.heading()), heading_weight: 0.0,
             hold_radius: super::SMOKE_HOLD_M, set_at: now, hold_until: now + HOLD_S, serial: 0, shot: true, score: 0.0, dark: false,
             anchor_id: Some(id), kite: false, cover: false, deep: false };
@@ -351,11 +348,11 @@ pub fn resolve(m: &Member, snap: &Snapshot, belief: &Belief, committed: &[Commit
 
     let ours = |e: &ShipState, p: Vector2| m.flank.as_ref().is_none_or(|f| f.ids.contains(&e.id))
         || p.distance_to(my) < e.gun_range * 1.05;
-    assign.target = pick_target(m, snap, committed, now, &mut assign, ev, &mut |p| shot(my, p), &|e| ours(e, e.p2()));
+    assign.target = pick_target(m, en, committed, now, &mut assign, ev, &mut |p| shot(my, p), &|e| ours(e, e.p2()));
     let (lo, hi) = engage_band(m.engage_r);
-    let run_target = m.torp_target.and_then(|id| snap.get(id)).filter(|t| t.alive && t.seen);
+    let run_target = m.torp_target.and_then(|id| en.live_ship(id));
     let run = match (posture, m.torp, run_target) {
-        (Posture::Engage, Some((range, loaded)), Some(t)) if me.torp_boat() => Some(torp_station(t, range, loaded, me, my, snap, lane)),
+        (Posture::Engage, Some((range, loaded)), Some(t)) if me.torp_boat() => Some(torp_station(t, range, loaded, me, my, en, lane)),
         _ => None,
     };
     assign.run_decline = run.and_then(|r| r.err());
@@ -364,20 +361,17 @@ pub fn resolve(m: &Member, snap: &Snapshot, belief: &Belief, committed: &[Commit
 
     let nearest = |it: &mut dyn Iterator<Item = (Option<i64>, Vector2)>| it.min_by(|a, b| a.1.distance_to(my).total_cmp(&b.1.distance_to(my)));
     let in_view = |id: i64| view.iter().find(|(e, p)| e.id == id && ours(e, *p)).map(|&(e, p)| (Some(e.id), p));
+    // The service places every enemy afloat, so some enemy is always picked.
     let picked = assign.target.and_then(in_view)
         .or_else(|| m.plan.and_then(|p| p.anchor_id).and_then(in_view))
         .or_else(|| nearest(&mut view.iter().filter(|(e, p)| ours(e, *p)).map(|&(e, p)| (Some(e.id), p))))
-        .or_else(|| m.flank.as_ref().and_then(|f| f.centre).map(|c| (None, c)))
-        .or_else(|| belief.presumed_end(my).is_none().then(|| nearest(&mut view.iter().map(|&(e, p)| (Some(e.id), p)))).flatten());
-    let hunting = m.hunt && view.is_empty();
-    let picked = if hunting { None } else { picked };
+        .or_else(|| nearest(&mut view.iter().map(|&(e, p)| (Some(e.id), p))));
     let contact = picked.map(|c| c.1);
-    let anchor = if hunting { belief.last_known().filter(|p| p.distance_to(my) > HUNT_M).or(belief.enemy_spawn).unwrap_or(my) }
-        else { m.flank.as_ref().and_then(|f| f.centre).or(contact).or_else(|| belief.presumed_end(my)).or(belief.enemy_spawn).unwrap_or(my) };
+    let anchor = m.flank.as_ref().and_then(|f| f.centre).or(contact).unwrap_or(my);
     let lost_shot = |p: &Plan, shot: &mut dyn FnMut(Vector2, Vector2) -> bool|
         !p.kite && p.shot && picked.and_then(|c| c.0).is_some() && !shot(p.station, contact.unwrap_or(anchor));
 
-    let (lo, hi) = if hunting { (0.0, HUNT_M) } else { picked.and_then(|c| c.0).and_then(|id| m.bands.get(&id).copied()).unwrap_or((lo, hi)) };
+    let (lo, hi) = picked.and_then(|c| c.0).and_then(|id| m.bands.get(&id).copied()).unwrap_or((lo, hi));
     let cover = (d.cover_first && !m.brawl).then_some(d.safe_x);
     let threat_axis = m.threat_axis.or_else(|| contact.filter(|c| c.distance_to(my) > 1.0).map(|c| (c - my).x.atan2((c - my).y)));
     let cones = match threat_axis {
@@ -389,8 +383,8 @@ pub fn resolve(m: &Member, snap: &Snapshot, belief: &Belief, committed: &[Commit
     let fire_cones = threat_axis.filter(|_| me.seen && m.fired_on && super::env_on("SHIPS_BOT5_FIRE_CONES")).map(|a| vec![a, wrap(a + std::f32::consts::PI)]);
     let req = |keep: Option<Vector2>, avoid: Option<Vector2>, only: Option<Vector2>| Req {
         anchor, target: picked.and_then(|c| c.0), lo, hi, keep, avoid, only,
-        cover, escape: false, cones: kite.filter(|_| only.is_none()).map(|a| (a, 1.0)).into_iter().collect(), hide: None, presumed: false,
-        fire_cones: fire_cones.clone().filter(|_| only.is_none()).unwrap_or_default(), moved_from: None, loose: false,
+        cover, escape: false, cones: kite.filter(|_| only.is_none()).map(|a| (a, 1.0)).into_iter().collect(), hide: None,
+        fire_cones: fire_cones.clone().filter(|_| only.is_none()).unwrap_or_default(), moved_from: None, loose: false, aim: contact,
     };
     let clip: Vec<Vector2> = if me.seen { view.iter().map(|&(_, p)| p).filter(|p| p.distance_to(my) <= me.conceal.max(me.gun_range)).collect() } else { Vec::new() };
     let in_clip = |p: Vector2| clip.iter().all(|&c| {
@@ -448,7 +442,7 @@ pub fn resolve(m: &Member, snap: &Snapshot, belief: &Belief, committed: &[Commit
     };
     let escape = |scan: &mut dyn FnMut(&Req) -> Option<Found>, keep: Option<Vector2>, dis: (Vector2, bool)| {
         let hid = scan(&Req { anchor: my, target: None, lo: 0.0, hi: me.gun_range, keep, avoid: None, only: None,
-            cover: None, escape: true, cones: cones.clone(), hide: Some(defense(dis)), presumed: false, fire_cones: Vec::new(), moved_from: None, loose: false });
+            cover: None, escape: true, cones: cones.clone(), hide: Some(defense(dis)), fire_cones: Vec::new(), moved_from: None, loose: false, aim: None });
         if let Some(f) = hid {
             return Plan { posture: Posture::Disengage, station: f.station, anchor, heading: 0.0, heading_weight: 0.0,
                 hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + REPLAN_FAST_S, serial: 0, shot: false, score: f.net, dark: f.dark,
@@ -460,7 +454,7 @@ pub fn resolve(m: &Member, snap: &Snapshot, belief: &Belief, committed: &[Commit
                 anchor_id: None, kite: true, cover: false, deep: false };
         }
         let f = scan(&Req { anchor: my, target: None, lo: 0.0, hi: me.gun_range, keep, avoid: None, only: None,
-            cover: None, escape: true, cones: if me.seen { cones.clone() } else { Vec::new() }, hide: None, presumed: false, fire_cones: Vec::new(), moved_from: None, loose: false });
+            cover: None, escape: true, cones: if me.seen { cones.clone() } else { Vec::new() }, hide: None, fire_cones: Vec::new(), moved_from: None, loose: false, aim: None });
         let (station, dark) = f.map_or((my, false), |f| (f.station, f.dark));
         Plan { posture: Posture::Disengage, station, anchor, heading: 0.0, heading_weight: 0.0, hold_radius: HOLD_RADIUS_M,
             set_at: now, hold_until: now + REPLAN_FAST_S, serial: 0, shot: false, score: f.map_or(0.0, |f| f.net), dark, anchor_id: None,
@@ -526,7 +520,7 @@ pub fn resolve(m: &Member, snap: &Snapshot, belief: &Belief, committed: &[Commit
     let close_arm = !(me.class == HullClass::Ca && d.threat < PUSH_THREAT) && me.seen && nearest < ra;
     let prefer = m.cover_ok && d.cover_first && !close_arm;
     // v4 CA _opening: before any contact, advancing cover alone.
-    let opening = m.cover_ok && me.class == HullClass::Ca && belief.contacts.is_empty();
+    let opening = m.cover_ok && me.class == HullClass::Ca && !en.any_identified();
     let cover_plan = |f: &Found, why: &'static str, assign: &Assignment| (Some(Plan { posture, station: f.station, anchor,
         heading: broadside(my, anchor, me.heading()), heading_weight: 0.0, hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: f64::INFINITY,
         serial: 0, shot: f.shot, score: 0.0, dark: false, anchor_id: picked.and_then(|c| c.0), kite: false, cover: true, deep: f.deep }), *assign, Some(why));
@@ -700,15 +694,14 @@ pub fn resolve(m: &Member, snap: &Snapshot, belief: &Belief, committed: &[Commit
                     heading_weight: 0.0, hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + rescan_s().unwrap_or(HOLD_S), serial: 0, shot: true, score: 0.0,
                     dark: false, anchor_id: picked.and_then(|c| c.0), kite: true, cover: false, deep: false }), assign, Some(reason));
             }
-            // Open water, unless one was too exposed within SHELTER_S and threat has not fallen.
+            // Open water; within SHELTER_S of one too exposed, while threat has not fallen, only once cover finds nothing.
             let moved_from = Some((my, prev.filter(|p| p.station.distance_to(my) <= WINDOW_M).map_or(0.0, |p| p.score)));
-            let found = (now >= assign.shelter_until || d.threat < REENGAGE_THREAT).then(|| {
-                scan(&Req { moved_from, ..req(keep, avoid, None) })
-                    .or_else(|| cover.and(scan(&Req { cover: None, moved_from, ..req(None, None, None) })))
-            }).flatten();
+            let sheltered = now < assign.shelter_until && d.threat >= REENGAGE_THREAT;
+            let found = scan(&Req { moved_from, ..req(keep, avoid, None) })
+                .or_else(|| cover.and(scan(&Req { cover: None, moved_from, ..req(None, None, None) })));
             // v4 _fight's doomed station and _brawl's tuck: disengage toward it, or into cover ahead while the guns on a
             // brawler lie wider than a push survives; a brawler whose tuck finds no cover pushes on.
-            let doomed = found.as_ref().is_some_and(|f| f.negative);
+            let doomed = !sheltered && found.as_ref().is_some_and(|f| f.negative);
             if may_disengage && (doomed || m.brawler && m.crossfire > BRAWL_CROSSFIRE) {
                 let to = (if doomed { found.as_ref().unwrap().station } else { Vector2::INF }, m.brawler);
                 let p = escape(scan, None, to);
@@ -718,12 +711,12 @@ pub fn resolve(m: &Member, snap: &Snapshot, belief: &Belief, committed: &[Commit
                     return (Some(p), assign, Some(if m.brawler { "brawl_tuck" } else { "doomed" }));
                 }
             }
-            if let Some(f) = found.as_ref().filter(|f| !f.negative) {
+            if let Some(f) = found.as_ref().filter(|f| !f.negative && !sheltered) {
                 assign.shelter_until = f64::NEG_INFINITY;
                 assign.source = Some(if f.station.distance_to(my) > 4000.0 { "src_station_far" } else { "src_station" });
                 return (Some(station_plan(f)), assign, Some(reason));
             }
-            if found.is_some() {
+            if !sheltered && found.is_some() {
                 assign.shelter_until = now + SHELTER_S;
             }
             // Calm with nothing in reach: close in rather than hide.
@@ -739,27 +732,16 @@ pub fn resolve(m: &Member, snap: &Snapshot, belief: &Belief, committed: &[Commit
                 }
                 assign.cover = cs;
             }
-            if let Some(f) = found.as_ref().filter(|_| !calm) {
-                assign.source = Some("src_station_negative");
+            if let Some(f) = found.as_ref() {
+                assign.source = Some(if sheltered { "src_station_sheltered" } else if calm { "src_station_calm" } else { "src_station_negative" });
                 return (Some(station_plan(f)), assign, Some(reason));
             }
-            if picked.and_then(|c| c.0).is_some() {
-                if let Some(p) = prev.filter(|p| p.shot && !p.kite && !lost_shot(p, shot)) {
-                    assign.source = Some("src_no_shot_station");
-                    return (Some(Plan { hold_until: now + rescan_s().unwrap_or(HOLD_S), ..p }), assign, Some("no_shot_station"));
-                }
+            if let Some(p) = prev.filter(|p| p.shot && !p.kite && !lost_shot(p, shot)) {
+                assign.source = Some("src_no_shot_station");
+                return (Some(Plan { hold_until: now + rescan_s().unwrap_or(HOLD_S), ..p }), assign, Some("no_shot_station"));
             }
-            // v4 _close_in: the presumed enemy's station, else _advance up to a window toward the anchor.
-            let presumed = belief.presumed_end(my).and_then(|q| scan(&Req { anchor: q, target: None, presumed: true, ..req(None, None, None) }));
-            assign.source = Some(if presumed.is_some() { "src_presumed" } else if picked.and_then(|c| c.0).is_some() { "src_sit_target" } else { "src_sit" });
-            match presumed {
-                Some(f) => station_plan(&f),
-                None => {
-                    Plan { posture, station: my, anchor, heading: broadside(my, anchor, me.heading()),
-                        heading_weight: 0.0, hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + rescan_s().unwrap_or(HOLD_S), serial: 0,
-                        shot: false, score: 0.0, dark: false, anchor_id: picked.and_then(|c| c.0), kite: false, cover: false, deep: false }
-                }
-            }
+            assign.source = Some("src_station_none");
+            return (None, assign, None);
         }
         Posture::TorpRun => {
             let (t, station) = (run_target.unwrap(), run_station.unwrap());
@@ -780,7 +762,7 @@ const TORP_LANE_BEARINGS: usize = 16;
 
 /// Ahead of the target's bow on our side; else the nearest bearing on our side with a clear lane (v4 torp_mask)
 /// outside every seen enemy's sight of us or its sensor.
-fn torp_station(t: &ShipState, range: f32, loaded: bool, me: &ShipState, my: Vector2, snap: &Snapshot,
+fn torp_station(t: &ShipState, range: f32, loaded: bool, me: &ShipState, my: Vector2, en: &EnemyService,
         lane: &mut dyn FnMut(Vector2, &ShipState) -> bool) -> Result<Vector2, &'static str> {
     let range = (if loaded { TORP_RUN_RANGE } else { TORP_WAIT_RANGE } * range).max(me.conceal * crate::bot5::snapshot::SPOT_SAFE);
     let tp = t.p2();
@@ -789,7 +771,7 @@ fn torp_station(t: &ShipState, range: f32, loaded: bool, me: &ShipState, my: Vec
     let base = dir_or(away + tf * TORP_RUN_LEAD, away);
     let step = std::f32::consts::TAU / TORP_LANE_BEARINGS as f32;
     let sight = me.conceal * crate::bot5::snapshot::SPOT_SAFE;
-    let dark = |st: Vector2| snap.enemies_of(me.team).filter(|e| e.seen).all(|e| e.p2().distance_to(st) > sight.max(e.force_spot));
+    let dark = |st: Vector2| en.live().all(|e| e.p2().distance_to(st) > sight.max(e.force_spot));
     let (mut lit, mut blocked) = (false, false);
     for k in 0..=TORP_LANE_BEARINGS / 4 {
         for a in if k == 0 { vec![0.0] } else { vec![k as f32 * step, -(k as f32) * step] } {
@@ -810,7 +792,7 @@ fn blocked(m: &Member, p: &Plan, my: Vector2, target: Option<i64>) -> bool {
     m.blocked_s >= BLOCKED_RELEASE_S && target.is_some() && p.station.distance_to(my) < BLOCKED_AT_M
 }
 
-fn pick_target(m: &Member, snap: &Snapshot, committed: &[Committed], now: f64, assign: &mut Assignment,
+fn pick_target(m: &Member, en: &EnemyService, committed: &[Committed], now: f64, assign: &mut Assignment,
         ev: &mut dyn FnMut(&ShipState) -> Option<f32>, clear: &mut dyn FnMut(Vector2) -> bool, ours: &dyn Fn(&ShipState) -> bool)
         -> Option<i64> {
     let me = m.me;
@@ -828,10 +810,10 @@ fn pick_target(m: &Member, snap: &Snapshot, committed: &[Committed], now: f64, a
         let off = if ours(e) { 1.0 } else { OFF_FLANK_W };
         Some(off * v / hp * if c { 1.0 } else { NO_SHOT_W } * (1.0 + team_w * FOCUS_BONUS * focus))
     };
-    let cur = assign.target.and_then(|id| snap.get(id)).filter(|t| t.alive);
+    let cur = assign.target.and_then(|id| en.ship(id));
     let cur_score = cur.and_then(&mut score);
     let mut best: Option<(i64, f32)> = None;
-    for e in snap.enemies_of(me.team) {
+    for e in en.live() {
         if let Some(s) = score(e) {
             if best.is_none_or(|(_, b)| s > b) {
                 best = Some((e.id, s));

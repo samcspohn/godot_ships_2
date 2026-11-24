@@ -73,18 +73,6 @@ impl Me {
         }
         Entry { id: Some(id), pos, det, always, spot, mine, wanted }
     }
-
-    /// A presumed enemy of unknown identity; `hide` the best concealment it could have.
-    pub fn presumed(&self, pos: Vector2, hide: f32, wanted: bool) -> Entry {
-        let m = self.margin();
-        let (det, spot) = if hide <= 0.0 {
-            (self.conceal * m, self.conceal * m + LOOK_M)
-        } else {
-            let sight = if self.conceal <= hide { self.conceal * m } else { 0.0 };
-            (sight, ((hide.max(self.sensor)) - FIND_INSIDE_M).max(sight + LOOK_M))
-        };
-        Entry { id: None, pos, det, always: 0.0, spot, mine: false, wanted }
-    }
 }
 
 pub struct Ask<'a> {
