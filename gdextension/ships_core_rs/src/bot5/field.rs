@@ -150,7 +150,8 @@ impl TeamField {
         for s in self.sources.iter().filter(|s| by(s)) {
             let los = &vis.bits[s.cell * vis.stride..(s.cell + 1) * vis.stride];
             lay.spans(s.at, radius, |a, b| or_span(&mut out, a, b, |w| los[w]));
-            lay.spans(s.at, s.force, |a, b| or_span(&mut out, a, b, |_| !0));
+            let force = if s.force > 0.0 { s.force + super::snapshot::SENSOR_MARGIN_M } else { 0.0 };
+            lay.spans(s.at, force, |a, b| or_span(&mut out, a, b, |_| !0));
         }
         out
     }

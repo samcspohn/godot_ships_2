@@ -6,9 +6,9 @@ use crate::nav::types::{clamp_f, throttle_to_speed_fraction, DynamicObstacle};
 
 impl ShipNavigator {
     /// set_threat_circles from Rust.
-    pub(crate) fn set_threat_circles_impl(&mut self, circles: &[(Vector2, f32)]) {
+    pub(crate) fn set_threat_circles_impl(&mut self, circles: &[(Vector2, f32, f32)]) {
         let c: Vec<crate::nav::types::ThreatCircle> = circles.iter().filter(|c| c.1 > 0.0).enumerate()
-            .map(|(i, &(o, r))| crate::nav::types::ThreatCircle::new(i as i32, o, r)).collect();
+            .map(|(i, &(o, r, f))| crate::nav::types::ThreatCircle { force_spot: f, ..crate::nav::types::ThreatCircle::new(i as i32, o, r) }).collect();
         *self.threats.borrow_mut() = c.clone();
         self.manual_threats = Some(c);
     }

@@ -22,6 +22,8 @@ const RANGE_USE: f32 = 0.95;
 const ALLY_MARGIN_M: f32 = 500.0;
 const ALLY_STEPS: i32 = 10;
 const OFFSETS: [f32; 5] = [0.0, -1.0, 1.0, -2.0, 2.0];
+/// Torpedoes run 2 m deep; the nav map's coast is the y = 0 line, and every grounding lands within this of it.
+pub const SHELF_M: f32 = 50.0;
 
 /// `speed` is the in-world speed (TorpedoManager multiplier applied).
 #[derive(Clone, Copy, Debug, Default)]
@@ -156,6 +158,7 @@ fn envelope(t: &ShipState, tr: &Track, run_s: f32, spec: &TorpSpec) -> f32 {
 /// Room each way across the lane before land: (-lane, +lane), each at most `env`.
 fn room(map: &NavigationMap, at: Vector2, lane: Vector2, env: f32, beam: f32) -> (f32, f32) {
     let mut out = [env, env];
+    let beam = beam + SHELF_M;
     if map.get_distance_impl(at.x, at.y) < beam {
         return (env, env);
     }
@@ -182,7 +185,7 @@ fn launch_chance(t: &ShipState, heading: f32, lane_angle: f32, dist: f32, width:
 fn fan_blocked(map: &NavigationMap, from: Vector2, angle: f32, dist: f32, tubes: i32) -> bool {
     let half = TUBE_STEP * (tubes - 1).max(0) as f32 * 0.5;
     [angle - half, angle, angle + half].iter().any(|&a| {
-        map.raycast_internal(from, from + Vector2::new(a.sin(), a.cos()) * dist, 0.0).hit
+        map.raycast_internal(from, from + Vector2::new(a.sin(), a.cos()) * dist, SHELF_M).hit
     })
 }
 

@@ -306,7 +306,7 @@ func _ship_static(ship: Ship) -> Array:
 		(mv.ship_height - mv.ship_draft) if mv else 10.0, mv._p().turning_circle_radius if mv else 500.0,
 		cp.air_radius if cp else 2500.0, cp.torpedo_detection_multiplier if cp else 1.0,
 		cp.torpedo_detection_range_override if cp else -1.0,
-		cp.radius if cp else 0.0, server._latent_force_spot_reach(ship) * server.LATENT_FORCE_SPOT_FACTOR,
+		cp.radius if cp else 0.0, server._latent_force_spot_reach(ship),
 		g.get("speed", 0.0), g.get("drag", 0.0), g.get("gun_h", 0.0), cp,
 		ac.get_params().reload_time if ac else 0.0, float(GunneryModel.barrels(ac.guns)) if ac else 0.0,
 		_shell_damage(ac, 0), _shell_damage(ac, 1)] + _sec_static(ship) + _torp_static(ship) \

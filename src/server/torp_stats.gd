@@ -48,6 +48,7 @@ static func open(shooter: Ship, launcher: TorpedoLauncher, n: int, speed: float,
 		"ship": shooter, "t": SimClock.now(), "n": n, "pending": n, "my_speed": _p2(shooter.linear_velocity).length(),
 		"lit": shooter.visible_to_enemy, "hits": 0, "dmg": 0.0, "ground": 0, "expire": 0, "other": 0, "hit_other": 0,
 		"detect_t": -1.0, "detect_d": -1.0, "pass_d": INF, "pass_turn": 0.0, "pass_t": -1.0,
+		"from": from, "ground_sdf": [], "ground_run": [],
 	}
 	if best != null:
 		var to_me := me - _p2(best.global_position)
@@ -77,9 +78,13 @@ static func track(s: int, pos: Vector3, detected: bool) -> void:
 
 
 ## kind: hit, ground, expire, other (an ally, unarmed, or a dead hull).
-static func close(s: int, kind: String, ship: Ship = null, dmg: float = 0.0) -> void:
+## at: where a grounded torpedo struck; its nav-map distance to land and run length are recorded.
+static func close(s: int, kind: String, ship: Ship = null, dmg: float = 0.0, at: Vector3 = Vector3.INF) -> void:
 	var r: Dictionary = salvos[s]
 	r["pending"] -= 1
+	if kind == "ground" and at.is_finite():
+		r["ground_sdf"].append(NavigationMapManager.get_distance(at))
+		r["ground_run"].append(_p2(at).distance_to(r["from"]))
 	if kind == "hit":
 		if ship == r.get("target"):
 			r["hits"] += 1
@@ -100,6 +105,7 @@ static func summary(apt_of: Callable) -> Array:
 		o["shooter"] = r["ship"].ship_name
 		o.erase("ship")
 		o.erase("t_fwd")
+		o.erase("from")
 		if r.has("target"):
 			o["target"] = r["target"].ship_name if is_instance_valid(r["target"]) else ""
 		if not is_finite(o["pass_d"]):

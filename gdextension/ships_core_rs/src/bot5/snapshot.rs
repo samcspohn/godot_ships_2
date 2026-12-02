@@ -59,7 +59,7 @@ pub struct ShipState {
     pub torp_detect_floor: f32,
     /// Surface detection radius, unbloomed. Firing blooms it to gun_range.
     pub conceal: f32,
-    /// Radar/hydro reach, running or carried (discounted); 0 for none.
+    /// Radar/hydro reach, running or carried; 0 for none.
     pub force_spot: f32,
     pub shell_speed: f32,
     pub shell_drag: f32,
@@ -93,12 +93,19 @@ pub struct ShipState {
 /// v4 DDBehavior._is_gunboat inverted: tubes reaching well past our own detection.
 const TORP_ENGAGE_RATIO: f32 = 0.8;
 pub const SPOT_SAFE: f32 = 1.15;
+/// Planned dark stations stay this far outside an enemy's radar/hydro.
+pub const SENSOR_MARGIN_M: f32 = 500.0;
 const TORP_BAND_RATIO: f32 = 1.5;
 
 impl ShipState {
     /// v4 FightStation.threatens: a destroyer spotting with its guns quiet is a target to close on, not a ring.
     pub fn threatens(&self) -> bool {
         self.class != HullClass::Dd || self.bloomed
+    }
+
+    /// Planning radius of its radar/hydro; 0 without.
+    pub fn sensor_reach(&self) -> f32 {
+        if self.force_spot > 0.0 { self.force_spot + SENSOR_MARGIN_M } else { 0.0 }
     }
 
     pub fn torp_boat(&self) -> bool {

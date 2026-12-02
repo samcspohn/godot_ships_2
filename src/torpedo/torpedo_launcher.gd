@@ -92,6 +92,8 @@ func fire() -> void:
 				var bc := _ship.get_node_or_null("Modules/BotController")
 				if bc != null and bc.behavior != null and bc.behavior.torpedo_target_position.is_finite():
 					TorpedoManager.torpedos[_id].aim_d = m.global_position.distance_to(bc.behavior.torpedo_target_position)
+				elif _aim_point.is_finite():
+					TorpedoManager.torpedos[_id].aim_d = Vector2(m.global_position.x, m.global_position.z).distance_to(Vector2(_aim_point.x, _aim_point.z))
 				(TorpedoManager as _TorpedoManager).notify_fired(_id, m.global_position, velocity, t, get_torp(), _ship, false)
 				offset += muzzles[0].global_basis.x * 0.012
 			_ship.stats.torpedoes_fired += muzzles.size()

@@ -377,7 +377,7 @@ func _physics_process(_delta: float) -> void:
 					TorpStats.close(p.salvo, "other")
 			elif is_instance_valid(p.owner):
 				if p.salvo >= 0:
-					TorpStats.close(p.salvo, "ground")
+					TorpStats.close(p.salvo, "ground", null, 0.0, collision.position)
 				if p.start_position.distance_to(collision.position) < p.aim_d:
 					p.owner.stats.torpedoes_grounded += 1
 				else:

@@ -72,9 +72,10 @@ const KITE_OFF_MAX: f32 = 150.0 * std::f32::consts::PI / 180.0;
 const BLOCKED_RELEASE_S: f32 = 3.0;
 /// Guns blocked on the way are expected; only blocked at the station releases it.
 const BLOCKED_AT_M: f32 = 1000.0;
+/// Farthest a run station sits, as a share of torpedo range.
 const TORP_RUN_RANGE: f32 = 0.7;
-/// Reloading, a torpedo boat waits this share of its torpedo range out.
-const TORP_WAIT_RANGE: f32 = 0.9;
+const TORP_EDGE_PAD_M: f32 = 100.0;
+const SPOT_TARGET_W: f32 = 1.5;
 const TORP_RUN_LEAD: f32 = 0.7;
 /// Shooting outside our flank is worth this share: taken when nothing of ours is in reach.
 const OFF_FLANK_W: f32 = 0.4;
@@ -225,8 +226,10 @@ pub struct Member<'a> {
     pub crossfire: f32,
     /// Map min and max corners.
     pub bounds: Option<(Vector2, Vector2)>,
-    /// A destroyer holding its flank's spot role: v4 DDBehavior's Spot ladder.
+    /// A destroyer: v4 DDBehavior's Spot ladder.
     pub spot_dd: bool,
+    /// Our spot contract.
+    pub spot_for: Option<i64>,
     /// v4 spot_holding's test: we light an enemy a friend has in gun range.
     pub spot_lights: bool,
     /// The torpedo rule's target (torp_pick); the torpedo run sails at it.
@@ -352,7 +355,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     let (lo, hi) = engage_band(m.engage_r);
     let run_target = m.torp_target.and_then(|id| en.live_ship(id));
     let run = match (posture, m.torp, run_target) {
-        (Posture::Engage, Some((range, loaded)), Some(t)) if me.torp_boat() => Some(torp_station(t, range, loaded, me, my, en, lane)),
+        (Posture::Engage, Some((range, _)), Some(t)) if me.torp_boat() => Some(torp_station(t, range, me, my, en, lane)),
         _ => None,
     };
     assign.run_decline = run.and_then(|r| r.err());
@@ -362,7 +365,9 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     let nearest = |it: &mut dyn Iterator<Item = (Option<i64>, Vector2)>| it.min_by(|a, b| a.1.distance_to(my).total_cmp(&b.1.distance_to(my)));
     let in_view = |id: i64| view.iter().find(|(e, p)| e.id == id && ours(e, *p)).map(|&(e, p)| (Some(e.id), p));
     // The service places every enemy afloat, so some enemy is always picked.
-    let picked = assign.target.and_then(in_view)
+    let spot_view = |id: i64| view.iter().find(|(e, _)| e.id == id).map(|&(e, p)| (Some(e.id), p));
+    let picked = m.spot_for.filter(|_| me.class != HullClass::Dd).and_then(spot_view)
+        .or_else(|| assign.target.and_then(in_view))
         .or_else(|| m.plan.and_then(|p| p.anchor_id).and_then(in_view))
         .or_else(|| nearest(&mut view.iter().filter(|(e, p)| ours(e, *p)).map(|&(e, p)| (Some(e.id), p))))
         .or_else(|| nearest(&mut view.iter().map(|&(e, p)| (Some(e.id), p))));
@@ -760,18 +765,22 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
 
 const TORP_LANE_BEARINGS: usize = 16;
 
-/// Ahead of the target's bow on our side; else the nearest bearing on our side with a clear lane (v4 torp_mask)
-/// outside every seen enemy's sight of us or its sensor.
-fn torp_station(t: &ShipState, range: f32, loaded: bool, me: &ShipState, my: Vector2, en: &EnemyService,
+/// On the target's threat radius (our detection by it, or its hydro/radar), ahead of its bow on our side; else the
+/// nearest bearing on our side with a clear lane (v4 torp_mask) outside every seen enemy's sight of us or its sensor.
+fn torp_station(t: &ShipState, range: f32, me: &ShipState, my: Vector2, en: &EnemyService,
         lane: &mut dyn FnMut(Vector2, &ShipState) -> bool) -> Result<Vector2, &'static str> {
-    let range = (if loaded { TORP_RUN_RANGE } else { TORP_WAIT_RANGE } * range).max(me.conceal * crate::bot5::snapshot::SPOT_SAFE);
+    let sight = me.conceal * crate::bot5::snapshot::SPOT_SAFE;
+    let edge = sight.max(t.sensor_reach()) + TORP_EDGE_PAD_M;
+    if edge > TORP_RUN_RANGE * range {
+        return Err("torp_run_reach");
+    }
+    let range = edge;
     let tp = t.p2();
     let away = dir_or(my - tp, Vector2::new(0.0, 1.0));
     let tf = dir_or(Vector2::new(t.vel.x, t.vel.z), Vector2::ZERO);
     let base = dir_or(away + tf * TORP_RUN_LEAD, away);
     let step = std::f32::consts::TAU / TORP_LANE_BEARINGS as f32;
-    let sight = me.conceal * crate::bot5::snapshot::SPOT_SAFE;
-    let dark = |st: Vector2| en.live().all(|e| e.p2().distance_to(st) > sight.max(e.force_spot));
+    let dark = |st: Vector2| en.live().all(|e| e.p2().distance_to(st) > sight.max(e.sensor_reach()));
     let (mut lit, mut blocked) = (false, false);
     for k in 0..=TORP_LANE_BEARINGS / 4 {
         for a in if k == 0 { vec![0.0] } else { vec![k as f32 * step, -(k as f32) * step] } {
@@ -807,7 +816,7 @@ fn pick_target(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         let c = clear(e.p2());
         clear_of.push((e.id, c));
         let focus = committed.iter().filter(|c| c.clear && c.target == Some(e.id)).count() as f32;
-        let off = if ours(e) { 1.0 } else { OFF_FLANK_W };
+        let off = if ours(e) { 1.0 } else { OFF_FLANK_W } * if m.spot_for == Some(e.id) { SPOT_TARGET_W } else { 1.0 };
         Some(off * v / hp * if c { 1.0 } else { NO_SHOT_W } * (1.0 + team_w * FOCUS_BONUS * focus))
     };
     let cur = assign.target.and_then(|id| en.ship(id));
