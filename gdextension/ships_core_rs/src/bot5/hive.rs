@@ -6,6 +6,7 @@ use super::enemies::EnemyService;
 use super::params::Aptitude;
 use super::snapshot::{HullClass, ShipState};
 use super::cover::{self, CoverArgs};
+use super::line::Column;
 use super::station::{Found, Req, WINDOW_M};
 
 const HOLD_S: f64 = 20.0;
@@ -17,21 +18,6 @@ fn rescan_s() -> Option<f64> {
     static S: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     *S.get_or_init(|| std::env::var("SHIPS_BOT5_RESCAN_S").ok().and_then(|v| v.parse::<f64>().ok()).filter(|&s| s > 0.0))
 }
-/// v4 COVER_IDLE_S: idle in cover this long, over aggression, ratchets the cap CHECKPOINT_STEP_M nearer the anchor.
-const CHECKPOINT_IDLE_S: f64 = 5.0;
-const CHECKPOINT_STEP_M: f32 = 1000.0;
-/// v4 SkillCover: search with no station every RESEARCH_S, holding edge cover every DEEP_RESEARCH_S for deep.
-const RESEARCH_S: f64 = 1.0;
-const DEEP_RESEARCH_S: f64 = 5.0;
-const COVER_BLIND_S: f64 = 10.0;
-const ARRIVED_M: f32 = 200.0;
-/// A held cover station gives way only to one cheaper by this much, in route metres (or SWITCH_FRAC of its cost).
-const SWITCH_M: f32 = 500.0;
-const SWITCH_FRAC: f32 = 0.25;
-/// Route metres a station is charged for being on the edge (not deep), or failing a soft test (seen ahead, no target).
-const EDGE_PEN_M: f32 = 1000.0;
-const SOFT_PEN_M: f32 = 2000.0;
-const BLOCKED_S: f64 = 5.0;
 const ANCHOR_MOVE_M: f32 = 1200.0;
 const TARGET_SWITCH: f32 = 1.25;
 const TARGET_HOLD_S: f64 = 8.0;
@@ -53,17 +39,6 @@ const NO_SHOT_W: f32 = 0.2;
 const HOLD_RADIUS_M: f32 = 400.0;
 /// Where a kite plan points until drive's per-tick kite takes over.
 const KITE_LEG_M: f32 = 3000.0;
-/// v4 BotDoctrine: the close arm's reach (ra), wider with a battleship on us, wider still hurt (BB, CA); CA push_threat.
-const RA_BASE_M: f32 = 8000.0;
-const RA_BB_M: f32 = 10000.0;
-const RA_BB_HURT_M: f32 = 13000.0;
-const RA_CA_HURT_M: f32 = 11000.0;
-const RA_HURT_HP: f32 = 0.5;
-const PUSH_THREAT: f32 = 0.5;
-/// v4 SkillFight: an open-water station judged too exposed is not tried again for this long unless threat falls.
-const SHELTER_S: f64 = 20.0;
-/// v4 _brawl: past this crossfire a brawler tucks instead of pushing.
-const BRAWL_CROSSFIRE: f32 = std::f32::consts::FRAC_PI_2;
 /// v4 SkillDisengage.kite_dir: the leg's end is kept this far inside the map, the leg turned off straight away
 /// in KITE_OFF_STEP steps up to KITE_OFF_MAX, our moving side first.
 const KITE_EDGE_M: f32 = 500.0;
@@ -204,6 +179,8 @@ pub struct Member<'a> {
     /// Torpedo range and whether any launcher is loaded.
     pub torp: Option<(f32, bool)>,
     pub flank: Option<FlankView>,
+    /// The bot's strip of the battle line: every station lies in it.
+    pub column: Option<Column>,
     pub danger: Danger,
     /// Per enemy, the range band its trade (or our spot role) holds us to.
     pub bands: HashMap<i64, (f32, f32)>,
@@ -269,6 +246,11 @@ impl Danger {
     }
 }
 
+/// Time to win must stay under time to die by this factor.
+pub fn win_margin(aggression: f32) -> f32 {
+    STAY_MARGIN * (-AGGRESSION_STAY * aggression).exp()
+}
+
 pub struct Committed {
     pub target: Option<i64>,
     pub clear: bool,
@@ -310,9 +292,6 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         let fresh = m.plan.is_none_or(|q| q.station != at);
         return (Some(p), assign, fresh.then_some("smoke_fight"));
     }
-    // v4 _may_disengage, for the doomed station and the brawler's tuck.
-    let may_disengage = me.seen && d.threat >= DISENGAGE_THREAT
-        && (now - assign.dis_left >= DISENGAGE_COOLDOWN_S || d.threat >= DISENGAGE_FORCE_THREAT);
     // v4: Disengage runs only while we are lit.
     let posture = if m.smoke_hold {
         if !m.plan.is_some_and(|p| p.posture == Posture::Disengage) {
@@ -355,7 +334,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     let (lo, hi) = engage_band(m.engage_r);
     let run_target = m.torp_target.and_then(|id| en.live_ship(id));
     let run = match (posture, m.torp, run_target) {
-        (Posture::Engage, Some((range, _)), Some(t)) if me.torp_boat() => Some(torp_station(t, range, me, my, en, lane)),
+        (Posture::Engage, Some((range, _)), Some(t)) if me.torp_boat() => Some(torp_station(t, range, me, my, en, m.column, lane)),
         _ => None,
     };
     assign.run_decline = run.and_then(|r| r.err());
@@ -377,7 +356,6 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         !p.kite && p.shot && picked.and_then(|c| c.0).is_some() && !shot(p.station, contact.unwrap_or(anchor));
 
     let (lo, hi) = picked.and_then(|c| c.0).and_then(|id| m.bands.get(&id).copied()).unwrap_or((lo, hi));
-    let cover = (d.cover_first && !m.brawl).then_some(d.safe_x);
     let threat_axis = m.threat_axis.or_else(|| contact.filter(|c| c.distance_to(my) > 1.0).map(|c| (c - my).x.atan2((c - my).y)));
     let cones = match threat_axis {
         Some(a) => vec![(wrap(a + std::f32::consts::PI), 1.0)],
@@ -388,21 +366,8 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     let fire_cones = threat_axis.filter(|_| me.seen && m.fired_on && super::env_on("SHIPS_BOT5_FIRE_CONES")).map(|a| vec![a, wrap(a + std::f32::consts::PI)]);
     let req = |keep: Option<Vector2>, avoid: Option<Vector2>, only: Option<Vector2>| Req {
         anchor, target: picked.and_then(|c| c.0), lo, hi, keep, avoid, only,
-        cover, escape: false, cones: kite.filter(|_| only.is_none()).map(|a| (a, 1.0)).into_iter().collect(), hide: None,
+        cover: None, escape: false, cones: kite.filter(|_| only.is_none()).map(|a| (a, 1.0)).into_iter().collect(), hide: None,
         fire_cones: fire_cones.clone().filter(|_| only.is_none()).unwrap_or_default(), moved_from: None, loose: false, aim: contact,
-    };
-    let clip: Vec<Vector2> = if me.seen { view.iter().map(|&(_, p)| p).filter(|p| p.distance_to(my) <= me.conceal.max(me.gun_range)).collect() } else { Vec::new() };
-    let in_clip = |p: Vector2| clip.iter().all(|&c| {
-        let (u, v) = (my - c, p - c);
-        v.length() < 1.0 || wrap(u.x.atan2(u.y) - v.x.atan2(v.y)).abs() <= cover::CLIP_HALF
-    });
-    // v4 _axis: toward the anchor, turned to whichever end of it is nearer the bow; the far cone costs AWAY_RATIO.
-    let offense = |from: Vector2, deep_only: bool, near: Option<(Vector2, f32)>| {
-        let t = anchor - from;
-        let a = t.x.atan2(t.y);
-        let axis = if t.length() < 1.0 { f32::INFINITY } else if wrap(me.heading() - a).abs() > std::f32::consts::FRAC_PI_2 { wrap(a + std::f32::consts::PI) } else { a };
-        CoverArgs { offense: true, axis, cone_half: cover::CONE_HALF, away_ratio: cover::AWAY_RATIO, near, clip: clip.clone(), exclude: Vec::new(),
-            shield_ok: false, from, deep_only, allow_dark: false }
     };
     // v4 SkillDisengage.execute: CONE on the threat axis toward the guns, the away end at AWAY_RATIO; once the bow points
     // off the threat only the away cone (ahead_only: only toward); the cone turned at most CONE onto `toward`.
@@ -422,7 +387,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
                 axis = wrap(axis + off.clamp(-half, half));
             }
         }
-        CoverArgs { offense: false, axis, cone_half: half, away_ratio: ratio, near: None, clip: clip.clone(), exclude: Vec::new(),
+        CoverArgs { offense: false, axis, cone_half: half, away_ratio: ratio, near: None, clip: Vec::new(), exclude: Vec::new(),
             shield_ok: true, from: my, deep_only: false, allow_dark: !m.pinned }
     };
     let off_cone = |p: &Plan| !p.kite && !p.cover && kite.is_some_and(|a| {
@@ -431,8 +396,8 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     });
     let kite_leg = |axis: f32| {
         let leg = |a: f32| my + Vector2::new(a.sin(), a.cos()) * KITE_LEG_M;
-        let Some((lo, hi)) = m.bounds else { return leg(axis) };
-        let inside = |q: Vector2| q.x >= lo.x + KITE_EDGE_M && q.x <= hi.x - KITE_EDGE_M && q.y >= lo.y + KITE_EDGE_M && q.y <= hi.y - KITE_EDGE_M;
+        let inside = |q: Vector2| m.column.is_none_or(|c| c.contains(q)) && m.bounds.is_none_or(|(lo, hi)|
+            q.x >= lo.x + KITE_EDGE_M && q.x <= hi.x - KITE_EDGE_M && q.y >= lo.y + KITE_EDGE_M && q.y <= hi.y - KITE_EDGE_M);
         let v = Vector2::new(me.vel.x, me.vel.z);
         let moving = if v.length() > 2.0 { v.x.atan2(v.y) } else { me.heading() };
         let side = if wrap(moving - axis) >= 0.0 { 1.0 } else { -1.0 };
@@ -443,11 +408,13 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
             }
             off += KITE_OFF_STEP;
         }
-        leg(axis)
+        m.column.map_or(leg(axis), |c| c.clamp(leg(axis)))
     };
+    let hide_req = |keep: Option<Vector2>, only: Option<Vector2>, a: CoverArgs| Req { anchor: my, target: None, lo: 0.0, hi: me.gun_range, keep,
+        avoid: None, only, cover: None, escape: true, cones: Vec::new(), hide: Some(a), fire_cones: Vec::new(), moved_from: None, loose: false,
+        aim: None };
     let escape = |scan: &mut dyn FnMut(&Req) -> Option<Found>, keep: Option<Vector2>, dis: (Vector2, bool)| {
-        let hid = scan(&Req { anchor: my, target: None, lo: 0.0, hi: me.gun_range, keep, avoid: None, only: None,
-            cover: None, escape: true, cones: cones.clone(), hide: Some(defense(dis)), fire_cones: Vec::new(), moved_from: None, loose: false, aim: None });
+        let hid = scan(&Req { cones: cones.clone(), ..hide_req(keep, None, defense(dis)) });
         if let Some(f) = hid {
             return Plan { posture: Posture::Disengage, station: f.station, anchor, heading: 0.0, heading_weight: 0.0,
                 hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + REPLAN_FAST_S, serial: 0, shot: false, score: f.net, dark: f.dark,
@@ -458,9 +425,8 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
                 hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + REPLAN_FAST_S, serial: 0, shot: false, score: 0.0, dark: false,
                 anchor_id: None, kite: true, cover: false, deep: false };
         }
-        let f = scan(&Req { anchor: my, target: None, lo: 0.0, hi: me.gun_range, keep, avoid: None, only: None,
-            cover: None, escape: true, cones: if me.seen { cones.clone() } else { Vec::new() }, hide: None, fire_cones: Vec::new(), moved_from: None, loose: false, aim: None });
-        let (station, dark) = f.map_or((my, false), |f| (f.station, f.dark));
+        let f = scan(&Req { cones: if me.seen { cones.clone() } else { Vec::new() }, hide: None, ..hide_req(keep, None, defense(dis)) });
+        let (station, dark) = f.map_or((m.column.map_or(my, |c| c.clamp(my)), false), |f| (f.station, f.dark));
         Plan { posture: Posture::Disengage, station, anchor, heading: 0.0, heading_weight: 0.0, hold_radius: HOLD_RADIUS_M,
             set_at: now, hold_until: now + REPLAN_FAST_S, serial: 0, shot: false, score: f.map_or(0.0, |f| f.net), dark, anchor_id: None,
             kite: f.is_some_and(|f| f.kite), cover: false, deep: false }
@@ -468,8 +434,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     let went_dark = |p: &Plan| p.posture == Posture::Disengage && p.kite && m.cover_ok && !me.seen;
     let hold_fail = |p: &Plan, scan: &mut dyn FnMut(&Req) -> Option<Found>, loose: bool| -> Option<&'static str> {
         if p.cover {
-            return scan(&Req { anchor: my, target: None, only: Some(p.station), escape: true, hide: Some(defense(dis)), ..req(None, None, None) })
-                .is_none().then_some("hidden_lost");
+            return scan(&hide_req(None, Some(p.station), defense(dis))).is_none().then_some("hidden_lost");
         }
         let r = if loose { Req { target: None, loose: true, ..req(None, None, Some(p.station)) } } else { req(None, None, Some(p.station)) };
         match scan(&r) {
@@ -482,7 +447,6 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     };
     let still_good = |p: &Plan, scan: &mut dyn FnMut(&Req) -> Option<Found>| hold_fail(p, scan, false).is_none();
     let shot_target = picked.and_then(|c| c.0).filter(|&id| assign.target == Some(id));
-    let engage_cover = |p: &Plan| p.cover && p.posture == Posture::Engage;
 
     // v4 DDBehavior: a held spot station that lights a friend's target stands; else the torpedo boat pushes on its
     // run and the gunboat fights a shootable contact; else Spot. A torpedo boat Spot declines, lit with enemies seen,
@@ -512,123 +476,16 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     }
     assign.spot = Default::default();
 
-    // v4 _select_nav_skill: lit with a threat inside ra the close arm fights without preferring cover; a cruiser
-    // under PUSH_THREAT takes the low-threat arm first. v4 _cover_first adds DANGEROUS_SHOOTERS losing trades.
-    let nearest = view.iter().map(|(_, p)| p.distance_to(my)).fold(f32::INFINITY, f32::min);
-    let bb_on_us = me.seen && view.iter().any(|(e, p)| e.class == HullClass::Bb && p.distance_to(my) <= e.gun_range);
-    let ra = match (bb_on_us, me.hp_frac < RA_HURT_HP) {
-        (false, _) => RA_BASE_M,
-        (true, false) => RA_BB_M,
-        (true, true) if me.class == HullClass::Bb => RA_BB_HURT_M,
-        (true, true) => RA_CA_HURT_M,
-    };
-    let close_arm = !(me.class == HullClass::Ca && d.threat < PUSH_THREAT) && me.seen && nearest < ra;
-    let prefer = m.cover_ok && d.cover_first && !close_arm;
-    // v4 CA _opening: before any contact, advancing cover alone.
-    let opening = m.cover_ok && me.class == HullClass::Ca && !en.any_identified();
-    let cover_plan = |f: &Found, why: &'static str, assign: &Assignment| (Some(Plan { posture, station: f.station, anchor,
-        heading: broadside(my, anchor, me.heading()), heading_weight: 0.0, hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: f64::INFINITY,
-        serial: 0, shot: f.shot, score: 0.0, dark: false, anchor_id: picked.and_then(|c| c.0), kite: false, cover: true, deep: f.deep }), *assign, Some(why));
-    // v4 SkillCover's search, every RESEARCH_S (DEEP_RESEARCH_S for a deep upgrade) whoever asks; `cap` the ratchet.
-    let cover_search = |cs: &mut CoverState, cap: f32, upgrade: bool, scan: &mut dyn FnMut(&Req) -> Option<Found>| -> Option<Found> {
-        if now - cs.searched < if upgrade { DEEP_RESEARCH_S } else { RESEARCH_S } {
-            return None;
-        }
-        cs.searched = now;
-        let from = if cs.resume.is_finite() { cs.resume } else { my };
-        cs.resume = Vector2::INF;
-        let want = my.distance_to(anchor).max(if picked.and_then(|c| c.0).is_some() { hi } else { 0.0 }).min(cap);
-        scan(&Req { hide: Some(offense(from, upgrade, Some((anchor, want)))), ..req(None, None, None) })
-    };
-
-    // v4 SkillFight._keep_mode COVER, with _checkpoint's ratchet only when cover is preferred.
-    let mut cover_lost: Option<&'static str> = None;
-    let mut cs = assign.cover;
-    cs.block = None;
-    let engaging = posture == Posture::Engage && m.cover_ok;
-    let idle = !(assign.target.is_some() && assign.clear);
-    if engaging && prefer {
-        if !idle || !cs.cp_at.is_finite() || cs.cp_at.distance_to(anchor) > CHECKPOINT_STEP_M {
-            cs.cp_d = f32::INFINITY;
-            cs.idle_since = f64::INFINITY;
-        }
-        cs.cp_at = anchor;
-    }
-    let mut held = m.plan.filter(engage_cover).filter(|_| engaging);
-    if let Some(p) = held.filter(|p| prefer && idle && p.station.distance_to(my) <= CHECKPOINT_STEP_M) {
-        cs.idle_since = cs.idle_since.min(now);
-        if now - cs.idle_since >= CHECKPOINT_IDLE_S / m.aggression.max(0.1) as f64 {
-            cs.idle_since = f64::INFINITY;
-            cs.cp_d = cs.cp_d.min(p.station.distance_to(anchor) - CHECKPOINT_STEP_M);
-            cs.searched = f64::NEG_INFINITY;
-            held = None;
-            cover_lost = Some("checkpoint");
-        }
-    }
-    let cap = if prefer { cs.cp_d } else { f32::INFINITY };
-    let switch_cost = |route: f32, deep: bool, soft: bool| route + if deep { 0.0 } else { EDGE_PEN_M } + if soft { SOFT_PEN_M } else { 0.0 };
-    let (mut held_cost, mut soft) = (f32::INFINITY, false);
-    if let Some(p) = held {
-        let lost = if !in_clip(p.station) {
-            Some("clip")
-        } else {
-            match scan(&Req { only: Some(p.station), hide: Some(offense(my, false, None)), ..req(None, None, None) }) {
-                None => {
-                    cs.resume = p.station;
-                    Some("not_covered")
-                }
-                Some(f) => {
-                    let mut lost = None;
-                    if p.station.distance_to(my) > ARRIVED_M || f.shot {
-                        cs.blocked_since = f64::INFINITY;
-                    } else {
-                        cs.blocked_since = cs.blocked_since.min(now);
-                        if now - cs.blocked_since >= BLOCKED_S {
-                            cs.block = Some(p.station);
-                            lost = Some("no_shot_here");
-                        }
-                    }
-                    if f.targets > 0 {
-                        cs.target_at = now;
-                    } else if now - cs.target_at >= COVER_BLIND_S {
-                        lost = lost.or(Some("blind"));
-                    }
-                    soft = f.soft.is_some();
-                    held_cost = switch_cost(f.route, f.deep, soft);
-                    held = Some(Plan { deep: f.deep && !soft, ..p });
-                    lost
-                }
-            }
-        };
-        if lost.is_some() {
-            held = None;
-            cover_lost = lost;
-        }
-    }
-    if let Some(p) = held {
-        let upgrade = !p.deep && !soft;
-        let found = (upgrade || soft).then(|| cover_search(&mut cs, cap, upgrade, scan)).flatten().filter(|f| !held_cost.is_finite()
-            || switch_cost(f.route, f.deep, false) < held_cost - SWITCH_M.max(SWITCH_FRAC * held_cost));
-        assign.cover = cs;
-        if let Some(f) = found {
-            cs.target_at = now;
-            cs.blocked_since = f64::INFINITY;
-            assign.cover = cs;
-            return cover_plan(&f, if upgrade { "cover_deep" } else { "cover_better" }, &assign);
-        }
-        return (Some(Plan { heading: broadside(my, anchor, me.heading()), anchor, ..p }), assign, None);
-    }
-    assign.cover = cs;
-
-    // v4 _keep_mode STATION, checked every pass while cover is preferred.
-    if let Some(p) = m.plan.filter(|p| !engage_cover(p)) {
+    // v4 _keep_mode STATION.
+    if let Some(p) = m.plan {
         let blocked = blocked(m, &p, my, assign.target);
         let rescan = rescan_s().is_some() && p.posture == Posture::Engage && !p.cover;
         let arrived = p.posture == Posture::Engage && !rescan && p.station.distance_to(my) < p.hold_radius;
         let moved = p.posture == Posture::Engage && p.anchor.distance_to(anchor) >= ANCHOR_MOVE_M;
-        let recheck = moved || p.cover && p.posture == Posture::Disengage || prefer && p.posture == Posture::Engage && !p.kite;
+        let recheck = moved || p.cover && p.posture == Posture::Disengage;
         let fail = if p.posture != posture { Some("posture") }
             else if blocked { Some("blocked") }
+            else if p.posture == Posture::Engage && m.column.is_some_and(|c| !c.contains(p.station)) { Some("column") }
             else if let Some(f) = recheck.then(|| hold_fail(&p, scan, moved && !p.kite)).flatten() { Some(f) }
             else if lost_shot(&p, shot) { Some("lost_shot") }
             else if off_cone(&p) { Some("off_cone") }
@@ -640,7 +497,6 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         if moved && p.posture == Posture::Engage {
             assign.moved_fail = Some(fail.unwrap_or("kept"));
         }
-        // A disengage cover still hidden is kept: searched again from a turned bow, it flips to the other end.
         let again = fine && !rescan && (now >= p.hold_until || arrived) && posture == Posture::Engage
             && still_good(&p, scan);
         if fine && ((now < p.hold_until && !arrived) || again) {
@@ -650,7 +506,6 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
                 p.hold_until = now + HOLD_S;
             }
             p.heading = broadside(my, anchor, me.heading());
-            // An engage station's anchor stays where it was set, so the flank centre's drift adds up to ANCHOR_MOVE_M.
             if moved || p.posture != Posture::Engage {
                 p.anchor = anchor;
             }
@@ -661,32 +516,21 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     let reason = match m.plan {
         None => "first",
         Some(p) if p.posture != posture => "posture",
-        Some(p) if engage_cover(&p) => cover_lost.unwrap_or(if m.cover_ok { "cover_none" } else { "cover_off" }),
         Some(_) if blocked => "blocked",
         Some(p) if p.cover && p.posture == Posture::Disengage => "dis_cover_lost",
+        Some(p) if p.posture == Posture::Engage && m.column.is_some_and(|c| !c.contains(p.station)) => "column",
         Some(p) if p.posture == Posture::Engage && p.anchor.distance_to(anchor) >= ANCHOR_MOVE_M => "anchor_moved",
         Some(p) if off_cone(&p) => "ring_kite",
         Some(p) if went_dark(&p) => "went_dark",
         Some(p) if p.posture == Posture::Engage && !p.cover && p.kite != kite.is_some() => "kite_end",
         Some(p) if p.posture == Posture::Engage && !p.shot && shot_target.is_some() => "unshot",
         Some(p) if p.station.distance_to(my) < p.hold_radius && (rescan_s().is_none() || p.posture != Posture::Engage || p.cover) => "arrived",
-        Some(p) if now < p.hold_until => if prefer { "station_not_ok" } else { "no_shot" },
+        Some(p) if now < p.hold_until => "no_shot",
         Some(_) => "expired",
     };
 
     let plan = match posture {
         Posture::Engage => {
-            // v4 _choose: preferred cover (ratcheted), CA opening cover.
-            if engaging && (prefer || opening) {
-                if let Some(f) = cover_search(&mut cs, cap, false, scan) {
-                    cs.target_at = now;
-                    cs.blocked_since = f64::INFINITY;
-                    assign.cover = cs;
-                    assign.source = Some("src_cover_pref");
-                    return cover_plan(&f, cover_lost.unwrap_or(if opening { "cover_opening" } else { "cover" }), &assign);
-                }
-                assign.cover = cs;
-            }
             let prev = m.plan.filter(|p| p.posture == Posture::Engage && !p.cover);
             let keep = prev.filter(|_| matches!(reason, "expired" | "anchor_moved")).map(|p| p.station);
             let avoid = prev.filter(|_| matches!(reason, "arrived" | "blocked")).map(|p| p.station);
@@ -699,51 +543,10 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
                     heading_weight: 0.0, hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + rescan_s().unwrap_or(HOLD_S), serial: 0, shot: true, score: 0.0,
                     dark: false, anchor_id: picked.and_then(|c| c.0), kite: true, cover: false, deep: false }), assign, Some(reason));
             }
-            // Open water; within SHELTER_S of one too exposed, while threat has not fallen, only once cover finds nothing.
             let moved_from = Some((my, prev.filter(|p| p.station.distance_to(my) <= WINDOW_M).map_or(0.0, |p| p.score)));
-            let sheltered = now < assign.shelter_until && d.threat >= REENGAGE_THREAT;
-            let found = scan(&Req { moved_from, ..req(keep, avoid, None) })
-                .or_else(|| cover.and(scan(&Req { cover: None, moved_from, ..req(None, None, None) })));
-            // v4 _fight's doomed station and _brawl's tuck: disengage toward it, or into cover ahead while the guns on a
-            // brawler lie wider than a push survives; a brawler whose tuck finds no cover pushes on.
-            let doomed = !sheltered && found.as_ref().is_some_and(|f| f.negative);
-            if may_disengage && (doomed || m.brawler && m.crossfire > BRAWL_CROSSFIRE) {
-                let to = (if doomed { found.as_ref().unwrap().station } else { Vector2::INF }, m.brawler);
-                let p = escape(scan, None, to);
-                if !(m.brawler && p.kite) {
-                    assign.dis_since = now;
-                    (assign.dis_toward, assign.dis_ahead) = to;
-                    return (Some(p), assign, Some(if m.brawler { "brawl_tuck" } else { "doomed" }));
-                }
-            }
-            if let Some(f) = found.as_ref().filter(|f| !f.negative && !sheltered) {
-                assign.shelter_until = f64::NEG_INFINITY;
-                assign.source = Some(if f.station.distance_to(my) > 4000.0 { "src_station_far" } else { "src_station" });
-                return (Some(station_plan(f)), assign, Some(reason));
-            }
-            if !sheltered && found.is_some() {
-                assign.shelter_until = now + SHELTER_S;
-            }
-            // Calm with nothing in reach: close in rather than hide.
-            let lit_in_range = view.iter().any(|(e, p)| e.seen && p.distance_to(my) <= me.gun_range);
-            let calm = d.threat < DISENGAGE_THREAT && assign.target.is_none() && !lit_in_range;
-            if !calm && engaging {
-                if let Some(f) = cover_search(&mut cs, f32::INFINITY, false, scan) {
-                    cs.target_at = now;
-                    cs.blocked_since = f64::INFINITY;
-                    assign.cover = cs;
-                    assign.source = Some("src_cover_fallback");
-                    return cover_plan(&f, "cover_fallback", &assign);
-                }
-                assign.cover = cs;
-            }
-            if let Some(f) = found.as_ref() {
-                assign.source = Some(if sheltered { "src_station_sheltered" } else if calm { "src_station_calm" } else { "src_station_negative" });
-                return (Some(station_plan(f)), assign, Some(reason));
-            }
-            if let Some(p) = prev.filter(|p| p.shot && !p.kite && !lost_shot(p, shot)) {
-                assign.source = Some("src_no_shot_station");
-                return (Some(Plan { hold_until: now + rescan_s().unwrap_or(HOLD_S), ..p }), assign, Some("no_shot_station"));
+            if let Some(f) = scan(&Req { moved_from, ..req(keep, avoid, None) }) {
+                assign.source = Some(if f.negative { "src_station_negative" } else { "src_station" });
+                return (Some(station_plan(&f)), assign, Some(reason));
             }
             assign.source = Some("src_station_none");
             return (None, assign, None);
@@ -767,7 +570,7 @@ const TORP_LANE_BEARINGS: usize = 16;
 
 /// On the target's threat radius (our detection by it, or its hydro/radar), ahead of its bow on our side; else the
 /// nearest bearing on our side with a clear lane (v4 torp_mask) outside every seen enemy's sight of us or its sensor.
-fn torp_station(t: &ShipState, range: f32, me: &ShipState, my: Vector2, en: &EnemyService,
+fn torp_station(t: &ShipState, range: f32, me: &ShipState, my: Vector2, en: &EnemyService, column: Option<Column>,
         lane: &mut dyn FnMut(Vector2, &ShipState) -> bool) -> Result<Vector2, &'static str> {
     let sight = me.conceal * crate::bot5::snapshot::SPOT_SAFE;
     let edge = sight.max(t.sensor_reach()) + TORP_EDGE_PAD_M;
@@ -781,11 +584,13 @@ fn torp_station(t: &ShipState, range: f32, me: &ShipState, my: Vector2, en: &Ene
     let base = dir_or(away + tf * TORP_RUN_LEAD, away);
     let step = std::f32::consts::TAU / TORP_LANE_BEARINGS as f32;
     let dark = |st: Vector2| en.live().all(|e| e.p2().distance_to(st) > sight.max(e.sensor_reach()));
-    let (mut lit, mut blocked) = (false, false);
+    let (mut lit, mut blocked, mut off) = (false, false, false);
     for k in 0..=TORP_LANE_BEARINGS / 4 {
         for a in if k == 0 { vec![0.0] } else { vec![k as f32 * step, -(k as f32) * step] } {
             let st = tp + base.rotated(a) * range;
-            if !dark(st) {
+            if column.is_some_and(|c| !c.contains(st)) {
+                off = true;
+            } else if !dark(st) {
                 lit = true;
             } else if !lane(st, t) {
                 blocked = true;
@@ -794,7 +599,7 @@ fn torp_station(t: &ShipState, range: f32, me: &ShipState, my: Vector2, en: &Ene
             }
         }
     }
-    Err(if blocked { "torp_run_no_lane" } else if lit { "torp_run_lit" } else { "torp_run_none" })
+    Err(if blocked { "torp_run_no_lane" } else if lit { "torp_run_lit" } else if off { "torp_run_column" } else { "torp_run_none" })
 }
 
 fn blocked(m: &Member, p: &Plan, my: Vector2, target: Option<i64>) -> bool {

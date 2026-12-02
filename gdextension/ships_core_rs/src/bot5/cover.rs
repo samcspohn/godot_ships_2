@@ -82,7 +82,7 @@ fn bump(c: &Cell<u32>) {
 impl Scan<'_> {
     /// v4 CoverArgs::cost: route metres, times away_ratio in the away cone; None outside both cones, past reach, or excluded.
     fn cover_cost(&self, a: &CoverArgs, p: Vector2, d: f32) -> Option<f32> {
-        if a.near.is_some_and(|(q, r)| p.distance_to(q) >= r) || !self.in_clip(a, p) || a.exclude.iter().any(|(x, r)| x.distance_to(p) < *r) {
+        if !self.in_column(p) || a.near.is_some_and(|(q, r)| p.distance_to(q) >= r) || !self.in_clip(a, p) || a.exclude.iter().any(|(x, r)| x.distance_to(p) < *r) {
             return None;
         }
         if a.offense && self.past_front(p) {
@@ -306,7 +306,7 @@ impl Scan<'_> {
             let h = self.cover_search(&a, d)?;
             if !a.offense {
                 let t = if h.dark { h.station } else { self.tuck(&a, h.station) };
-                return Some(Hit { station: if Self::left_cones(&a, t) { h.station } else { t }, ..h });
+                return Some(Hit { station: if Self::left_cones(&a, t) || !self.in_column(t) { h.station } else { t }, ..h });
             }
             if self.cover_exact(h.station) {
                 return Some(h);

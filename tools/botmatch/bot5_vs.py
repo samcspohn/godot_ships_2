@@ -8,7 +8,7 @@ for f in sorted(glob.glob(sys.argv[1] + '/*.json')):
     for s in d['ships']:
         t = s['team_id']; dmg[t] += s.get('damage_dealt', s['main_damage'] + s.get('torpedo_damage', 0) + s.get('fire_damage', 0) + s.get('flood_damage', 0) + s.get('sec_damage', 0)); alive[t] += s['alive']
         k = ('v5' if t == v5 else 'v4', s['ship_name']); p = per[k]
-        p['n'] += 1; p['dmg'] += s['main_damage'] + s.get('torpedo_damage', 0); p['taken'] += s['damage_taken']; p['alive'] += s['alive']; p['surv'] += s['survival_time']
+        p['n'] += 1; p['dmg'] += s['main_damage'] + s.get('torpedo_damage', 0) + s.get('sec_damage', 0); p['taken'] += s['damage_taken']; p['alive'] += s['alive']; p['surv'] += s['survival_time']
     w = d.get('winning_team'); res = 'v5' if w == v5 else ('v4' if w in (0, 1) else 'draw')
     rows.append((f.split('/')[-1], res, d['win_reason'], round(d['duration']), alive[v5], alive[1 - v5], round(dmg[v5] / 1e3), round(dmg[1 - v5] / 1e3)))
     if keys:

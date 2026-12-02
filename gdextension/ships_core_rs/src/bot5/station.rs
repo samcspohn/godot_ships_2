@@ -474,6 +474,8 @@ pub struct Scan<'a> {
     pub taken: Vec<Vector2>,
     /// Own spawn and the unit vector toward the enemy's: no station past the nearest enemy that reaches it.
     pub front: Option<(Vector2, Vector2)>,
+    /// The bot's strip of the battle line: no station, cover or kite leg outside it.
+    pub column: Option<super::line::Column>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -664,7 +666,7 @@ impl Scan<'_> {
         let reach = KITE_REACH_M.max(KITE_REACH_TURNS * turn_radius);
         let n = (KITE_SWING_MAX / KITE_SWING).round() as i32;
         (0..=n).flat_map(|k| [k, -k]).map(|k| axis + k as f32 * KITE_SWING).map(|a| self.my + Vector2::new(a.sin(), a.cos()) * reach)
-            .find(|&p| self.vis.cell_of(p).is_some_and(|k| self.vis.sdf_c[k] >= self.clearance) && ok(p))
+            .find(|&p| self.in_column(p) && self.vis.cell_of(p).is_some_and(|k| self.vis.sdf_c[k] >= self.clearance) && ok(p))
     }
 
     /// A spotter's station: in its spot target's band with line of sight to it.
@@ -681,11 +683,20 @@ impl Scan<'_> {
         let lo = req.lo.min(hi);
         let mut pts: Vec<Vector2> = [lo, 0.5 * (lo + hi), hi].iter().filter(|&&r| r > 0.0).flat_map(|&r| {
             (0..RING_BEARINGS).map(move |i| req.aim.unwrap_or(req.anchor) + Vector2::from_angle(i as f32 * std::f32::consts::TAU / RING_BEARINGS as f32) * r)
-        }).filter(|&p| self.vis.cell_of(p).is_some_and(|k| self.vis.sdf_c[k] >= self.clearance) && !self.ringed(p)
-            && p.distance_to(self.my) <= self.window() && !self.past_front(p) && self.taken.iter().all(|q| q.distance_to(p) >= MATE_SEP_M)
+        }).filter(|&p| self.in_column(p) && self.vis.cell_of(p).is_some_and(|k| self.vis.sdf_c[k] >= self.clearance) && !self.ringed(p)
+            && p.distance_to(self.entry()) <= self.window() && !self.past_front(p) && self.taken.iter().all(|q| q.distance_to(p) >= MATE_SEP_M)
             && self.cone_ratio(req, p).is_some() && self.spots_must(p)).collect();
         pts.sort_unstable_by(|a, b| a.distance_to(self.my).total_cmp(&b.distance_to(self.my)));
         pts.into_iter().take(VERIFY).find(|&p| ok(p))
+    }
+
+    /// Where the window is measured from: our nearest point of the column.
+    fn entry(&self) -> Vector2 {
+        self.column.map_or(self.my, |c| c.clamp(self.my))
+    }
+
+    pub(super) fn in_column(&self, p: Vector2) -> bool {
+        self.column.is_none_or(|c| c.contains(p))
     }
 
     pub(super) fn past_front(&self, p: Vector2) -> bool {
@@ -734,9 +745,9 @@ impl Scan<'_> {
             self.foes.iter().any(near)
         };
         let fighting = !req.escape && !self.foes.is_empty();
-        placed && self.vis.sdf_c[k] >= self.clearance && self.cone_ratio(req, p).is_some()
+        placed && self.vis.sdf_c[k] >= self.clearance && self.cone_ratio(req, p).is_some() && self.in_column(p)
             && !req.avoid.is_some_and(|q| q.distance_to(p) < MOVE_ON_M)
-            && (self.foes.is_empty() || p.distance_to(self.my) <= self.window())
+            && (self.foes.is_empty() || p.distance_to(self.entry()) <= self.window())
             && !(fighting && (self.ringed(p) || self.past_front(p)))
             && (req.escape || self.taken.iter().all(|q| q.distance_to(p) >= MATE_SEP_M))
     }
@@ -839,7 +850,7 @@ impl Scan<'_> {
             why.push("empty_exact");
             return;
         }
-        let cells: Vec<usize> = self.feats.lattice.iter().map(|&k| k as usize).filter(|&k| self.vis.centres[k].distance_to(self.my) <= self.window() + 2000.0).collect();
+        let cells: Vec<usize> = self.feats.lattice.iter().map(|&k| k as usize).filter(|&k| self.vis.centres[k].distance_to(self.entry()) <= self.window() + 2000.0).collect();
         let near = |p: Vector2, f: &Foe| { let d = p.distance_to(f.at[0].at); d >= f.band.0 && d <= f.band.1 };
         let in_cone = |p: Vector2, cs: &[f32], half: f32| {
             let b = (p.x - self.my.x).atan2(p.y - self.my.y);
@@ -855,7 +866,7 @@ impl Scan<'_> {
             ("gate_none_clear", &|k, _| self.vis.sdf_c[k] >= self.clearance),
             ("gate_none_fire_cone", &|_, p| in_cone(p, &req.fire_cones, FIRE_CONE_HALF)),
             ("gate_none_cone", &|_, p| in_cone(p, &req.cones.iter().map(|c| c.0).collect::<Vec<_>>(), CONE_HALF)),
-            ("gate_none_window", &|_, p| p.distance_to(self.my) <= self.window()),
+            ("gate_none_window", &|_, p| p.distance_to(self.entry()) <= self.window()),
             ("gate_none_ring", &|_, p| !self.ringed(p)),
             ("gate_none_front", &|_, p| !self.past_front(p)),
             ("gate_none_mates", &|_, p| self.taken.iter().all(|q| q.distance_to(p) >= MATE_SEP_M)),
