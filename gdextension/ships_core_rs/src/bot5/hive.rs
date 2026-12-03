@@ -27,7 +27,6 @@ pub const DISENGAGE_THREAT: f32 = 0.4;
 const DISENGAGE_AT: f32 = 0.5;
 pub const REENGAGE_THREAT: f32 = 0.35;
 const DISENGAGE_FORCE_THREAT: f32 = 0.6;
-const DISENGAGE_MIN_S: f64 = 20.0;
 const DISENGAGE_COOLDOWN_S: f64 = 15.0;
 /// Staying out, we must outlive the time to win by this.
 pub const STAY_MARGIN: f32 = 1.25;
@@ -292,25 +291,24 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         let fresh = m.plan.is_none_or(|q| q.station != at);
         return (Some(p), assign, fresh.then_some("smoke_fight"));
     }
-    // v4: Disengage runs only while we are lit.
-    let posture = if m.smoke_hold {
+    // v4: Disengage runs only while we are lit; in our own smoke, only while some gun still reaches us.
+    let posture = if m.smoke_hold && d.ttd.is_finite() {
         if !m.plan.is_some_and(|p| p.posture == Posture::Disengage) {
             assign.dis_since = now;
             (assign.dis_toward, assign.dis_ahead) = (Vector2::INF, false);
         }
         Posture::Disengage
     } else if m.plan.is_some_and(|p| p.posture == Posture::Disengage) {
-        let held = me.seen && now - assign.dis_since < DISENGAGE_MIN_S;
         if !me.seen {
             assign.dis_left = now;
             Posture::Engage
-        } else if held || d.ttw.is_some_and(|w| d.ttd < w * STAY_MARGIN) || d.threat > REENGAGE_THREAT {
+        } else if d.threat > REENGAGE_THREAT {
             Posture::Disengage
         } else {
             assign.dis_left = now;
             Posture::Engage
         }
-    } else if me.seen && (d.ttw.is_some_and(|w| d.ttd < w) || d.threat > DISENGAGE_AT)
+    } else if me.seen && d.threat > DISENGAGE_AT
             && (now - assign.dis_left >= DISENGAGE_COOLDOWN_S || d.threat >= DISENGAGE_FORCE_THREAT) {
         assign.dis_since = now;
         (assign.dis_toward, assign.dis_ahead) = (Vector2::INF, false);

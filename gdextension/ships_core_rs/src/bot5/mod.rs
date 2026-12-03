@@ -134,6 +134,40 @@ const LANE_CLEARANCE_M: f32 = 300.0;
 const DISENGAGE_TTD_SHARE: f32 = 0.2;
 
 /// v4 threat_horizon: time to die at DISENGAGE_TTD_SHARE of the match left scores DISENGAGE_THREAT.
+const FIRING_RELOADS: f64 = 2.0;
+const FIRING_MIN_S: f64 = 10.0;
+const AIM_MATCH_M: f32 = 1000.0;
+
+/// An enemy with guns on us: its HP share per second on us, and on it from the rest of the team and from us.
+struct Fight {
+    on_me: f32,
+    others: f32,
+    mine: f32,
+}
+
+/// Damage we take (share of our HP) until every gun on us is sunk, the team's fire on each held and ours put where it
+/// sinks something soonest; an enemy nobody can sink fires until the match ends. As a time: that damage over our
+/// intake, so `ttd < ttw` exactly when we would sink first.
+fn team_ttw(fights: &[Fight], time_left: f32) -> Option<f32> {
+    let intake: f32 = fights.iter().map(|f| f.on_me).sum();
+    if intake <= 0.0 {
+        return None;
+    }
+    let mut left: Vec<(f32, &Fight)> = fights.iter().map(|f| (1.0, f)).collect();
+    let (mut t, mut taken) = (0.0f32, 0.0f32);
+    while !left.is_empty() && t < time_left {
+        let focus = left.iter().enumerate().filter(|(_, (_, f))| f.mine > 0.0)
+            .min_by(|a, b| (a.1.0 / (a.1.1.others + a.1.1.mine)).total_cmp(&(b.1.0 / (b.1.1.others + b.1.1.mine)))).map(|(k, _)| k);
+        let rate = |k: usize, f: &Fight| f.others + if Some(k) == focus { f.mine } else { 0.0 };
+        let step = left.iter().enumerate().map(|(k, (w, f))| { let r = rate(k, f); if r > 0.0 { w / r } else { f32::INFINITY } })
+            .fold(time_left - t, f32::min);
+        taken += left.iter().map(|(_, f)| f.on_me).sum::<f32>() * step;
+        t += step;
+        left = left.iter().enumerate().map(|(k, (w, f))| (w - rate(k, f) * step, *f)).filter(|(w, _)| *w > 1e-4).collect();
+    }
+    Some(taken / intake)
+}
+
 fn threat_horizon(time_left: f32) -> f32 {
     -(1.0 - hive::DISENGAGE_THREAT).ln() * DISENGAGE_TTD_SHARE * time_left.max(0.0)
 }
@@ -316,6 +350,8 @@ struct TeamHive {
     contracts: HashMap<i64, i64>,
     /// The battle line and each bot's column of it.
     line: Option<line::Line>,
+    /// Enemy id -> our ships firing on it, each with the HP share per second it takes.
+    fire_on: HashMap<i64, Vec<(i64, f32)>>,
 }
 
 #[derive(Default)]
@@ -619,13 +655,18 @@ fn shell_aspects(en: &EnemyService, curves: &Curves, threats: &HashMap<i64, [Opt
 /// The enemy believed within SOURCE_MATCH of the bearing a shell arrives from (its landing velocity), in gun range.
 fn shell_source<'a>(en: &'a EnemyService, e: &crate::projectile::manager::ShellLandingEntry) -> Option<&'a ShipState> {
     const SOURCE_MATCH: f32 = 10.0 * std::f32::consts::PI / 180.0;
+    // Unseen ships' believed positions drift: a wider cone and reach, unseen only, once no seen gun fits.
+    const UNSEEN_MATCH: f32 = 35.0 * std::f32::consts::PI / 180.0;
+    const UNSEEN_REACH: f32 = 1.6;
     let land = Vector2::new(e.landing_x, e.landing_z);
     let from = (-e.landing_vx).atan2(-e.landing_vz);
-    en.tracks().map(|t| &t.ship).filter(|s| s.p2().distance_to(land) <= s.gun_range * 1.1)
+    let best = |cone: f32, reach: f32, unseen: bool| en.tracks().map(|t| &t.ship)
+        .filter(|s| (!unseen || !s.seen) && s.p2().distance_to(land) <= s.gun_range * reach)
         .map(|s| (stance::wrap(stance::bearing(land, s.p2()) - from).abs(), s))
-        .filter(|(d, _)| *d <= SOURCE_MATCH)
+        .filter(|(d, _)| *d <= cone)
         .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, s)| s)
+        .map(|(_, s)| s);
+    best(SOURCE_MATCH, 1.1, false).or_else(|| best(UNSEEN_MATCH, UNSEEN_REACH, true))
 }
 
 /// Whether a torpedo at `at` running `v` passes within `reach` of us at any point ahead, our course held.
@@ -728,10 +769,10 @@ pub(crate) fn env_on(k: &str) -> bool {
     std::env::var(k).map_or(true, |v| v != "0")
 }
 
-/// SHIPS_BOT5_LINE_MOVE=0: the line stays on the spawn axis across the whole map (A/B).
+/// SHIPS_BOT5_LINE_MOVE=1: the line turns and narrows onto the enemy front; off, it stays on the spawn axis.
 fn lines_move() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_on("SHIPS_BOT5_LINE_MOVE"))
+    *ON.get_or_init(|| std::env::var("SHIPS_BOT5_LINE_MOVE").is_ok_and(|v| v == "1"))
 }
 
 /// SHIPS_BOT5_COLUMNS=0: no column gate (A/B).
@@ -1140,6 +1181,7 @@ impl World {
         self.time_us[3] += t0.elapsed().as_micros() as u64;
         self.ph[3] += us(t0);
         self.seat_line(team, now);
+        self.track_fire(team, now);
         let mut order: Vec<usize> = (0..self.bots.len())
             .filter(|&i| self.bots[i].team == team && self.snap.get(self.bots[i].ship_id).is_some_and(|s| s.alive))
             .collect();
@@ -1174,6 +1216,27 @@ impl World {
     }
 
     /// The battle line across the map, one column per living bot in lateral order.
+    /// Who is shooting each enemy: a bot whose guns fired lately with its aim point on the enemy's believed position.
+    fn track_fire(&mut self, team: i32, now: f64) {
+        let Some(h) = self.teams.get(&team) else { return };
+        let mut fire_on: HashMap<i64, Vec<(i64, f32)>> = HashMap::new();
+        for b in self.bots.iter().filter(|b| b.team == team) {
+            let Some(me) = self.snap.get(b.ship_id).filter(|s| s.alive) else { continue };
+            let Some(aim) = self.aim_points.get(&me.id).filter(|a| a.x.is_finite()) else { continue };
+            if now - me.fired_at as f64 > (me.reload as f64 * FIRING_RELOADS).max(FIRING_MIN_S) {
+                continue;
+            }
+            let Some(t) = h.enemies.tracks().map(|t| &t.ship).min_by(|a, b| a.p2().distance_to(*aim).total_cmp(&b.p2().distance_to(*aim))) else { continue };
+            if t.p2().distance_to(*aim) > AIM_MATCH_M {
+                continue;
+            }
+            if let Some(r) = self.kill_rate(b, me, t, me.p2().distance_to(t.p2())).filter(|&r| r > 0.0) {
+                fire_on.entry(t.id).or_default().push((me.id, r));
+            }
+        }
+        self.teams.get_mut(&team).unwrap().fire_on = fire_on;
+    }
+
     fn seat_line(&mut self, team: i32, now: f64) {
         let bounds = self.map.as_ref().map(|m| { let m = m.bind(); (Vector2::new(m.min_x, m.min_z), Vector2::new(m.max_x, m.max_z)) });
         let ships: Vec<(i64, Vector2)> = self.bots.iter().filter(|b| b.team == team)
@@ -1315,7 +1378,7 @@ impl World {
             self.bots[i].column = column;
             let holds = self.holds(i, team, me);
             let focus = self.focus_of(i, team, now);
-            let (danger, _) = self.danger(i, team, &p.spot, &holds, &focus, now);
+            let (danger, _) = self.danger(i, team, &p.spot, &focus, now);
             let engage_r = smoothed_engagement_range(&mut self.bots[i], me, engagement_range(me, danger.threat), now);
             let bands: HashMap<i64, (f32, f32)> = holds.iter().map(|(&id, h)| (id, h.band)).collect();
             let en = &self.teams[&team].enemies;
@@ -1440,10 +1503,10 @@ impl World {
                 self.tel.count(k);
             }
             if scan_trace() {
-                godot_print!("pass5 t={:.0} {} id={} my=({:.0},{:.0}) col={:?} st_u={:?} my_u={:?} st={:?} src={:?} reason={:?} posture={:?} threat={:.2} seen={}", now,
+                godot_print!("pass5 t={:.0} {} id={} my=({:.0},{:.0}) col={:?} st_u={:?} my_u={:?} st={:?} src={:?} reason={:?} posture={:?} threat={:.2} ttd={:.0} ttw={:?} seen={} shelled={}", now,
                     self.bots[i].name, me.id, me.pos.x, me.pos.z, column.map(|c| (c.u0 as i32, c.u1 as i32)),
                     column.zip(plan).map(|(c, p)| c.lat(p.station) as i32), column.map(|c| c.lat(me.p2()) as i32),
-                    plan.map(|p| (p.station.x as i32, p.station.y as i32)), assign.source, reason, plan.map(|p| p.posture), danger.threat, me.seen);
+                    plan.map(|p| (p.station.x as i32, p.station.y as i32)), assign.source, reason, plan.map(|p| p.posture), danger.threat, danger.ttd, danger.ttw.map(|w| w as i32), me.seen, now < self.bots[i].fired_on_until);
             }
             if let Some(r) = reason {
                 self.tel.release(r);
@@ -1686,7 +1749,7 @@ impl World {
     /// v4 _threat_from at `me`'s position: (rate, lost rate) as HP share per second, and time to win against every shooter.
     /// `aspect`: price at our heading, else the aspect mean (a slot the hub has not sailed us to yet).
     #[allow(clippy::too_many_arguments)]
-    fn threat_at(&self, b: &Bot, me: &ShipState, team: i32, seen: bool, aspect: bool, holds: &HashMap<i64, Hold>,
+    fn threat_at(&self, b: &Bot, me: &ShipState, team: i32, seen: bool, aspect: bool,
             focus: &HashMap<i64, Option<f32>>, now: f64, tel: &mut Vec<&'static str>) -> Option<(f32, f32, Option<f32>)> {
         let vis = self.vis.as_ref()?.bind();
         let my = me.p2();
@@ -1704,15 +1767,17 @@ impl World {
         let fire = |t: &Threat, d: f32| if aspect {
             t.fire.at(d, stance::wrap(stance::bearing(my, t.at) - me.heading()).abs().to_degrees())
         } else { t.fire.mean_at(d) };
+        // A gun whose shells are landing on us is certain, in range and has a line, wherever we believe it is.
         let share = |t: &Threat| {
             let e = t.fire.ship;
+            let on_us = b.reads.on_us(e.id, now, e.reload as f64 * ON_US_RELOADS);
             let (w, floor) = if t.seen || t.presumed { (t.weight, 0.0) }
-                else if b.reads.on_us(e.id, now, e.reload as f64 * ON_US_RELOADS) || drawn(t) { (t.weight, e.conceal) } else { (0.0, 0.0) };
+                else if on_us { (1.0, e.conceal) } else if drawn(t) { (t.weight, e.conceal) } else { (0.0, 0.0) };
             let d = t.at.distance_to(my).max(floor);
-            if w <= 0.0 || !seen || d > t.range || !lands(t) {
+            if w <= 0.0 || !(seen || on_us) || !on_us && (d > t.range || !lands(t)) {
                 return 0.0;
             }
-            w * fire(t, d) * k_in / hp / 60.0 * aim(t.at, t.range)
+            w * fire(t, d.min(t.range)) * k_in / hp / 60.0 * if on_us { 1.0 } else { aim(t.at, t.range) }
         };
         let rate: f32 = now_t.iter().zip(&ahead_t).map(|(a, f)| share(a).max(share(f))).sum();
         let share_lost = |t: &Threat| {
@@ -1726,19 +1791,25 @@ impl World {
             t.weight * fire(t, d) * k_in / hp / 60.0 * aim(t.at, t.range)
         };
         let lost_rate: f32 = now_t.iter().zip(&ahead_t).map(|(a, f)| share_lost(a).max(share_lost(f))).sum();
-        // Every enemy in ttd, killed one after another: the nearest close, then each kill time in turn.
-        let mut shooters: Vec<i64> = now_t.iter().zip(&ahead_t).filter(|(a, f)| share(a) > 0.0 || share(f) > 0.0).map(|(a, _)| a.fire.ship.id).collect();
-        shooters.sort_unstable();
-        shooters.dedup();
-        let mut close = f32::INFINITY;
-        let mut kills = 0.0f32;
-        for t in shooters.iter().filter_map(|id| en.ship(*id)) {
-            let Some(want) = holds.get(&t.id).map(|h| h.trade.range) else { tel.push("ttw_shooter_no_hold"); continue };
-            let Some(r) = self.kill_rate(b, me, t, want).filter(|&r| r > 0.0) else { tel.push("ttw_shooter_no_kill"); continue };
-            close = close.min((my.distance_to(t.p2()) - me.gun_range.max(want)).max(0.0));
-            kills += 1.0 / r;
+        let mut on_me: HashMap<i64, f32> = HashMap::new();
+        for (a, f) in now_t.iter().zip(&ahead_t) {
+            let q = share(a).max(share(f));
+            if q > 0.0 {
+                *on_me.entry(a.fire.ship.id).or_default() += q;
+            }
         }
-        Some((rate, lost_rate, (kills > 0.0).then(|| close / me.max_speed.max(1.0) + kills)))
+        let fire_on = &self.teams[&team].fire_on;
+        let fights: Vec<Fight> = on_me.iter().filter_map(|(id, &q)| {
+            let t = en.ship(*id)?;
+            let others: f32 = fire_on.get(id).map_or(0.0, |v| v.iter().filter(|s| s.0 != me.id).map(|s| s.1).sum());
+            let d = my.distance_to(t.p2());
+            let mine = if d <= me.gun_range { self.kill_rate(b, me, t, d).unwrap_or(0.0) } else { 0.0 };
+            if others + mine <= 0.0 {
+                tel.push("ttw_unanswered");
+            }
+            Some(Fight { on_me: q, others, mine })
+        }).collect();
+        Some((rate, lost_rate, team_ttw(&fights, self.time_left.max(1.0))))
     }
 
     /// HP share of `t` per second our guns take from `d`.
@@ -1748,7 +1819,7 @@ impl World {
         })
     }
 
-    fn danger(&self, i: usize, team: i32, spot: &HashMap<i64, SpotNeed>, holds: &HashMap<i64, Hold>,
+    fn danger(&self, i: usize, team: i32, spot: &HashMap<i64, SpotNeed>,
             focus: &HashMap<i64, Option<f32>>, now: f64) -> (Danger, Vec<&'static str>) {
         let b = &self.bots[i];
         let (Some(me), Some(vis)) = (self.snap.get(b.ship_id), &self.vis) else { return Default::default() };
@@ -1761,10 +1832,10 @@ impl World {
         let horizon = threat_horizon(self.time_left);
         // Disengage reads the threat we would draw firing from here: only hidden cover lets it end.
         let bloom = if b.plan.is_some_and(|p| p.dark && p.posture != Posture::Disengage) { me.conceal } else { me.conceal.max(me.gun_range) };
-        let seen = field.seen_at(&vis, k, bloom);
+        let seen = me.seen || field.seen_at(&vis, k, bloom);
         drop(vis);
         let mut tel = Vec::new();
-        let Some((rate, lost_rate, ttw)) = self.threat_at(b, me, team, seen, true, holds, focus, now, &mut tel) else { return Default::default() };
+        let Some((rate, lost_rate, ttw)) = self.threat_at(b, me, team, seen, true, focus, now, &mut tel) else { return Default::default() };
         let threat = 1.0 - (-horizon * rate).exp();
         let ttd = if rate > 0.0 { 1.0 / rate } else { f32::INFINITY };
         let kill = |t: &ShipState, d: f32| self.kill_rate(b, me, t, d);
@@ -3114,5 +3185,25 @@ impl BotWorld {
             }
         }
         d
+    }
+}
+
+#[cfg(test)]
+mod team_ttw_tests {
+    use super::{team_ttw, Fight};
+
+    #[test]
+    fn lone_duel_matches_trade() {
+        let w = team_ttw(&[Fight { on_me: 0.01, others: 0.0, mine: 0.02 }], 1000.0).unwrap();
+        assert!((w - 50.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn team_fire_shortens_and_unanswered_runs_to_the_end() {
+        let alone = team_ttw(&[Fight { on_me: 0.001, others: 0.0, mine: 0.001 }, Fight { on_me: 0.001, others: 0.0, mine: 0.001 }], 5000.0).unwrap();
+        let helped = team_ttw(&[Fight { on_me: 0.001, others: 0.01, mine: 0.001 }, Fight { on_me: 0.001, others: 0.01, mine: 0.001 }], 5000.0).unwrap();
+        assert!(helped < alone / 5.0);
+        let stuck = team_ttw(&[Fight { on_me: 0.0001, others: 0.0, mine: 0.0 }], 300.0).unwrap();
+        assert!((stuck - 300.0).abs() < 1e-2 && stuck < 1.0 / 0.0001);
     }
 }
