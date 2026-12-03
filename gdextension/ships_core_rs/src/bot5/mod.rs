@@ -728,6 +728,18 @@ pub(crate) fn env_on(k: &str) -> bool {
     std::env::var(k).map_or(true, |v| v != "0")
 }
 
+/// SHIPS_BOT5_LINE_MOVE=0: the line stays on the spawn axis across the whole map (A/B).
+fn lines_move() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on("SHIPS_BOT5_LINE_MOVE"))
+}
+
+/// SHIPS_BOT5_COLUMNS=0: no column gate (A/B).
+fn columns_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on("SHIPS_BOT5_COLUMNS"))
+}
+
 fn scan_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SHIPS_BOT5_SCAN_TRACE").is_some())
@@ -1127,7 +1139,7 @@ impl World {
         self.update_field(team);
         self.time_us[3] += t0.elapsed().as_micros() as u64;
         self.ph[3] += us(t0);
-        self.seat_line(team);
+        self.seat_line(team, now);
         let mut order: Vec<usize> = (0..self.bots.len())
             .filter(|&i| self.bots[i].team == team && self.snap.get(self.bots[i].ship_id).is_some_and(|s| s.alive))
             .collect();
@@ -1162,7 +1174,7 @@ impl World {
     }
 
     /// The battle line across the map, one column per living bot in lateral order.
-    fn seat_line(&mut self, team: i32) {
+    fn seat_line(&mut self, team: i32, now: f64) {
         let bounds = self.map.as_ref().map(|m| { let m = m.bind(); (Vector2::new(m.min_x, m.min_z), Vector2::new(m.max_x, m.max_z)) });
         let ships: Vec<(i64, Vector2)> = self.bots.iter().filter(|b| b.team == team)
             .filter_map(|b| self.snap.get(b.ship_id).filter(|s| s.alive).map(|s| (s.id, s.p2()))).collect();
@@ -1171,7 +1183,16 @@ impl World {
             let (Some(own), Some(enemy), Some((lo, hi))) = (h.enemies.own_spawn, h.enemies.enemy_spawn, bounds) else { return };
             h.line = Some(line::Line::new(own, enemy, lo, hi));
         }
-        h.line.as_mut().unwrap().seat(&ships);
+        let l = h.line.as_mut().unwrap();
+        l.seat(&ships);
+        if now >= l.next && lines_move() {
+            l.next = now + line::UPDATE_S;
+            let enemies: Vec<(Vector2, f32)> = h.enemies.tracks().map(|t| (t.pos(), t.weight())).collect();
+            l.aim(&ships.iter().map(|s| s.1).collect::<Vec<_>>(), &enemies);
+            if scan_trace() {
+                godot_print!("line5 t={:.0} team={} fwd=({:.2},{:.2}) u=({:.0},{:.0}) n={}", now, team, l.fwd.x, l.fwd.y, l.u0, l.u1, l.ids.len());
+            }
+        }
     }
 
     /// Per enemy in the field, the band v4's trade holds bot `i` to, and whether its secondaries win it up close.
@@ -1290,7 +1311,7 @@ impl World {
             p.next += 1;
             let snap = &self.snap;
             let Some(me) = snap.get(self.bots[i].ship_id).filter(|s| s.alive) else { continue };
-            let column = self.teams[&team].line.as_ref().and_then(|l| l.column(me.id));
+            let column = self.teams[&team].line.as_ref().filter(|_| columns_on()).and_then(|l| l.column(me.id));
             self.bots[i].column = column;
             let holds = self.holds(i, team, me);
             let focus = self.focus_of(i, team, now);
