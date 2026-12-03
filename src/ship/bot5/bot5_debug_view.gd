@@ -160,16 +160,16 @@ static func _draw_team(team: Dictionary, b: Dictionary) -> void:
 	_draw_columns(team.get("columns", []), int(b.get("ship_id", 0)))
 
 
-## Column edges of the battle line, 20 km toward the enemy from the line; the followed bot's column brighter.
+## Fan sector edges from our side to just past the enemy centre; the followed bot's sector brighter.
 static func _draw_columns(cols: Array, me: int) -> void:
+	var up := Vector3(0.0, 15.0, 0.0)
 	for c: Dictionary in cols:
 		var col := Color(1.0, 1.0, 1.0, 0.8 if int(c.ship) == me else 0.25)
-		var fwd: Vector3 = c.fwd
-		for e: Vector3 in [c.a, c.b]:
-			Debug.draw_line(e + Vector3(0.0, 15.0, 0.0), e + fwd * 40000.0 + Vector3(0.0, 15.0, 0.0), col)
+		Debug.draw_line((c.a_from as Vector3) + up, (c.a_to as Vector3) + up, col)
+		Debug.draw_line((c.b_from as Vector3) + up, (c.b_to as Vector3) + up, col)
 		if int(c.ship) == me:
-			var mid := ((c.a as Vector3) + (c.b as Vector3)) * 0.5 + fwd * 10000.0
-			Debug.draw_label(mid + Vector3(0.0, 150.0, 0.0), "my column", col, 14)
+			var mid := ((c.a_from as Vector3) + (c.b_from as Vector3)) * 0.5
+			Debug.draw_label(mid + Vector3(0.0, 150.0, 0.0), "my sector", col, 14)
 
 
 static func _summary(b: Dictionary, now: float) -> String:
@@ -179,7 +179,7 @@ static func _summary(b: Dictionary, now: float) -> String:
 		var sf = instance_from_id(int(b.spot_for))
 		lines.append("flank spotter: %s" % [(sf as Ship).ship_name if sf is Ship else "?"])
 	if b.has("column"):
-		lines.append("column %s" % b.column)
+		lines.append("sector %s" % b.column)
 	lines.append("band %.1f-%.1f km" % [float(b.get("band_lo", 0.0)) / 1000.0, float(b.get("band_hi", 0.0)) / 1000.0])
 	var tgt := "no target"
 	var tid := int(b.get("target", 0))

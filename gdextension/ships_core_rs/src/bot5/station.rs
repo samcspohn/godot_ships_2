@@ -52,6 +52,8 @@ const VERIFY: usize = 32;
 const RING_BEARINGS: usize = 36;
 /// Guns that reach a station from bearings spread wider than this crossfire it (v4's brawl limit).
 const CROSSFIRE: f32 = std::f32::consts::FRAC_PI_2;
+const UNCROSS_STEP_M: f32 = 300.0;
+const UNCROSS_STEPS: usize = 80;
 /// No contact yet: HP share per minute a station is worth for being hidden from the anchor, and for flanking it.
 const OPEN_COVER_W: f32 = 0.05;
 const OPEN_FLANK_W: f32 = 0.05;
@@ -508,6 +510,9 @@ struct Eval {
     exposure: f32,
     net: f32,
     dark: bool,
+    /// The cell scored: the one asked for, or where it walked to out of crossfire.
+    at: usize,
+    walked: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -588,14 +593,17 @@ impl Scan<'_> {
                 (u.angle_to(v).abs() / OPEN_FLANK_RAD).min(1.0)
             });
             let net = OPEN_COVER_W * hidden + OPEN_FLANK_W * flank - x;
-            return (d >= req.lo && d <= req.hi).then_some(Eval { value: 0.0, spot: 0.0, exposure: x, net, dark: false });
+            return (d >= req.lo && d <= req.hi).then_some(Eval { value: 0.0, spot: 0.0, exposure: x, net, dark: false, at: k, walked: false });
         }
         if req.escape {
             let dark = self.dark_ok;
             let x = (0..1 + full as usize).map(|m| exposure_at(&self.threats[m], has(&self.seen[m][dark as usize], k), k, p))
                 .fold(0.0, f32::max) * self.k_in / self.my_hp;
-            return Some(Eval { value: 0.0, spot: 0.0, exposure: x, net: -self.risk * x, dark });
+            return Some(Eval { value: 0.0, spot: 0.0, exposure: x, net: -self.risk * x, dark, at: k, walked: false });
         }
+        let at = self.uncross(k, full)?;
+        let walked = at != k;
+        let (k, p) = (at, self.vis.centres[at]);
         let spread = self.spread(p, req.anchor);
         let mut best: Option<Eval> = None;
         for dark in [false, true] {
@@ -603,11 +611,12 @@ impl Scan<'_> {
             if dark && (!self.dark_ok || !self.foes.iter().any(|f| f.must)) {
                 continue;
             }
-            let mut e = Eval { value: 0.0, spot: 0.0, exposure: 0.0, net: f32::INFINITY, dark };
+            let mut e = Eval { value: 0.0, spot: 0.0, exposure: 0.0, net: f32::INFINITY, dark, at: k, walked };
             let mut worst_x = 0.0f32;
             for m in 0..1 + full as usize {
                 let (value, spot, n_range, n_band, primary) = self.offence(k, p, m, req, dark);
-                if m == 0 && !(if dark { spot > 0.0 } else { primary && n_range >= need && (req.loose || n_band >= 1) }) {
+                // A walked station is where the engagement range must end: it keeps whatever shots it still has.
+                if m == 0 && !walked && !(if dark { spot > 0.0 } else { primary && n_range >= need && (req.loose || n_band >= 1) }) {
                     e.net = f32::NEG_INFINITY;
                     break;
                 }
@@ -620,7 +629,7 @@ impl Scan<'_> {
                 }
                 e.net = e.net.min(value * spread + spot - self.risk * x);
             }
-            if req.cover.is_some_and(|c| worst_x > c) || (0..1 + full as usize).any(|m| self.crossfire(m, k, p, dark) > CROSSFIRE) {
+            if req.cover.is_some_and(|c| worst_x > c) {
                 continue;
             }
             if e.net.is_finite() {
@@ -706,13 +715,46 @@ impl Scan<'_> {
     }
 
     /// Narrowest arc holding the bearings of every threat whose shells land on cell k while it is seen; 0 for one or none.
+    /// Cell k, or the first cell walking away from the guns reaching it (slid back into our column) whose guns span at
+    /// most CROSSFIRE, now and, when `full`, ahead; None if the walk hits land, stalls on the column edge or runs out.
+    fn uncross(&self, k: usize, full: bool) -> Option<usize> {
+        let crossed = |j: usize| (0..1 + full as usize).any(|m| self.crossfire(m, j, self.vis.centres[j], false) > CROSSFIRE);
+        let (mut j, mut p) = (k, self.vis.centres[k]);
+        for _ in 0..UNCROSS_STEPS {
+            if !crossed(j) {
+                return Some(j);
+            }
+            let away = self.threats[0].iter().filter(|t| self.reaches(t, j, p))
+                .fold(Vector2::ZERO, |a, t| a + (p - t.at).normalized_or_zero()).normalized_or_zero();
+            if away == Vector2::ZERO {
+                self.why.borrow_mut().push("uncross_no_away");
+                return None;
+            }
+            let q = self.column.map_or(p + away * UNCROSS_STEP_M, |c| c.clamp(p + away * UNCROSS_STEP_M));
+            if q.distance_to(p) < UNCROSS_STEP_M * 0.25 {
+                self.why.borrow_mut().push("uncross_stall");
+                return None;
+            }
+            p = q;
+            let Some(c) = self.vis.cell_of(p).filter(|&c| self.vis.sdf_c[c] >= self.clearance) else {
+                self.why.borrow_mut().push("uncross_land");
+                return None;
+            };
+            j = c;
+        }
+        self.why.borrow_mut().push("uncross_steps");
+        None
+    }
+
+    fn reaches(&self, t: &Threat, k: usize, p: Vector2) -> bool {
+        t.at.distance_to(p) <= t.range && t.row.is_none_or(|r| r[k / 64].load(Relaxed) >> (k % 64) & 1 != 0)
+    }
+
     fn crossfire(&self, m: usize, k: usize, p: Vector2, dark: bool) -> f32 {
         if !has(&self.seen[m][dark as usize], k) {
             return 0.0;
         }
-        let mut b: Vec<f32> = self.threats[m].iter().filter(|t| {
-            t.at.distance_to(p) <= t.range && t.row.is_none_or(|r| r[k / 64].load(Relaxed) >> (k % 64) & 1 != 0)
-        }).map(|t| (t.at.x - p.x).atan2(t.at.y - p.y)).collect();
+        let mut b: Vec<f32> = self.threats[m].iter().filter(|t| self.reaches(t, k, p)).map(|t| (t.at.x - p.x).atan2(t.at.y - p.y)).collect();
         arc_of(&mut b)
     }
 
@@ -825,7 +867,10 @@ impl Scan<'_> {
             d.kinds[kind.min(2) as usize] += 1;
             d.evaluated += 1;
             let Some(e) = self.eval(k, req, need, false) else { continue };
-            let p = self.vis.centres[k];
+            let (k, p) = (e.at, self.vis.centres[e.at]);
+            if quick.iter().any(|c| c.k == k) {
+                continue;
+            }
             let (s, t) = score(k, p, e.net, false);
             quick.push(Cand { k, p, e, score: s, transit_s: t });
         }
@@ -837,8 +882,12 @@ impl Scan<'_> {
                 continue;
             }
             let Some(e) = self.eval(c.k, req, need, true) else { continue };
-            let (s, t) = score(c.k, c.p, e.net, true);
-            out.push(Cand { k: c.k, p: c.p, e, score: s, transit_s: t });
+            let (k, p) = (e.at, self.vis.centres[e.at]);
+            if out.iter().any(|o| o.k == k) {
+                continue;
+            }
+            let (s, t) = score(k, p, e.net, true);
+            out.push(Cand { k, p, e, score: s, transit_s: t });
         }
         out
     }
@@ -913,6 +962,9 @@ impl Scan<'_> {
         if let Some(q) = req.only {
             let k = v.cell_of(q)?;
             let e = self.eval(k, req, MIN_IN_RANGE.min(self.foes.len()), true).or_else(|| self.eval(k, req, 1, true))?;
+            if e.walked {
+                return None;
+            }
             let needs = !req.escape && self.hard_primary(req);
             return (!needs || exact(q)).then(|| found(&Cand { k, p: q, e, score: e.net, transit_s: 0.0 }, needs, e.net < 0.0, 1));
         }
@@ -940,7 +992,7 @@ impl Scan<'_> {
         }
         cands.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then(a.transit_s.total_cmp(&b.transit_s)));
         let n = cands.len();
-        let needs_shot = |_: &Cand| !req.escape && self.hard_primary(req);
+        let needs_shot = |c: &Cand| !req.escape && !c.e.walked && self.hard_primary(req);
         let keep_k = req.keep.and_then(|q| v.cell_of(q));
         let mut point = |c: &Cand| -> Option<Vector2> { (!needs_shot(c) || exact(c.p)).then_some(c.p) };
         let mut chosen: Option<(usize, bool, Vector2)> = None;

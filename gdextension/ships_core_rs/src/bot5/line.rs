@@ -1,51 +1,66 @@
 use godot::prelude::*;
+use std::f32::consts::{FRAC_PI_2, PI};
 
-/// A strip of the map running from our spawn toward the enemy's, between two offsets across the battle line.
+pub const UPDATE_S: f64 = 8.0;
+/// A centre this far behind the enemy makes the sectors parallel columns.
+pub const R_MAX: f32 = 2.0e6;
+const SPAN_MAX: f32 = PI;
+const TURN_MAX: f32 = 15.0 * PI / 180.0;
+const TURN_MIN: f32 = 5.0 * PI / 180.0;
+/// R moves at most this factor per update, and not at all within R_DEADBAND (log) of its goal.
+const R_STEP: f32 = 2.0;
+const R_DEADBAND: f32 = 0.1;
+const R_FLOOR_M: f32 = 500.0;
+const SHIFT_MAX_M: f32 = 2000.0;
+const SHIFT_MIN_M: f32 = 500.0;
+const DEPTH_MIN_M: f32 = 1000.0;
+
+/// A wedge of bearings from the fan's centre; the bot keeps its stations inside it.
 #[derive(Clone, Copy, Debug)]
 pub struct Column {
-    pub origin: Vector2,
-    pub right: Vector2,
-    pub u0: f32,
-    pub u1: f32,
+    pub centre: Vector2,
+    /// From the centre toward our side.
+    pub back: Vector2,
+    pub a0: f32,
+    pub a1: f32,
 }
 
 impl Column {
-    pub fn lat(&self, p: Vector2) -> f32 {
-        (p - self.origin).dot(self.right)
+    pub fn ang(&self, p: Vector2) -> f32 {
+        let v = p - self.centre;
+        v.dot(self.back.rotated(FRAC_PI_2)).atan2(v.dot(self.back))
     }
 
     pub fn contains(&self, p: Vector2) -> bool {
-        (self.u0..=self.u1).contains(&self.lat(p))
+        (self.a0..=self.a1).contains(&self.ang(p))
     }
 
-    /// `p` moved straight across the line into the column.
+    /// `p` swung about the centre onto the nearest edge.
     pub fn clamp(&self, p: Vector2) -> Vector2 {
-        let u = self.lat(p);
-        p + self.right * (u.clamp(self.u0, self.u1) - u)
+        let a = self.ang(p);
+        let t = a.clamp(self.a0, self.a1);
+        if t == a { p } else { self.centre + (p - self.centre).rotated(t - a) }
     }
 
-    pub fn centre(&self) -> f32 {
-        0.5 * (self.u0 + self.u1)
+    pub fn ray(&self, a: f32, r: f32) -> Vector2 {
+        self.centre + self.back.rotated(a) * r
     }
 }
 
-pub const UPDATE_S: f64 = 8.0;
-const TURN_MAX: f32 = 15.0 * std::f32::consts::PI / 180.0;
-const TURN_MIN: f32 = 5.0 * std::f32::consts::PI / 180.0;
-/// Beyond the enemy's lateral span on each side.
-const FRONT_PAD_M: f32 = 8000.0;
-const SHIFT_MAX_M: f32 = 2000.0;
-const SHIFT_MIN_M: f32 = 500.0;
-
-/// The battle line: perpendicular to our centroid -> the enemy's, across the enemy front, split into one column per bot.
+/// The fan: a centre R beyond the enemy on the line from our centre through theirs, its bearings over the map (at most
+/// SPAN_MAX) dealt one even sector per bot. R = w·D/(W − w), W the enemy front's first width: a front of width W at depth D
+/// converges to the enemy's now w, so an unthinned enemy gives columns and a clumped one gets surrounded. Not our own
+/// width: our sectors spread us, which would close the fan at once.
 pub struct Line {
-    pub origin: Vector2,
+    pub enemy: Vector2,
     pub fwd: Vector2,
-    pub right: Vector2,
-    pub u0: f32,
-    pub u1: f32,
-    /// Ship id per column, in lateral order.
+    pub r: f32,
+    pub a0: f32,
+    pub a1: f32,
+    /// Ship id per sector, in bearing order.
     pub ids: Vec<i64>,
+    pub w0: Option<f32>,
+    pub w: f32,
     lo: Vector2,
     hi: Vector2,
     pub next: f64,
@@ -54,18 +69,29 @@ pub struct Line {
 impl Line {
     pub fn new(own: Vector2, enemy: Vector2, lo: Vector2, hi: Vector2) -> Self {
         let fwd = (enemy - own).normalized_or_zero();
-        let mut l = Line { origin: own, fwd, right: Vector2::new(fwd.y, -fwd.x), u0: 0.0, u1: 0.0, ids: Vec::new(), lo, hi, next: 0.0 };
-        (l.u0, l.u1) = l.map_span();
+        let mut l = Line { enemy, fwd, r: R_MAX, a0: 0.0, a1: 0.0, ids: Vec::new(), w0: None, w: 0.0, lo, hi, next: 0.0 };
+        (l.a0, l.a1) = l.span();
         l
     }
 
-    fn map_span(&self) -> (f32, f32) {
-        let (lo, hi) = (self.lo, self.hi);
-        let us = [lo, hi, Vector2::new(lo.x, hi.y), Vector2::new(hi.x, lo.y)].map(|c| (c - self.origin).dot(self.right));
-        (us.iter().copied().fold(f32::INFINITY, f32::min), us.iter().copied().fold(f32::NEG_INFINITY, f32::max))
+    pub fn centre(&self) -> Vector2 {
+        self.enemy + self.fwd * self.r
     }
 
-    /// Turns toward the enemy's weighted centre and spans its front, both rate-limited so held stations survive.
+    fn frame(&self) -> Column {
+        Column { centre: self.centre(), back: -self.fwd, a0: self.a0, a1: self.a1 }
+    }
+
+    fn span(&self) -> (f32, f32) {
+        let f = self.frame();
+        let (lo, hi) = (self.lo, self.hi);
+        let a = [lo, hi, Vector2::new(lo.x, hi.y), Vector2::new(hi.x, lo.y)].map(|c| f.ang(c));
+        let a0 = a.iter().copied().fold(f32::INFINITY, f32::min).max(-SPAN_MAX * 0.5);
+        let a1 = a.iter().copied().fold(f32::NEG_INFINITY, f32::max).min(SPAN_MAX * 0.5);
+        (a0, a1)
+    }
+
+    /// Turns toward the enemy's weighted centre and sets R from both fronts' widths, rate-limited so held stations survive.
     pub fn aim(&mut self, own: &[Vector2], enemies: &[(Vector2, f32)]) {
         let wsum: f32 = enemies.iter().map(|e| e.1).sum();
         if own.is_empty() || wsum <= 0.0 {
@@ -78,41 +104,54 @@ impl Line {
             let turn = self.fwd.angle_to(want);
             if turn.abs() >= TURN_MIN {
                 self.fwd = self.fwd.rotated(turn.clamp(-TURN_MAX, TURN_MAX)).normalized();
-                self.right = Vector2::new(self.fwd.y, -self.fwd.x);
             }
         }
-        let lat = |p: Vector2| (p - self.origin).dot(self.right);
-        let (m0, m1) = self.map_span();
-        let e0 = enemies.iter().map(|e| lat(e.0)).fold(f32::INFINITY, f32::min) - FRONT_PAD_M;
-        let e1 = enemies.iter().map(|e| lat(e.0)).fold(f32::NEG_INFINITY, f32::max) + FRONT_PAD_M;
-        let step = |cur: f32, to: f32| if (to - cur).abs() < SHIFT_MIN_M { cur } else { cur + (to - cur).clamp(-SHIFT_MAX_M, SHIFT_MAX_M) };
-        self.u0 = step(self.u0, e0.max(m0)).max(m0);
-        self.u1 = step(self.u1, e1.min(m1)).min(m1);
+        let shift = theirs - self.enemy;
+        if shift.length() >= SHIFT_MIN_M {
+            self.enemy += shift.limit_length(Some(SHIFT_MAX_M));
+        }
+        let right = self.fwd.rotated(-FRAC_PI_2);
+        let width = |ps: &mut dyn Iterator<Item = Vector2>| {
+            let (lo, hi) = ps.map(|p| p.dot(right)).fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), u| (a.min(u), b.max(u)));
+            hi - lo
+        };
+        let w_them = width(&mut enemies.iter().map(|e| e.0));
+        let w_us = *self.w0.get_or_insert(w_them);
+        self.w = w_them;
+        let depth = (self.enemy - mine).dot(self.fwd).max(DEPTH_MIN_M);
+        let goal = if w_us > w_them { (w_them * depth / (w_us - w_them)).min(R_MAX) } else { R_MAX };
+        if goal < R_FLOOR_M && self.r < R_FLOOR_M {
+            self.r = goal;
+        } else if (goal.max(1.0) / self.r.max(1.0)).ln().abs() >= R_DEADBAND {
+            self.r = goal.clamp(self.r / R_STEP, self.r * R_STEP).min(R_MAX);
+        }
+        (self.a0, self.a1) = self.span();
     }
 
-    /// Living ships keep their lateral order; a change in who is alive re-deals the columns in that order.
+    /// Living ships keep their bearing order; a change in who is alive re-deals the sectors in that order.
     pub fn seat(&mut self, ships: &[(i64, Vector2)]) {
         let alive = |id: &i64| ships.iter().any(|s| s.0 == *id);
-        let same = self.ids.len() == ships.len() && self.ids.iter().all(alive);
-        if same {
+        if self.ids.len() == ships.len() && self.ids.iter().all(alive) {
             return;
         }
+        let f = self.frame();
+        let n = self.ids.len();
         let mut order: Vec<(i64, f32)> = ships.iter().map(|&(id, p)| {
             let kept = self.ids.iter().position(|x| *x == id);
-            (id, kept.map_or_else(|| (p - self.origin).dot(self.right), |k| self.u0 + (k as f32 + 0.5) * self.width(self.ids.len())))
+            (id, kept.map_or_else(|| f.ang(p), |k| self.a0 + (k as f32 + 0.5) * self.width(n)))
         }).collect();
         order.sort_by(|a, b| a.1.total_cmp(&b.1));
         self.ids = order.into_iter().map(|o| o.0).collect();
     }
 
     fn width(&self, n: usize) -> f32 {
-        (self.u1 - self.u0) / n.max(1) as f32
+        (self.a1 - self.a0) / n.max(1) as f32
     }
 
     pub fn column(&self, id: i64) -> Option<Column> {
         let k = self.ids.iter().position(|x| *x == id)?;
         let w = self.width(self.ids.len());
-        Some(Column { origin: self.origin, right: self.right, u0: self.u0 + k as f32 * w, u1: self.u0 + (k + 1) as f32 * w })
+        Some(Column { a0: self.a0 + k as f32 * w, a1: self.a0 + (k + 1) as f32 * w, ..self.frame() })
     }
 }
 
@@ -125,13 +164,14 @@ mod tests {
     }
 
     #[test]
-    fn columns_tile_the_line_in_lateral_order() {
+    fn far_centre_gives_columns_in_lateral_order() {
         let mut l = line();
         l.seat(&[(1, Vector2::new(5000.0, -9000.0)), (2, Vector2::new(-5000.0, -9000.0)), (3, Vector2::new(0.0, -9000.0))]);
-        let c = [2, 3, 1].map(|id| l.column(id).unwrap());
-        assert!((c[0].u1 - c[1].u0).abs() < 1e-3 && (c[1].u1 - c[2].u0).abs() < 1e-3);
-        assert!((c[0].u0 - l.u0).abs() < 1e-3 && (c[2].u1 - l.u1).abs() < 1e-3);
-        assert!(c[1].contains(l.origin + l.right * c[1].centre() + l.fwd * 3000.0));
+        let c = l.column(3).unwrap();
+        assert!(c.contains(Vector2::new(0.0, -9000.0)) && c.contains(Vector2::new(0.0, 9000.0)));
+        assert!(!c.contains(Vector2::new(5000.0, 0.0)) && !c.contains(Vector2::new(-5000.0, 0.0)));
+        let mid = |id| { let c = l.column(id).unwrap(); c.ray(0.5 * (c.a0 + c.a1), l.r + 9000.0).x };
+        assert!(mid(1) * mid(2) < 0.0 && mid(1) > 0.0);
     }
 
     #[test]
@@ -145,28 +185,29 @@ mod tests {
     }
 
     #[test]
-    fn aim_turns_capped_and_spans_the_enemy_front() {
+    fn clamp_swings_about_the_centre() {
         let mut l = line();
-        let own = [Vector2::new(0.0, -9000.0)];
-        let enemies = [(Vector2::new(-9000.0, 0.0), 1.0)];
-        l.aim(&own, &enemies);
-        assert!((l.fwd.angle_to(Vector2::new(0.0, 1.0)).abs() - TURN_MAX).abs() < 1e-3);
-        for _ in 0..20 {
-            l.aim(&own, &enemies);
-        }
-        let want = (enemies[0].0 - own[0]).normalized();
-        assert!(l.fwd.angle_to(want).abs() < TURN_MIN);
-        let e = (enemies[0].0 - l.origin).dot(l.right);
-        assert!((l.u0 - (e - FRONT_PAD_M)).abs() < SHIFT_MIN_M + 1.0 || l.u0 >= l.map_span().0 - 1.0);
-        assert!(l.u1 - l.u0 <= 2.0 * FRONT_PAD_M + 2.0 * SHIFT_MIN_M);
+        l.r = 20000.0;
+        let c = Column { a0: 0.0, a1: 0.1, ..l.frame() };
+        let p = Vector2::new(-5000.0, 4000.0);
+        let q = c.clamp(p);
+        assert!((c.ang(q) - c.ang(p).clamp(c.a0, c.a1)).abs() < 1e-4);
+        assert!(((q - c.centre).length() - (p - c.centre).length()).abs() < 1.0);
     }
 
     #[test]
-    fn clamp_moves_across_only() {
-        let l = line();
-        let c = Column { origin: l.origin, right: l.right, u0: 0.0, u1: 1000.0 };
-        let q = c.clamp(Vector2::new(-5000.0, 4000.0));
-        assert!(c.contains(q));
-        assert!(((q - Vector2::new(-5000.0, 4000.0)).dot(l.fwd)).abs() < 1e-2);
+    fn clumped_enemy_closes_the_fan_to_at_most_half_a_turn() {
+        let mut l = line();
+        let own: Vec<Vector2> = (-5..=5).map(|i| Vector2::new(i as f32 * 4000.0, -9000.0)).collect();
+        let even: Vec<(Vector2, f32)> = (-5..=5).map(|i| (Vector2::new(i as f32 * 2000.0, 9000.0), 1.0)).collect();
+        l.aim(&own, &even);
+        assert_eq!(l.r, R_MAX);
+        let clump = [(Vector2::new(6000.0, 8000.0), 1.0), (Vector2::new(7000.0, 9000.0), 1.0)];
+        for _ in 0..40 {
+            l.aim(&own, &clump);
+        }
+        assert!(l.r < 20000.0);
+        assert!(l.a1 - l.a0 <= SPAN_MAX + 1e-4 && l.a1 - l.a0 > 0.5);
+        assert!(l.centre().distance_to(Vector2::new(6500.0, 8500.0)) < l.r + 3000.0);
     }
 }

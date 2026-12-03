@@ -134,6 +134,9 @@ const LANE_CLEARANCE_M: f32 = 300.0;
 const DISENGAGE_TTD_SHARE: f32 = 0.2;
 
 /// v4 threat_horizon: time to die at DISENGAGE_TTD_SHARE of the match left scores DISENGAGE_THREAT.
+/// Overlay sector edges: from this far on our side of the enemy centre to this far past it.
+const FAN_DRAW_NEAR_M: f32 = 25000.0;
+const FAN_DRAW_FAR_M: f32 = 5000.0;
 const FIRING_RELOADS: f64 = 2.0;
 const FIRING_MIN_S: f64 = 10.0;
 const AIM_MATCH_M: f32 = 1000.0;
@@ -769,10 +772,10 @@ pub(crate) fn env_on(k: &str) -> bool {
     std::env::var(k).map_or(true, |v| v != "0")
 }
 
-/// SHIPS_BOT5_LINE_MOVE=1: the line turns and narrows onto the enemy front; off, it stays on the spawn axis.
-fn lines_move() -> bool {
+/// SHIPS_BOT5_FAN=0: fixed spawn-axis columns (A/B).
+fn fan_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SHIPS_BOT5_LINE_MOVE").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| env_on("SHIPS_BOT5_FAN"))
 }
 
 /// SHIPS_BOT5_COLUMNS=0: no column gate (A/B).
@@ -1248,12 +1251,24 @@ impl World {
         }
         let l = h.line.as_mut().unwrap();
         l.seat(&ships);
-        if now >= l.next && lines_move() {
+        if scan_trace() {
+            for b in self.bots.iter().filter(|b| b.team == team) {
+                let (Some(p), Some(c)) = (b.plan, l.column(b.ship_id)) else { continue };
+                let (was, now_in) = (b.column.is_some_and(|o| o.contains(p.station)), c.contains(p.station));
+                if !now_in {
+                    godot_print!("sect5 t={:.0} {} posture={:?} cover={} kite={} in_own={} own=({:.3},{:.3}) cur=({:.3},{:.3}) st_ang={:.3}", now, b.name, p.posture,
+                        p.cover, p.kite, was, b.column.map_or(0.0, |o| o.a0.to_degrees()), b.column.map_or(0.0, |o| o.a1.to_degrees()),
+                        c.a0.to_degrees(), c.a1.to_degrees(), c.ang(p.station).to_degrees());
+                }
+            }
+        }
+        if now >= l.next && fan_on() {
             l.next = now + line::UPDATE_S;
             let enemies: Vec<(Vector2, f32)> = h.enemies.tracks().map(|t| (t.pos(), t.weight())).collect();
             l.aim(&ships.iter().map(|s| s.1).collect::<Vec<_>>(), &enemies);
             if scan_trace() {
-                godot_print!("line5 t={:.0} team={} fwd=({:.2},{:.2}) u=({:.0},{:.0}) n={}", now, team, l.fwd.x, l.fwd.y, l.u0, l.u1, l.ids.len());
+                godot_print!("line5 t={:.0} team={} fwd=({:.2},{:.2}) r={:.0} w={:.0}/{:.0} span=({:.1},{:.1}) n={}", now, team, l.fwd.x, l.fwd.y, l.r, l.w, l.w0.unwrap_or(0.0),
+                    l.a0.to_degrees(), l.a1.to_degrees(), l.ids.len());
             }
         }
     }
@@ -1499,13 +1514,16 @@ impl World {
             drop(vis);
             drop(map);
             drop(nav);
+            if scan_trace() && plan.is_none() {
+                godot_print!("nost5 t={:.0} {} why={:?}", now, self.bots[i].name, scan_tel);
+            }
             for k in assign.run_decline.into_iter().chain(assign.source).chain(scan_tel) {
                 self.tel.count(k);
             }
             if scan_trace() {
                 godot_print!("pass5 t={:.0} {} id={} my=({:.0},{:.0}) col={:?} st_u={:?} my_u={:?} st={:?} src={:?} reason={:?} posture={:?} threat={:.2} ttd={:.0} ttw={:?} seen={} shelled={}", now,
-                    self.bots[i].name, me.id, me.pos.x, me.pos.z, column.map(|c| (c.u0 as i32, c.u1 as i32)),
-                    column.zip(plan).map(|(c, p)| c.lat(p.station) as i32), column.map(|c| c.lat(me.p2()) as i32),
+                    self.bots[i].name, me.id, me.pos.x, me.pos.z, column.map(|c| ((c.a0.to_degrees() * 1000.0) as i32, (c.a1.to_degrees() * 1000.0) as i32)),
+                    column.zip(plan).map(|(c, p)| (c.ang(p.station).to_degrees() * 1000.0) as i32), column.map(|c| (c.ang(me.p2()).to_degrees() * 1000.0) as i32),
                     plan.map(|p| (p.station.x as i32, p.station.y as i32)), assign.source, reason, plan.map(|p| p.posture), danger.threat, danger.ttd, danger.ttw.map(|w| w as i32), me.seen, now < self.bots[i].fired_on_until);
             }
             if let Some(r) = reason {
@@ -2256,7 +2274,8 @@ impl World {
                 b.pushed = Some((p.serial, to));
             }
         }
-        b.cmd.rudder = nav.out_rudder;
+        // No plan yet: the navigator would steer for its default target, the map origin.
+        b.cmd.rudder = if b.plan.is_some() { nav.out_rudder } else { 0.0 };
         b.cmd.throttle = nav.out_throttle;
         if b.smoke_fight.is_some() {
             b.cmd.throttle = b.cmd.throttle.clamp(-1, 1);
@@ -3031,9 +3050,11 @@ impl BotWorld {
                 let Some(c) = l.column(*id) else { continue };
                 let mut e = VarDictionary::new();
                 e.set("ship", *id);
-                e.set("a", v3(c.origin + c.right * c.u0));
-                e.set("b", v3(c.origin + c.right * c.u1));
-                e.set("fwd", v3(l.fwd));
+                let (near, far) = (l.r + FAN_DRAW_NEAR_M, (l.r - FAN_DRAW_FAR_M).max(0.0));
+                e.set("a_from", v3(c.ray(c.a0, near)));
+                e.set("a_to", v3(c.ray(c.a0, far)));
+                e.set("b_from", v3(c.ray(c.a1, near)));
+                e.set("b_to", v3(c.ray(c.a1, far)));
                 cols.push(&e.to_variant());
             }
             d.set("columns", &cols);
@@ -3083,7 +3104,7 @@ impl BotWorld {
             d.set("role", r.label());
         }
         if let Some(c) = b.column {
-            d.set("column", format!("{:.1}-{:.1} km", c.u0 / 1000.0, c.u1 / 1000.0));
+            d.set("column", format!("{:.2}°..{:.2}°", c.a0.to_degrees(), c.a1.to_degrees()));
         }
         if let Some(p) = b.plan {
             d.set("posture", p.posture.name());
