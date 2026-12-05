@@ -160,15 +160,17 @@ static func _draw_team(team: Dictionary, b: Dictionary) -> void:
 	_draw_columns(team.get("columns", []), int(b.get("ship_id", 0)))
 
 
-## Fan sector edges from our side to just past the enemy centre; the followed bot's sector brighter.
+## Fan sectors with their margin, from our side to just past the enemy centre; the followed bot's sector brighter.
 static func _draw_columns(cols: Array, me: int) -> void:
 	var up := Vector3(0.0, 15.0, 0.0)
 	for c: Dictionary in cols:
 		var col := Color(1.0, 1.0, 1.0, 0.8 if int(c.ship) == me else 0.25)
-		Debug.draw_line((c.a_from as Vector3) + up, (c.a_to as Vector3) + up, col)
-		Debug.draw_line((c.b_from as Vector3) + up, (c.b_to as Vector3) + up, col)
-		if int(c.ship) == me:
-			var mid := ((c.a_from as Vector3) + (c.b_from as Vector3)) * 0.5
+		var lines: Array = c.outline
+		for pl: PackedVector3Array in lines:
+			for i in pl.size() - 1:
+				Debug.draw_line(pl[i] + up, pl[i + 1] + up, col)
+		if int(c.ship) == me and lines.size() >= 2:
+			var mid := ((lines[0] as PackedVector3Array)[0] + (lines[1] as PackedVector3Array)[0]) * 0.5
 			Debug.draw_label(mid + Vector3(0.0, 150.0, 0.0), "my sector", col, 14)
 
 

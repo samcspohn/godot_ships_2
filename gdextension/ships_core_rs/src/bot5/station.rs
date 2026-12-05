@@ -51,7 +51,7 @@ const ROUTE_W: [f32; 3] = [3.0, 0.2, 0.4];
 const VERIFY: usize = 32;
 const RING_BEARINGS: usize = 36;
 /// Guns that reach a station from bearings spread wider than this crossfire it (v4's brawl limit).
-const CROSSFIRE: f32 = std::f32::consts::FRAC_PI_2;
+const CROSSFIRE: f32 = std::f32::consts::FRAC_PI_3;
 const UNCROSS_STEP_M: f32 = 300.0;
 const UNCROSS_STEPS: usize = 80;
 /// No contact yet: HP share per minute a station is worth for being hidden from the anchor, and for flanking it.
@@ -905,7 +905,7 @@ impl Scan<'_> {
             let b = (p.x - self.my.x).atan2(p.y - self.my.y);
             cs.is_empty() || cs.iter().any(|&c| wrap(b - c).abs() <= half)
         };
-        let gates: [(&'static str, &dyn Fn(usize, Vector2) -> bool); 10] = [
+        let gates: [(&'static str, &dyn Fn(usize, Vector2) -> bool); 11] = [
             ("gate_none_band", &|_, p| match self.foes.iter().find(|f| f.must) {
                 Some(f) => self.spots_must(p) && near(p, f),
                 None => self.foes.iter().any(|f| near(p, f)),
@@ -919,6 +919,7 @@ impl Scan<'_> {
             ("gate_none_ring", &|_, p| !self.ringed(p)),
             ("gate_none_front", &|_, p| !self.past_front(p)),
             ("gate_none_mates", &|_, p| self.taken.iter().all(|q| q.distance_to(p) >= MATE_SEP_M)),
+            ("gate_none_column", &|_, p| self.in_column(p)),
         ];
         let usable: Vec<usize> = cells.iter().copied().filter(|&k| self.usable(k, req)).collect();
         if usable.is_empty() {
@@ -930,8 +931,8 @@ impl Scan<'_> {
                 }
             }
             why.push(if any { "empty_gates" } else { "empty_gates_combo" });
-            const BIND: [&str; 10] = ["bind_band", "bind_avoid", "bind_target_reach", "bind_clear", "bind_fire_cone", "bind_cone",
-                "bind_window", "bind_ring", "bind_front", "bind_mates"];
+            const BIND: [&str; 11] = ["bind_band", "bind_avoid", "bind_target_reach", "bind_clear", "bind_fire_cone", "bind_cone",
+                "bind_window", "bind_ring", "bind_front", "bind_mates", "bind_column"];
             for (i, b) in BIND.iter().enumerate() {
                 if cells.iter().any(|&k| gates.iter().enumerate().all(|(j, (_, g))| j == i || g(k, self.vis.centres[k]))) {
                     why.push(b);
@@ -949,7 +950,22 @@ impl Scan<'_> {
         }
         let names = ["eval_no_primary", "eval_none_in_range", "eval_none_in_band", "eval_crossfire_or_cover"];
         why.push("empty_eval");
-        why.push(names[(0..4).max_by_key(|&i| fails[i]).unwrap()]);
+        let i = (0..4).max_by_key(|&i| fails[i]).unwrap();
+        why.push(names[i]);
+        let foes: Vec<&Foe> = self.foes.iter().filter(|f| if i == 0 { f.primary } else { true }).collect();
+        if i <= 1 {
+            let at = |f: &Foe, k: usize| (self.vis.centres[k].distance_to(f.at[0].at), f.at[0].col.as_ref().is_none_or(|c| has(c, k)),
+                !self.needs_los || self.vis.visible_idx(k, f.at[0].cell));
+            let hits: Vec<_> = usable.iter().flat_map(|&k| foes.iter().map(move |f| at(f, k))).collect();
+            why.push(if !hits.iter().any(|h| h.0 <= self.reach) { "sub_far" }
+                else if !hits.iter().any(|h| h.0 <= self.reach && h.1) { "sub_blocked" } else { "sub_los" });
+            if i == 0 && foes.iter().any(|f| !self.in_column(f.at[0].at)) {
+                why.push("sub_target_out_of_sector");
+            }
+        } else {
+            let close = usable.iter().all(|&k| foes.iter().all(|f| self.vis.centres[k].distance_to(f.at[0].at) > self.reach || self.vis.centres[k].distance_to(f.at[0].at) < f.band.0));
+            why.push(if close { "sub_band_too_close" } else { "sub_band_too_far" });
+        }
     }
 
     /// Station by average net rate (HP share per minute) over the sail there and DWELL_S held; the top few

@@ -24,7 +24,7 @@ pub mod torp_pick;
 
 use godot::classes::{PhysicsDirectSpaceState3D, Resource};
 use godot::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::nav::gun_matrix::GunMatrix;
@@ -427,7 +427,7 @@ const KITE_SAMPLES: usize = 12;
 const KITE_LEGS: usize = 4;
 
 /// v4 _brawl: push to this, while the guns on us lie within BRAWL_CROSSFIRE.
-const BRAWL_CROSSFIRE: f32 = std::f32::consts::FRAC_PI_2;
+const BRAWL_CROSSFIRE: f32 = std::f32::consts::FRAC_PI_3;
 /// v4 GUNFIRE_ACTIVE_RELOADS: shells landed on us this recently mark the shooter as on us.
 const ON_US_RELOADS: f64 = 1.5;
 /// The ring sits this far inside the band.
@@ -1269,6 +1269,14 @@ impl World {
             if scan_trace() {
                 godot_print!("line5 t={:.0} team={} fwd=({:.2},{:.2}) r={:.0} w={:.0}/{:.0} span=({:.1},{:.1}) n={}", now, team, l.fwd.x, l.fwd.y, l.r, l.w, l.w0.unwrap_or(0.0),
                     l.a0.to_degrees(), l.a1.to_degrees(), l.ids.len());
+                let right = l.fwd.rotated(-std::f32::consts::FRAC_PI_2);
+                let mine = ships.iter().fold(Vector2::ZERO, |a, s| a + s.1) / ships.len().max(1) as f32;
+                let mut lat: Vec<(i32, f32)> = enemies.iter().map(|e| (((e.0 - l.enemy).dot(right) / 100.0).round() as i32 * 100, e.1)).collect();
+                lat.sort_by_key(|e| e.0);
+                godot_print!("fan5 t={:.0} depth={:.0} our_lat=({:.0},{:.0}) enemies={:?}", now, (l.enemy - mine).dot(l.fwd),
+                    ships.iter().map(|s| (s.1 - l.enemy).dot(right)).fold(f32::INFINITY, f32::min),
+                    ships.iter().map(|s| (s.1 - l.enemy).dot(right)).fold(f32::NEG_INFINITY, f32::max),
+                    lat.iter().map(|e| format!("{}@{:.2}", e.0, e.1)).collect::<Vec<_>>());
             }
         }
     }
@@ -1345,6 +1353,27 @@ impl World {
         out
     }
 
+    /// Enemies with a lattice cell in our sector inside their band and gun range that our matrix says hits them (and, for a
+    /// gunboat DD, sees them).
+    fn sector_targets(&self, team: i32, me: &ShipState, c: line::Column, bands: &HashMap<i64, (f32, f32)>) -> (HashSet<i64>, usize) {
+        let (mut out, mut unbuilt) = (HashSet::new(), 0);
+        let (Some(vis), Some(feats), Some(own)) = (self.vis.as_ref().map(|v| v.bind()), &self.features, self.matrices.get(&me.id)) else { return (out, 0) };
+        let needs_los = me.class == HullClass::Dd && !me.torp_boat();
+        for s in self.teams[&team].field.sources.iter().filter(|s| !s.ahead) {
+            let Some(&(lo, hi)) = bands.get(&s.id) else { continue };
+            let Some(col) = own.col(s.cell) else { unbuilt += 1; continue };
+            let hi = hi.min(me.gun_range);
+            if feats.lattice.iter().map(|&k| k as usize).any(|k| {
+                let p = vis.centres[k];
+                let d = p.distance_to(s.at);
+                d >= lo && d <= hi && field::has(&col, k) && c.contains(p) && (!needs_los || vis.visible_idx(k, s.cell))
+            }) {
+                out.insert(s.id);
+            }
+        }
+        (out, unbuilt)
+    }
+
     /// Per enemy in the field: allies lighting it now (eyes with line of sight, or radar/hydro), and bots' fire on it.
     fn spot_needs(&self, team: i32) -> HashMap<i64, SpotNeed> {
         let mut out: HashMap<i64, SpotNeed> = HashMap::new();
@@ -1396,6 +1425,7 @@ impl World {
             let (danger, _) = self.danger(i, team, &p.spot, &focus, now);
             let engage_r = smoothed_engagement_range(&mut self.bots[i], me, engagement_range(me, danger.threat), now);
             let bands: HashMap<i64, (f32, f32)> = holds.iter().map(|(&id, h)| (id, h.band)).collect();
+            let (sector_targets, unbuilt) = column.map_or((None, 0), |c| { let (s, u) = self.sector_targets(team, me, c, &bands); (Some(s), u) });
             let en = &self.teams[&team].enemies;
             let bot = &self.bots[i];
             let threat_axis = self.threat_axis(i, team, now);
@@ -1405,7 +1435,7 @@ impl World {
                 bands: bands.clone(), brawl: false, kite_axis: None, under_fire: now < bot.fired_on_until, pinned: bot.pinned, brawler: bot.brawler,
                 crossfire: 0.0, bounds: self.map.as_ref().map(|m| { let m = m.bind(); (Vector2::new(m.min_x, m.min_z), Vector2::new(m.max_x, m.max_z)) }),
                 cover_ok: me.class != HullClass::Dd, spot_dd: false, spot_for: None, spot_lights: false, torp_target: bot.torp_target,
-                smoke_hold: bot.smoke_fight.is_none() && now - bot.smoked_at < bot.inputs.smoke_hold_s as f64, smoke_fight: bot.smoke_fight, column };
+                smoke_hold: bot.smoke_fight.is_none() && now - bot.smoked_at < bot.inputs.smoke_hold_s as f64, smoke_fight: bot.smoke_fight, column, sector_targets };
             self.bots[i].danger = danger;
             let bot = &self.bots[i];
             let live = &self.live;
@@ -1517,7 +1547,7 @@ impl World {
             if scan_trace() && plan.is_none() {
                 godot_print!("nost5 t={:.0} {} why={:?}", now, self.bots[i].name, scan_tel);
             }
-            for k in assign.run_decline.into_iter().chain(assign.source).chain(scan_tel) {
+            for k in assign.run_decline.into_iter().chain(assign.source).chain(assign.pick).chain(std::iter::repeat_n("sector_col_unbuilt", unbuilt)).chain(scan_tel) {
                 self.tel.count(k);
             }
             if scan_trace() {
@@ -3051,10 +3081,11 @@ impl BotWorld {
                 let mut e = VarDictionary::new();
                 e.set("ship", *id);
                 let (near, far) = (l.r + FAN_DRAW_NEAR_M, (l.r - FAN_DRAW_FAR_M).max(0.0));
-                e.set("a_from", v3(c.ray(c.a0, near)));
-                e.set("a_to", v3(c.ray(c.a0, far)));
-                e.set("b_from", v3(c.ray(c.a1, near)));
-                e.set("b_to", v3(c.ray(c.a1, far)));
+                let mut lines = VarArray::new();
+                for pl in c.outline(near, far) {
+                    lines.push(&pl.iter().map(|q| v3(*q)).collect::<PackedVector3Array>().to_variant());
+                }
+                e.set("outline", &lines);
                 cols.push(&e.to_variant());
             }
             d.set("columns", &cols);

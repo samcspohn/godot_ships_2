@@ -122,13 +122,15 @@ pub struct Assignment {
     pub source: Option<&'static str>,
     /// Telemetry: the test that dropped a held engage station after its anchor moved.
     pub moved_fail: Option<&'static str>,
+    /// Telemetry: no enemy in reach of our sector to build the station on.
+    pub pick: Option<&'static str>,
 }
 
 impl Default for Assignment {
     fn default() -> Self {
         Assignment { run_decline: None, target: None, target_since: f64::NEG_INFINITY, last_threat: f64::NEG_INFINITY, dis_since: f64::NEG_INFINITY,
             dis_left: f64::NEG_INFINITY, clear: false, cover: CoverState::default(), dark_latch: false, dis_toward: Vector2::INF, dis_ahead: false, shelter_until: f64::NEG_INFINITY,
-            spot: Default::default(), source: None, moved_fail: None }
+            spot: Default::default(), source: None, moved_fail: None, pick: None }
     }
 }
 
@@ -180,6 +182,8 @@ pub struct Member<'a> {
     pub flank: Option<FlankView>,
     /// The bot's strip of the battle line: every station lies in it.
     pub column: Option<Column>,
+    /// Enemies some cell of our sector shoots within their band; None without sectors.
+    pub sector_targets: Option<HashSet<i64>>,
     pub danger: Danger,
     /// Per enemy, the range band its trade (or our spot role) holds us to.
     pub bands: HashMap<i64, (f32, f32)>,
@@ -326,8 +330,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     }
     let dis = (assign.dis_toward, assign.dis_ahead);
 
-    let ours = |e: &ShipState, p: Vector2| m.flank.as_ref().is_none_or(|f| f.ids.contains(&e.id))
-        || p.distance_to(my) < e.gun_range * 1.05;
+    let ours = |e: &ShipState, _: Vector2| m.sector_targets.as_ref().is_none_or(|s| s.contains(&e.id));
     assign.target = pick_target(m, en, committed, now, &mut assign, ev, &mut |p| shot(my, p), &|e| ours(e, e.p2()));
     let (lo, hi) = engage_band(m.engage_r);
     let run_target = m.torp_target.and_then(|id| en.live_ship(id));
@@ -341,13 +344,12 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
 
     let nearest = |it: &mut dyn Iterator<Item = (Option<i64>, Vector2)>| it.min_by(|a, b| a.1.distance_to(my).total_cmp(&b.1.distance_to(my)));
     let in_view = |id: i64| view.iter().find(|(e, p)| e.id == id && ours(e, *p)).map(|&(e, p)| (Some(e.id), p));
-    // The service places every enemy afloat, so some enemy is always picked.
     let spot_view = |id: i64| view.iter().find(|(e, _)| e.id == id).map(|&(e, p)| (Some(e.id), p));
     let picked = m.spot_for.filter(|_| me.class != HullClass::Dd).and_then(spot_view)
         .or_else(|| assign.target.and_then(in_view))
         .or_else(|| m.plan.and_then(|p| p.anchor_id).and_then(in_view))
-        .or_else(|| nearest(&mut view.iter().filter(|(e, p)| ours(e, *p)).map(|&(e, p)| (Some(e.id), p))))
-        .or_else(|| nearest(&mut view.iter().map(|&(e, p)| (Some(e.id), p))));
+        .or_else(|| nearest(&mut view.iter().filter(|(e, p)| ours(e, *p)).map(|&(e, p)| (Some(e.id), p))));
+    assign.pick = picked.is_none().then_some("picked_none_in_sector");
     let contact = picked.map(|c| c.1);
     let anchor = m.flank.as_ref().and_then(|f| f.centre).or(contact).unwrap_or(my);
     let lost_shot = |p: &Plan, shot: &mut dyn FnMut(Vector2, Vector2) -> bool|

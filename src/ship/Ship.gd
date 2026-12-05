@@ -366,6 +366,8 @@ func _process(delta: float) -> void:
 		(cam.global_position.distance_to(global_position) < 4000 or cam.fov < 20) and \
 		Engine.get_frames_drawn() % 2 == 0:
 			global_position += linear_velocity * delta
+			_clamp_to_map_bounds()
+
 
 
 func _physics_process(delta: float) -> void:
@@ -402,30 +404,11 @@ func _physics_process(delta: float) -> void:
 	#_update_dynamic_mods()
 
 func _clamp_to_map_bounds() -> void:
-	var pos = global_position
-	var clamped = false
-
-	if pos.x > MAP_BOUNDARY:
-		pos.x = MAP_BOUNDARY
-		clamped = true
-	elif pos.x < -MAP_BOUNDARY:
-		pos.x = -MAP_BOUNDARY
-		clamped = true
-
-	if pos.z > MAP_BOUNDARY:
-		pos.z = MAP_BOUNDARY
-		clamped = true
-	elif pos.z < -MAP_BOUNDARY:
-		pos.z = -MAP_BOUNDARY
-		clamped = true
-
-	if clamped:
-		global_position = pos
-		# Zero out velocity component pushing out of bounds
-		if (pos.x >= MAP_BOUNDARY and linear_velocity.x > 0) or (pos.x <= -MAP_BOUNDARY and linear_velocity.x < 0):
-			linear_velocity.x = 0
-		if (pos.z >= MAP_BOUNDARY and linear_velocity.z > 0) or (pos.z <= -MAP_BOUNDARY and linear_velocity.z < 0):
-			linear_velocity.z = 0
+	var pos := global_position
+	var clamped := Vector3(clampf(pos.x, -MAP_BOUNDARY, MAP_BOUNDARY), pos.y, clampf(pos.z, -MAP_BOUNDARY, MAP_BOUNDARY))
+	# Velocity kept: turn rate scales with forward speed, zeroing it pins the ship.
+	if clamped != pos:
+		global_position = clamped
 
 func get_aabb() -> AABB:
 	return global_transform * self.aabb
