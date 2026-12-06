@@ -504,7 +504,7 @@ pub struct Found {
     pub soft: Option<&'static str>,
     /// Cover: water-route metres from us.
     pub route: f32,
-    /// Nothing scanned passed: we hold where we are, shooting or spotting from it.
+    /// Nothing scanned passed: we hold where we are, shooting or spotting from it, or march into our column.
     pub sit: bool,
 }
 
@@ -768,6 +768,16 @@ impl Scan<'_> {
         (1..=n).map(|i| from.lerp(self.my, i as f32 / n as f32))
             .filter_map(|p| self.vis.cell_of(p).filter(|&c| c != k && self.vis.sdf_c[c] >= self.clearance && self.in_column(p)))
             .find(|&j| !self.crossed(j, full))
+    }
+
+    /// Where we sit: here, or out of our column the first water stepping from its nearest point back to us.
+    fn sit_at(&self) -> Vector2 {
+        let Some(to) = self.column.filter(|c| !c.contains(self.my)).map(|c| c.clamp(self.my)) else { return self.my };
+        let n = (to.distance_to(self.my) / UNCROSS_STEP_M).ceil().max(1.0) as usize;
+        let p = (0..n).map(|i| to.lerp(self.my, i as f32 / n as f32))
+            .find(|&p| self.vis.cell_of(p).is_some_and(|k| self.vis.sdf_c[k] >= self.clearance));
+        self.why.borrow_mut().push(if p.is_some() { "sit_march" } else { "sit_march_land" });
+        p.unwrap_or(self.my)
     }
 
     /// We shoot (in reach, our matrix hits, seen if we need it) or spot something from where we are.
@@ -1111,7 +1121,7 @@ impl Scan<'_> {
             Some((i, shot, p)) => Some(found(&cands[i], shot, negative, n, p)),
             None => fire.then(|| self.shot_ring(req, &mut ok)).flatten().map(|p| Found { station: p, shot: true,
                 value: 0.0, exposure: 0.0, net: 0.0, dark: false, negative: true, candidates: n, kite: false, deep: false, targets: 0, soft: None, route: f32::INFINITY, sit: false })
-                .or_else(|| (super::station_walk_on() && !req.escape && !self.foes.is_empty() && self.busy_here()).then(|| Found { station: self.my, shot: false,
+                .or_else(|| (super::station_walk_on() && !req.escape && !self.foes.is_empty() && self.busy_here()).then(|| Found { station: self.sit_at(), shot: false,
                     value: 0.0, exposure: 0.0, net: 0.0, dark: false, negative: true, candidates: n, kite: false, deep: false, targets: 0, soft: None, route: f32::INFINITY, sit: true })),
         }
     }
