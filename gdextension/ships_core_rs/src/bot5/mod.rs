@@ -137,6 +137,9 @@ const DISENGAGE_TTD_SHARE: f32 = 0.2;
 /// Overlay sector edges: from this far on our side of the enemy centre to this far past it.
 const FAN_DRAW_NEAR_M: f32 = 25000.0;
 const FAN_DRAW_FAR_M: f32 = 5000.0;
+/// A gunboat DD's sector widens this much per failed search for a station that sees its enemy, up to the max.
+const SECTOR_GROW_STEP_M: f32 = 500.0;
+const SECTOR_GROW_MAX_M: f32 = 6000.0;
 const FIRING_RELOADS: f64 = 2.0;
 const FIRING_MIN_S: f64 = 10.0;
 const AIM_MATCH_M: f32 = 1000.0;
@@ -284,6 +287,9 @@ struct Bot {
     role: Option<Role>,
     role_since: f64,
     column: Option<line::Column>,
+    /// Metres added to our sector's margin while LOS gun stations fail; reset when the sectors are re-dealt.
+    sector_grow: f32,
+    grow_dealt: u32,
     /// Point-table keys of each enemy's AP/HE against our hull.
     threats: HashMap<i64, [Option<String>; 2]>,
     dmg: Option<DmgSample>,
@@ -778,7 +784,27 @@ fn fan_on() -> bool {
     *ON.get_or_init(|| env_on("SHIPS_BOT5_FAN"))
 }
 
+/// SHIPS_BOT5_SECTOR_FIX=0 (A/B): no sector targets, band-point window, trade band for torpedo boats, torpedo runs on
+/// bearings, no sector growth.
+pub(super) fn sector_fix_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on("SHIPS_BOT5_SECTOR_FIX"))
+}
+
 /// SHIPS_BOT5_COLUMNS=0: no column gate (A/B).
+/// SHIPS_BOT5_SOFT_SECTOR=1 (A/B): search SOFT_SECTOR_WIDEN sector widths past each edge, preferring the midline.
+fn soft_sector_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SHIPS_BOT5_SOFT_SECTOR").is_ok_and(|v| v == "1"))
+}
+const SOFT_SECTOR_WIDEN: f32 = 1.0;
+
+/// SHIPS_BOT5_STATION_WALK=0 (A/B): a station failing its crossfire walk is dropped, not walked toward us; no sitting.
+pub(super) fn station_walk_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on("SHIPS_BOT5_STATION_WALK"))
+}
+
 fn columns_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| env_on("SHIPS_BOT5_COLUMNS"))
@@ -896,7 +922,7 @@ impl World {
             spot_target: None,
             spot_point: None,
             role: None,
-            role_since: 0.0, column: None,
+            role_since: 0.0, column: None, sector_grow: 0.0, grow_dealt: 0,
             threats: HashMap::new(),
             dmg: None,
             probe: None,
@@ -1347,26 +1373,41 @@ impl World {
                 hp: (e.hp_frac * e.hp_max).max(1.0) };
             let t = trade::desired(&us, &them, me.hp_frac, aggression, budget);
             let brawl = bot.brawler && crossfire <= BRAWL_CROSSFIRE;
-            let (lo, hi) = if brawl { (0.0, trade::BRAWL_RANGE_M.min(t.range)) } else { t.band };
+            let (lo, hi) = if brawl { (0.0, trade::BRAWL_RANGE_M.min(t.range)) }
+                else if me.torp_boat() && sector_fix_on() { (t.band.0, t.band.1.max(me.gun_range.min(me.torp_range))) } else { t.band };
             out.insert(id, Hold { trade: t, band: (lo, hi), ring: if brawl || !e.threatens() { 0.0 } else { (lo - RING_IN_M).max(0.0) } });
         }
         out
     }
 
-    /// Enemies with a lattice cell in our sector inside their band and gun range that our matrix says hits them (and, for a
-    /// gunboat DD, sees them).
-    fn sector_targets(&self, team: i32, me: &ShipState, c: line::Column, bands: &HashMap<i64, (f32, f32)>) -> (HashSet<i64>, usize) {
+    fn sector_cells(&self, column: Option<line::Column>, clearance: f32) -> Vec<Vector2> {
+        let (Some(vis), Some(feats)) = (self.vis.as_ref().map(|v| v.bind()), &self.features) else { return Vec::new() };
+        feats.lattice.iter().map(|&k| k as usize).filter(|&k| vis.sdf_c[k] >= clearance).map(|k| vis.centres[k])
+            .filter(|&p| column.is_none_or(|c| c.contains(p))).collect()
+    }
+
+    /// Enemies with a lattice cell in our sector the station scan could hold on them: in band and gun range, our matrix
+    /// hits them (a gunboat DD also sees them), clear of land and of every ring.
+    fn sector_targets(&self, team: i32, me: &ShipState, c: line::Column, holds: &HashMap<i64, Hold>, clearance: f32) -> (HashSet<i64>, usize) {
         let (mut out, mut unbuilt) = (HashSet::new(), 0);
         let (Some(vis), Some(feats), Some(own)) = (self.vis.as_ref().map(|v| v.bind()), &self.features, self.matrices.get(&me.id)) else { return (out, 0) };
         let needs_los = me.class == HullClass::Dd && !me.torp_boat();
-        for s in self.teams[&team].field.sources.iter().filter(|s| !s.ahead) {
-            let Some(&(lo, hi)) = bands.get(&s.id) else { continue };
+        let (field, en) = (&self.teams[&team].field, &self.teams[&team].enemies);
+        let rings: Vec<(Vector2, f32, Option<&[std::sync::atomic::AtomicU64]>)> = field.sources.iter()
+            .filter(|s| en.ship(s.id).is_some_and(|e| e.threatens()))
+            .filter_map(|s| Some((s.at, (holds.get(&s.id)?.ring - s.spread).max(0.0), self.matrices.get(&s.id).and_then(|m| m.row(s.cell)))))
+            .filter(|r| r.1 > 0.0).collect();
+        let ringed = |k: usize, p: Vector2| rings.iter().any(|&(at, r, row)| at.distance_to(p) < r
+            && row.is_none_or(|w| w[k / 64].load(std::sync::atomic::Ordering::Relaxed) >> (k % 64) & 1 != 0));
+        for s in field.sources.iter().filter(|s| !s.ahead) {
+            let Some(h) = holds.get(&s.id) else { continue };
             let Some(col) = own.col(s.cell) else { unbuilt += 1; continue };
-            let hi = hi.min(me.gun_range);
+            let (lo, hi) = (h.band.0, h.band.1.min(me.gun_range));
             if feats.lattice.iter().map(|&k| k as usize).any(|k| {
                 let p = vis.centres[k];
                 let d = p.distance_to(s.at);
-                d >= lo && d <= hi && field::has(&col, k) && c.contains(p) && (!needs_los || vis.visible_idx(k, s.cell))
+                d >= lo && d <= hi && field::has(&col, k) && (!needs_los || vis.visible_idx(k, s.cell)) && vis.sdf_c[k] >= clearance
+                    && c.contains(p) && !ringed(k, p)
             }) {
                 out.insert(s.id);
             }
@@ -1418,14 +1459,22 @@ impl World {
             p.next += 1;
             let snap = &self.snap;
             let Some(me) = snap.get(self.bots[i].ship_id).filter(|s| s.alive) else { continue };
-            let column = self.teams[&team].line.as_ref().filter(|_| columns_on()).and_then(|l| l.column(me.id));
+            let line = self.teams[&team].line.as_ref().filter(|_| columns_on());
+            let b = &mut self.bots[i];
+            if let Some(l) = line.filter(|l| l.dealt != b.grow_dealt) {
+                (b.sector_grow, b.grow_dealt) = (0.0, l.dealt);
+            }
+            let sector = line.and_then(|l| l.column(me.id)).map(|c| line::Column { margin: c.margin + b.sector_grow, ..c });
+            let (column, prefer) = if soft_sector_on() { (sector.map(|c| c.widened(SOFT_SECTOR_WIDEN)), sector) } else { (sector, None) };
             self.bots[i].column = column;
             let holds = self.holds(i, team, me);
             let focus = self.focus_of(i, team, now);
             let (danger, _) = self.danger(i, team, &p.spot, &focus, now);
             let engage_r = smoothed_engagement_range(&mut self.bots[i], me, engagement_range(me, danger.threat), now);
             let bands: HashMap<i64, (f32, f32)> = holds.iter().map(|(&id, h)| (id, h.band)).collect();
-            let (sector_targets, unbuilt) = column.map_or((None, 0), |c| { let (s, u) = self.sector_targets(team, me, c, &bands); (Some(s), u) });
+            let clearance = self.bots[i].nav.bind().get_ship_clearance();
+            let (sector_targets, unbuilt) = column.filter(|_| sector_fix_on()).map_or((None, 0), |c| { let (s, u) = self.sector_targets(team, me, c, &holds, clearance); (Some(s), u) });
+            let sector_cells = self.sector_cells(column, clearance);
             let en = &self.teams[&team].enemies;
             let bot = &self.bots[i];
             let threat_axis = self.threat_axis(i, team, now);
@@ -1435,7 +1484,7 @@ impl World {
                 bands: bands.clone(), brawl: false, kite_axis: None, under_fire: now < bot.fired_on_until, pinned: bot.pinned, brawler: bot.brawler,
                 crossfire: 0.0, bounds: self.map.as_ref().map(|m| { let m = m.bind(); (Vector2::new(m.min_x, m.min_z), Vector2::new(m.max_x, m.max_z)) }),
                 cover_ok: me.class != HullClass::Dd, spot_dd: false, spot_for: None, spot_lights: false, torp_target: bot.torp_target,
-                smoke_hold: bot.smoke_fight.is_none() && now - bot.smoked_at < bot.inputs.smoke_hold_s as f64, smoke_fight: bot.smoke_fight, column, sector_targets };
+                smoke_hold: bot.smoke_fight.is_none() && now - bot.smoked_at < bot.inputs.smoke_hold_s as f64, smoke_fight: bot.smoke_fight, column, prefer, sector_targets, sector_cells };
             self.bots[i].danger = danger;
             let bot = &self.bots[i];
             let live = &self.live;
@@ -1509,7 +1558,7 @@ impl World {
                 let sc = Scan { lay, vis, feats, foes, threats, seen, shot: &field.shot, field, island: self.island.as_ref(), arc: bot.flight, nav_ok: &nav_ok,
                     land: &land, aims, route: Default::default(), moved: Default::default(), window: Default::default(), why: Default::default(), my: me.p2(),
                     speed: me.max_speed, conceal: me.conceal, clearance, turn_radius: me.turn_radius, risk: bot.style.style().risk, reach: me.gun_range, my_hp,
-                    k_in, mates: Vec::new(), taken: Vec::new(), front: None, column, dark_ok: me.class == HullClass::Dd,
+                    k_in, mates: Vec::new(), taken: Vec::new(), front: None, column, prefer, dark_ok: me.class == HullClass::Dd,
                     needs_los: me.class == HullClass::Dd && !me.torp_boat(), allies: None };
                 let aim = req.aim.unwrap_or(req.anchor);
                 let f = if let Some(a) = &req.hide {
@@ -1522,7 +1571,7 @@ impl World {
                     };
                     refuted.extend(cd.refuted.iter().copied());
                     hit.map(|(h, shot, soft)| station::Found { station: h.station, shot, value: 0.0, exposure: 0.0, net: 0.0,
-                        dark: !a.offense && !h.shielded, negative: false, candidates: cd.cells, kite: false, deep: h.deep, targets: h.targets, soft, route: h.route })
+                        dark: !a.offense && !h.shielded, negative: false, candidates: cd.cells, kite: false, deep: h.deep, targets: h.targets, soft, route: h.route, sit: false })
                 } else {
                     let f = sc.run(req, &mut |q| shot(q, aim), None);
                     scan_tel.extend(sc.why.take());
@@ -1544,8 +1593,16 @@ impl World {
             drop(vis);
             drop(map);
             drop(nav);
+            let needs_los = me.class == HullClass::Dd && !me.torp_boat();
+            if plan.is_none() && needs_los && column.is_some() && sector_fix_on() && scan_tel.contains(&"sub_los") && self.bots[i].sector_grow < SECTOR_GROW_MAX_M {
+                self.bots[i].sector_grow = (self.bots[i].sector_grow + SECTOR_GROW_STEP_M).min(SECTOR_GROW_MAX_M);
+                self.tel.count("sector_grow");
+            }
+            if let (Some(c), Some(p)) = (sector, plan.filter(|p| p.posture == hive::Posture::Engage && !p.kite)) {
+                self.tel.count(if c.contains(p.station) { "station_in_sector" } else { "station_out_sector" });
+            }
             if scan_trace() && plan.is_none() {
-                godot_print!("nost5 t={:.0} {} why={:?}", now, self.bots[i].name, scan_tel);
+                godot_print!("nost5 t={:.0} {} gun={:.0} torp={:.0} tgt={} bands={:?} why={:?}", now, self.bots[i].name, me.gun_range, me.torp_range, assign.target.is_some(), bands.values().map(|b| (b.0 as i32, b.1 as i32)).collect::<Vec<_>>(), scan_tel);
             }
             for k in assign.run_decline.into_iter().chain(assign.source).chain(assign.pick).chain(std::iter::repeat_n("sector_col_unbuilt", unbuilt)).chain(scan_tel) {
                 self.tel.count(k);
@@ -1677,8 +1734,12 @@ impl World {
         let lkp_age = b.apt.lkp_target_max_age();
         let (my, island) = (me.p2(), self.island.as_ref());
         let clear = |p: Vector2| b.shot_gun.as_ref().is_some_and(|g| self.shots.clear(g, my, p) || island.zip(b.flight).is_some_and(|(i, f)| i.shot(&f, my, p)));
+        let cells = if me.torp_boat() { self.sector_cells(b.column, b.nav.bind().get_ship_clearance()) } else { Vec::new() };
         let cands: Vec<torp_pick::Cand> = h.enemies.tracks().filter_map(|t| {
             let e = &t.ship;
+            if me.torp_boat() && sector_fix_on() && !hive::torp_band(e, me, spec.range).is_some_and(|r| cells.iter().any(|c| r.contains(&c.distance_to(e.p2())))) {
+                return None;
+            }
             let (pos, heading, lkp) = if e.seen {
                 (e.p2(), e.heading(), false)
             } else {
@@ -3077,7 +3138,8 @@ impl BotWorld {
         if let Some(l) = &h.line {
             let mut cols = VarArray::new();
             for id in &l.ids {
-                let Some(c) = l.column(*id) else { continue };
+                let grow = self.w.bots.iter().find(|o| o.ship_id == *id).map_or(0.0, |o| o.sector_grow);
+                let Some(c) = l.column(*id).map(|c| line::Column { margin: c.margin + grow, ..c }) else { continue };
                 let mut e = VarDictionary::new();
                 e.set("ship", *id);
                 let (near, far) = (l.r + FAN_DRAW_NEAR_M, (l.r - FAN_DRAW_FAR_M).max(0.0));
@@ -3135,7 +3197,7 @@ impl BotWorld {
             d.set("role", r.label());
         }
         if let Some(c) = b.column {
-            d.set("column", format!("{:.2}°..{:.2}°", c.a0.to_degrees(), c.a1.to_degrees()));
+            d.set("column", format!("{:.2}°..{:.2}° +{:.1} km", c.a0.to_degrees(), c.a1.to_degrees(), c.margin / 1000.0));
         }
         if let Some(p) = b.plan {
             d.set("posture", p.posture.name());

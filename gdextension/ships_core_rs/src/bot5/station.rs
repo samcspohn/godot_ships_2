@@ -15,6 +15,7 @@ use super::snapshot::{rot_y, ShipState};
 const CURVE_RETRY_S: f64 = 5.0;
 /// A station is scored over the sail there plus this long held.
 const DWELL_S: f32 = 120.0;
+pub const SOFT_SECTOR_W: f32 = 0.25;
 /// Targets after the best count this much each: a station with options outlasts one with a single target.
 const OPTION_W: [f32; 3] = [0.5, 0.25, 0.125];
 /// Enemies in gun range a station needs, fewer only when fewer are in view.
@@ -478,6 +479,8 @@ pub struct Scan<'a> {
     pub front: Option<(Vector2, Vector2)>,
     /// The bot's strip of the battle line: no station, cover or kite leg outside it.
     pub column: Option<super::line::Column>,
+    /// Soft sectors: the bot's own sector, its stations' score docked SOFT_SECTOR_W of itself per half-width off the midline.
+    pub prefer: Option<super::line::Column>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -501,6 +504,8 @@ pub struct Found {
     pub soft: Option<&'static str>,
     /// Cover: water-route metres from us.
     pub route: f32,
+    /// Nothing scanned passed: we hold where we are, shooting or spotting from it.
+    pub sit: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -601,8 +606,7 @@ impl Scan<'_> {
                 .fold(0.0, f32::max) * self.k_in / self.my_hp;
             return Some(Eval { value: 0.0, spot: 0.0, exposure: x, net: -self.risk * x, dark, at: k, walked: false });
         }
-        let at = self.uncross(k, full)?;
-        let walked = at != k;
+        let (at, walked) = self.uncross(k, full)?;
         let (k, p) = (at, self.vis.centres[at]);
         let spread = self.spread(p, req.anchor);
         let mut best: Option<Eval> = None;
@@ -716,34 +720,64 @@ impl Scan<'_> {
 
     /// Narrowest arc holding the bearings of every threat whose shells land on cell k while it is seen; 0 for one or none.
     /// Cell k, or the first cell walking away from the guns reaching it (slid back into our column) whose guns span at
-    /// most CROSSFIRE, now and, when `full`, ahead; None if the walk hits land, stalls on the column edge or runs out.
-    fn uncross(&self, k: usize, full: bool) -> Option<usize> {
-        let crossed = |j: usize| (0..1 + full as usize).any(|m| self.crossfire(m, j, self.vis.centres[j], false) > CROSSFIRE);
+    /// most CROSSFIRE, now and, when `full`, ahead; when that walk fails, the first such cell from k toward us.
+    /// The flag: walked away, so the offence gate is waived.
+    fn uncross(&self, k: usize, full: bool) -> Option<(usize, bool)> {
+        let why = match self.uncross_away(k, full) {
+            Ok(j) => return Some((j, j != k)),
+            Err(w) => w,
+        };
+        self.why.borrow_mut().push(why);
+        if !super::station_walk_on() {
+            return None;
+        }
+        let j = self.toward_me(k, full);
+        self.why.borrow_mut().push(if j.is_some() { "walk_me" } else { "walk_me_none" });
+        j.map(|j| (j, false))
+    }
+
+    fn crossed(&self, j: usize, full: bool) -> bool {
+        (0..1 + full as usize).any(|m| self.crossfire(m, j, self.vis.centres[j], false) > CROSSFIRE)
+    }
+
+    fn uncross_away(&self, k: usize, full: bool) -> Result<usize, &'static str> {
         let (mut j, mut p) = (k, self.vis.centres[k]);
         for _ in 0..UNCROSS_STEPS {
-            if !crossed(j) {
-                return Some(j);
+            if !self.crossed(j, full) {
+                return Ok(j);
             }
             let away = self.threats[0].iter().filter(|t| self.reaches(t, j, p))
                 .fold(Vector2::ZERO, |a, t| a + (p - t.at).normalized_or_zero()).normalized_or_zero();
             if away == Vector2::ZERO {
-                self.why.borrow_mut().push("uncross_no_away");
-                return None;
+                return Err("uncross_no_away");
             }
             let q = self.column.map_or(p + away * UNCROSS_STEP_M, |c| c.clamp(p + away * UNCROSS_STEP_M));
             if q.distance_to(p) < UNCROSS_STEP_M * 0.25 {
-                self.why.borrow_mut().push("uncross_stall");
-                return None;
+                return Err("uncross_stall");
             }
             p = q;
-            let Some(c) = self.vis.cell_of(p).filter(|&c| self.vis.sdf_c[c] >= self.clearance) else {
-                self.why.borrow_mut().push("uncross_land");
-                return None;
-            };
-            j = c;
+            j = self.vis.cell_of(p).filter(|&c| self.vis.sdf_c[c] >= self.clearance).ok_or("uncross_land")?;
         }
-        self.why.borrow_mut().push("uncross_steps");
-        None
+        Err("uncross_steps")
+    }
+
+    /// First cell stepping from k to us that is water, in our column and out of crossfire.
+    fn toward_me(&self, k: usize, full: bool) -> Option<usize> {
+        let from = self.vis.centres[k];
+        let n = (from.distance_to(self.my) / UNCROSS_STEP_M).ceil().max(1.0) as usize;
+        (1..=n).map(|i| from.lerp(self.my, i as f32 / n as f32))
+            .filter_map(|p| self.vis.cell_of(p).filter(|&c| c != k && self.vis.sdf_c[c] >= self.clearance && self.in_column(p)))
+            .find(|&j| !self.crossed(j, full))
+    }
+
+    /// We shoot (in reach, our matrix hits, seen if we need it) or spot something from where we are.
+    fn busy_here(&self) -> bool {
+        let Some(k) = self.vis.cell_of(self.my) else { return false };
+        self.foes.iter().any(|f| {
+            let d = self.my.distance_to(f.at[0].at);
+            let sees = self.vis.visible_idx(k, f.at[0].cell);
+            d <= self.reach && f.at[0].col.as_ref().is_some_and(|c| has(c, k)) && (!self.needs_los || sees) || d <= f.fire.ship.conceal && sees
+        })
     }
 
     fn reaches(&self, t: &Threat, k: usize, p: Vector2) -> bool {
@@ -822,16 +856,33 @@ impl Scan<'_> {
         req.target.is_some() && self.foes.iter().any(|f| f.primary && f.fire.ship.seen)
     }
 
-    /// WINDOW_M, or out to the nearest point of the primary's band (else the nearest foe's) when that lies beyond it.
+    /// WINDOW_M, or out to the nearest cell holding on the primary (else on the nearest foe) when that lies beyond it.
     fn window(&self) -> f32 {
         *self.window.get_or_init(|| {
-            let far = |f: &Foe| { let d = self.my.distance_to(f.at[0].at); (d - f.band.1).max(f.band.0 - d).max(0.0) + MOVE_ON_M };
+            let entry = self.entry();
+            let far = |f: &Foe| if super::sector_fix_on() {
+                self.feats.lattice.iter().map(|&k| k as usize).filter(|&k| self.holds_on(k, f))
+                    .map(|k| self.vis.centres[k].distance_to(entry)).fold(f32::INFINITY, f32::min) + MOVE_ON_M
+            } else {
+                let d = self.my.distance_to(f.at[0].at);
+                (d - f.band.1).max(f.band.0 - d).max(0.0) + MOVE_ON_M
+            };
             let need = match self.foes.iter().find(|f| f.primary) {
                 Some(f) => far(f),
                 None => self.foes.iter().map(far).fold(f32::INFINITY, f32::min),
             };
             if need.is_finite() { WINDOW_M.max(need) } else { WINDOW_M }
         })
+    }
+
+    /// Cell k is a station on f as `usable` and `offence` see it, the window aside: in our sector and f's band and reach,
+    /// our shells land on f, clear of land and of every ring.
+    fn holds_on(&self, k: usize, f: &Foe) -> bool {
+        let p = self.vis.centres[k];
+        let d = p.distance_to(f.at[0].at);
+        d >= f.band.0 && d <= f.band.1 && d <= self.reach && f.at[0].col.as_ref().is_none_or(|c| has(c, k))
+            && (!self.needs_los || self.vis.visible_idx(k, f.at[0].cell)) && self.vis.sdf_c[k] >= self.clearance
+            && self.in_column(p) && !self.ringed(p)
     }
 
     /// Water-route metres from us, INF past WINDOW_M.
@@ -860,7 +911,8 @@ impl Scan<'_> {
             let m = if sail { self.vis.sail_route(self.my, p) } else { None };
             let t = m.unwrap_or_else(|| self.my.distance_to(p)) / self.speed.max(1.0) * self.cone_ratio(req, p).unwrap_or(1.0);
             // The sail there earns about the mean of where we are and where we go.
-            ((t * 0.5 * (here + net) + DWELL_S * net) / (t + DWELL_S) - self.move_cost(req, k, p), t)
+            let s = (t * 0.5 * (here + net) + DWELL_S * net) / (t + DWELL_S) - self.move_cost(req, k, p);
+            (s - self.prefer.map_or(0.0, |c| SOFT_SECTOR_W * c.off_mid(p) * s.abs()), t)
         };
         let mut quick: Vec<Cand> = Vec::with_capacity(cells.len());
         for &(k, kind) in cells {
@@ -974,7 +1026,7 @@ impl Scan<'_> {
         let t0 = std::time::Instant::now();
         let v = self.vis;
         let found = |c: &Cand, shot: bool, negative: bool, n: usize| Found { station: c.p, shot, value: c.e.value, exposure: c.e.exposure,
-            net: c.e.net, dark: c.e.dark, negative, candidates: n, kite: false, deep: false, targets: 0, soft: None, route: f32::INFINITY };
+            net: c.e.net, dark: c.e.dark, negative, candidates: n, kite: false, deep: false, targets: 0, soft: None, route: f32::INFINITY, sit: false };
         if let Some(q) = req.only {
             let k = v.cell_of(q)?;
             let e = self.eval(k, req, MIN_IN_RANGE.min(self.foes.len()), true).or_else(|| self.eval(k, req, 1, true))?;
@@ -1053,12 +1105,14 @@ impl Scan<'_> {
         let mut ok = |p: Vector2| !fire || exact(p);
         if !req.cones.is_empty() && chosen.is_none() {
             return self.kite(req, self.turn_radius, &mut ok).map(|p| Found { station: p, shot: fire, value: 0.0, exposure: 0.0, net: 0.0,
-                dark: false, negative: true, candidates: n, kite: true, deep: false, targets: 0, soft: None, route: f32::INFINITY });
+                dark: false, negative: true, candidates: n, kite: true, deep: false, targets: 0, soft: None, route: f32::INFINITY, sit: false });
         }
         match chosen {
             Some((i, shot, p)) => Some(found(&cands[i], shot, negative, n, p)),
             None => fire.then(|| self.shot_ring(req, &mut ok)).flatten().map(|p| Found { station: p, shot: true,
-                value: 0.0, exposure: 0.0, net: 0.0, dark: false, negative: true, candidates: n, kite: false, deep: false, targets: 0, soft: None, route: f32::INFINITY }),
+                value: 0.0, exposure: 0.0, net: 0.0, dark: false, negative: true, candidates: n, kite: false, deep: false, targets: 0, soft: None, route: f32::INFINITY, sit: false })
+                .or_else(|| (super::station_walk_on() && !req.escape && !self.foes.is_empty() && self.busy_here()).then(|| Found { station: self.my, shot: false,
+                    value: 0.0, exposure: 0.0, net: 0.0, dark: false, negative: true, candidates: n, kite: false, deep: false, targets: 0, soft: None, route: f32::INFINITY, sit: true })),
         }
     }
 

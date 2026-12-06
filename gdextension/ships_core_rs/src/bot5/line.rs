@@ -29,6 +29,8 @@ pub struct Column {
     pub back: Vector2,
     pub a0: f32,
     pub a1: f32,
+    /// How far past its edges the sector reaches.
+    pub margin: f32,
 }
 
 impl Column {
@@ -38,13 +40,13 @@ impl Column {
     }
 
     pub fn contains(&self, p: Vector2) -> bool {
-        self.nearest(p).is_none_or(|q| q.distance_to(p) <= SECTOR_MARGIN_M)
+        self.nearest(p).is_none_or(|q| q.distance_to(p) <= self.margin)
     }
 
-    /// `p`, or the nearest point SECTOR_MARGIN_M outside the wedge.
+    /// `p`, or the nearest point `margin` outside the wedge.
     pub fn clamp(&self, p: Vector2) -> Vector2 {
         match self.nearest(p) {
-            Some(q) if q.distance_to(p) > SECTOR_MARGIN_M => q + (p - q).normalized() * SECTOR_MARGIN_M,
+            Some(q) if q.distance_to(p) > self.margin => q + (p - q).normalized() * self.margin,
             _ => p,
         }
     }
@@ -59,18 +61,30 @@ impl Column {
             .into_iter().min_by(|x, y| x.distance_to(p).total_cmp(&y.distance_to(p)))
     }
 
-    /// The wedge grown by SECTOR_MARGIN_M, from `near` to `far` along the centre line: the a0 edge, the tip's arc when
+    /// The wedge grown by `margin`, from `near` to `far` along the centre line: the a0 edge, the tip's arc when
     /// `far` reaches it, the a1 edge.
     pub fn outline(&self, near: f32, far: f32) -> Vec<Vec<Vector2>> {
         let (n0, n1) = (self.back.rotated(self.a0 - FRAC_PI_2), self.back.rotated(self.a1 + FRAC_PI_2));
-        let edge = |a: f32, n: Vector2| vec![self.ray(a, near) + n * SECTOR_MARGIN_M, self.ray(a, far) + n * SECTOR_MARGIN_M];
+        let edge = |a: f32, n: Vector2| vec![self.ray(a, near) + n * self.margin, self.ray(a, far) + n * self.margin];
         let mut out = vec![edge(self.a0, n0), edge(self.a1, n1)];
         let sweep = PI - (self.a1 - self.a0);
         if far <= 0.0 && sweep > 0.0 {
             let steps = 12;
-            out.push((0..=steps).map(|i| self.centre + self.back.rotated(self.a0 - FRAC_PI_2 - sweep * i as f32 / steps as f32) * SECTOR_MARGIN_M).collect());
+            out.push((0..=steps).map(|i| self.centre + self.back.rotated(self.a0 - FRAC_PI_2 - sweep * i as f32 / steps as f32) * self.margin).collect());
         }
         out
+    }
+
+    /// Grown by `n` of its own widths each side.
+    pub fn widened(&self, n: f32) -> Column {
+        let w = (self.a1 - self.a0) * n;
+        Column { a0: (self.a0 - w).max(-PI), a1: (self.a1 + w).min(PI), ..*self }
+    }
+
+    /// Bearing from the midline in half-widths: 1 on the edges.
+    pub fn off_mid(&self, p: Vector2) -> f32 {
+        let half = (0.5 * (self.a1 - self.a0)).max(1e-6);
+        (self.ang(p) - 0.5 * (self.a0 + self.a1)).abs() / half
     }
 
     pub fn ray(&self, a: f32, r: f32) -> Vector2 {
@@ -95,12 +109,14 @@ pub struct Line {
     lo: Vector2,
     hi: Vector2,
     pub next: f64,
+    /// Counts re-deals of the sectors.
+    pub dealt: u32,
 }
 
 impl Line {
     pub fn new(own: Vector2, enemy: Vector2, lo: Vector2, hi: Vector2) -> Self {
         let fwd = (enemy - own).normalized_or_zero();
-        let mut l = Line { enemy, fwd, r: R_MAX, a0: 0.0, a1: 0.0, ids: Vec::new(), w0: None, w: 0.0, lo, hi, next: 0.0 };
+        let mut l = Line { enemy, fwd, r: R_MAX, a0: 0.0, a1: 0.0, ids: Vec::new(), w0: None, w: 0.0, lo, hi, next: 0.0, dealt: 0 };
         (l.a0, l.a1) = l.span(&[], None);
         l
     }
@@ -110,7 +126,7 @@ impl Line {
     }
 
     fn frame(&self) -> Column {
-        Column { centre: self.centre(), back: -self.fwd, a0: self.a0, a1: self.a1 }
+        Column { centre: self.centre(), back: -self.fwd, a0: self.a0, a1: self.a1, margin: SECTOR_MARGIN_M }
     }
 
     /// The enemy front (lateral offsets from the axis, FRONT_PAD_M added each side) as bearings at the enemy's line, kept
@@ -186,6 +202,7 @@ impl Line {
         }).collect();
         order.sort_by(|a, b| a.1.total_cmp(&b.1));
         self.ids = order.into_iter().map(|o| o.0).collect();
+        self.dealt += 1;
     }
 
     fn width(&self, n: usize) -> f32 {
@@ -241,6 +258,15 @@ mod tests {
         let beyond = c.centre - c.back * 2000.0;
         assert!(c.contains(c.centre - c.back * 1100.0) && !c.contains(beyond));
         assert!((c.clamp(beyond).distance_to(c.centre) - SECTOR_MARGIN_M).abs() < 1.0);
+    }
+
+    #[test]
+    fn soft_sector_widens_by_its_width_and_measures_off_the_midline() {
+        let c = Column { a0: 0.1, a1: 0.3, ..line().frame() };
+        let w = c.widened(1.0);
+        assert!((w.a0 + 0.1).abs() < 1e-6 && (w.a1 - 0.5).abs() < 1e-6);
+        assert!(c.off_mid(c.ray(0.2, 5000.0)) < 1e-3 && (c.off_mid(c.ray(0.3, 5000.0)) - 1.0).abs() < 1e-3);
+        assert!((c.off_mid(c.ray(-0.1, 5000.0)) - 3.0).abs() < 1e-3);
     }
 
     #[test]

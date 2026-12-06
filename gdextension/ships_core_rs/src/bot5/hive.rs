@@ -50,7 +50,6 @@ const BLOCKED_AT_M: f32 = 1000.0;
 const TORP_RUN_RANGE: f32 = 0.7;
 const TORP_EDGE_PAD_M: f32 = 100.0;
 const SPOT_TARGET_W: f32 = 1.5;
-const TORP_RUN_LEAD: f32 = 0.7;
 /// Shooting outside our flank is worth this share: taken when nothing of ours is in reach.
 const OFF_FLANK_W: f32 = 0.4;
 /// An expired station that still scores this share of what it did when set is held again without a search.
@@ -184,6 +183,10 @@ pub struct Member<'a> {
     pub column: Option<Column>,
     /// Enemies some cell of our sector shoots within their band; None without sectors.
     pub sector_targets: Option<HashSet<i64>>,
+    /// Lattice cells in our sector (all of them without sectors) our hull clears.
+    pub sector_cells: Vec<Vector2>,
+    /// Soft sectors: our own sector inside the wider `column`.
+    pub prefer: Option<Column>,
     pub danger: Danger,
     /// Per enemy, the range band its trade (or our spot role) holds us to.
     pub bands: HashMap<i64, (f32, f32)>,
@@ -335,7 +338,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     let (lo, hi) = engage_band(m.engage_r);
     let run_target = m.torp_target.and_then(|id| en.live_ship(id));
     let run = match (posture, m.torp, run_target) {
-        (Posture::Engage, Some((range, _)), Some(t)) if me.torp_boat() => Some(torp_station(t, range, me, my, en, m.column, lane)),
+        (Posture::Engage, Some((range, _)), Some(t)) if me.torp_boat() => Some(if super::sector_fix_on() { torp_station(t, range, me, my, en, &m.sector_cells, m.prefer, lane) } else { torp_station_ring(t, range, me, my, en, m.column, lane) }),
         _ => None,
     };
     assign.run_decline = run.and_then(|r| r.err());
@@ -545,7 +548,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
             }
             let moved_from = Some((my, prev.filter(|p| p.station.distance_to(my) <= WINDOW_M).map_or(0.0, |p| p.score)));
             if let Some(f) = scan(&Req { moved_from, ..req(keep, avoid, None) }) {
-                assign.source = Some(if f.negative { "src_station_negative" } else { "src_station" });
+                assign.source = Some(if f.sit { "src_station_sit" } else if f.negative { "src_station_negative" } else { "src_station" });
                 return (Some(station_plan(&f)), assign, Some(reason));
             }
             assign.source = Some("src_station_none");
@@ -566,11 +569,45 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     (Some(plan), assign, Some(reason))
 }
 
-const TORP_LANE_BEARINGS: usize = 16;
+const TORP_RUN_TRIES: usize = 12;
 
-/// On the target's threat radius (our detection by it, or its hydro/radar), ahead of its bow on our side; else the
-/// nearest bearing on our side with a clear lane (v4 torp_mask) outside every seen enemy's sight of us or its sensor.
-fn torp_station(t: &ShipState, range: f32, me: &ShipState, my: Vector2, en: &EnemyService, column: Option<Column>,
+/// The nearest of our sector's cells from the target's threat radius (our detection by it, or its hydro/radar) out to
+/// TORP_RUN_RANGE of the torpedoes, with a clear lane (v4 torp_mask) outside every seen enemy's sight of us or its sensor.
+fn torp_station(t: &ShipState, range: f32, me: &ShipState, my: Vector2, en: &EnemyService, cells: &[Vector2], prefer: Option<Column>,
+        lane: &mut dyn FnMut(Vector2, &ShipState) -> bool) -> Result<Vector2, &'static str> {
+    let sight = me.conceal * crate::bot5::snapshot::SPOT_SAFE;
+    let (tp, band) = (t.p2(), torp_band(t, me, range).ok_or("torp_run_reach")?);
+    let dark = |st: Vector2| en.live().all(|e| e.p2().distance_to(st) > sight.max(e.sensor_reach()));
+    let mut near: Vec<Vector2> = cells.iter().copied().filter(|c| band.contains(&c.distance_to(tp))).collect();
+    if near.is_empty() {
+        return Err("torp_run_no_cell");
+    }
+    let key = |c: &Vector2| c.distance_to(my) * (1.0 + prefer.map_or(0.0, |s| crate::bot5::station::SOFT_SECTOR_W * s.off_mid(*c)));
+    near.sort_unstable_by(|a, b| key(a).total_cmp(&key(b)));
+    let (mut lit, mut blocked) = (false, false);
+    for st in near.into_iter().take(TORP_RUN_TRIES) {
+        if !dark(st) {
+            lit = true;
+        } else if !lane(st, t) {
+            blocked = true;
+        } else {
+            return Ok(st);
+        }
+    }
+    Err(if blocked { "torp_run_no_lane" } else if lit { "torp_run_lit" } else { "torp_run_none" })
+}
+
+/// Run distances from `t`: outside its sight of us and its sensors, inside TORP_RUN_RANGE of the torpedoes; None if empty.
+pub fn torp_band(t: &ShipState, me: &ShipState, range: f32) -> Option<std::ops::RangeInclusive<f32>> {
+    let edge = (me.conceal * crate::bot5::snapshot::SPOT_SAFE).max(t.sensor_reach()) + TORP_EDGE_PAD_M;
+    (edge <= TORP_RUN_RANGE * range).then_some(edge..=TORP_RUN_RANGE * range)
+}
+
+const TORP_LANE_BEARINGS: usize = 16;
+const TORP_RUN_LEAD: f32 = 0.7;
+
+/// SHIPS_BOT5_SECTOR_FIX=0 (A/B): the run on bearings around the target's threat radius, the sector a reject.
+fn torp_station_ring(t: &ShipState, range: f32, me: &ShipState, my: Vector2, en: &EnemyService, column: Option<Column>,
         lane: &mut dyn FnMut(Vector2, &ShipState) -> bool) -> Result<Vector2, &'static str> {
     let sight = me.conceal * crate::bot5::snapshot::SPOT_SAFE;
     let edge = sight.max(t.sensor_reach()) + TORP_EDGE_PAD_M;
@@ -600,6 +637,11 @@ fn torp_station(t: &ShipState, range: f32, me: &ShipState, my: Vector2, en: &Ene
         }
     }
     Err(if blocked { "torp_run_no_lane" } else if lit { "torp_run_lit" } else if off { "torp_run_column" } else { "torp_run_none" })
+}
+
+fn dir_or(v: Vector2, fallback: Vector2) -> Vector2 {
+    let l = v.length();
+    if l > 1e-3 { v / l } else { fallback }
 }
 
 fn blocked(m: &Member, p: &Plan, my: Vector2, target: Option<i64>) -> bool {
@@ -666,7 +708,3 @@ pub fn wrap(a: f32) -> f32 {
     a - std::f32::consts::PI
 }
 
-fn dir_or(v: Vector2, fallback: Vector2) -> Vector2 {
-    let l = v.length();
-    if l > 1e-3 { v / l } else { fallback }
-}
