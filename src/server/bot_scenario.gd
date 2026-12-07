@@ -50,8 +50,28 @@ func start(server: GameServer) -> void:
 			mc.engine_power = share
 		if e.has("throttle"):
 			ship.movement_controller.throttle_level = int(e.throttle)
+		if e.has("duel_force") and server.bot5_hub != null:
+			server.bot5_hub.world.set_duel_force(ship.get_instance_id(), String(e.duel_force))
+		if bool(e.get("anchored", false)):
+			var mc = ship.movement_controller
+			mc.throttle_level = 0
+			mc.engine_power = 0.0
+			mc.target_rudder = 0.0
+			mc.rudder_input = 0.0
+			mc.locked = true
+			ship.linear_velocity = Vector3.ZERO
+			ship.angular_velocity = Vector3.ZERO
+		if bool(e.get("cruise", false)):
+			ship.movement_controller.rudder_input = float(e.get("rudder", 0.0))
+			ship.movement_controller.target_rudder = float(e.get("rudder", 0.0))
+			ship.movement_controller.locked = true
 		if ship.control is PlayerController:
 			ship.control.set_throttle.rpc_id(ship.peer_id, ship.movement_controller.throttle_level)
+		if e.has("pools"):
+			var hp = ship.health_controller
+			var parts := [hp.hull, hp.bow, hp.stern, hp.casemate, hp.superstructure]
+			for i in mini(parts.size(), (e.pools as Array).size()):
+				parts[i].current_pool = float(e.pools[i])
 		if e.has("hp"):
 			var hc = ship.health_controller
 			hc._current_hp = minf(float(e.hp), hc.max_hp) / hc.params.p().mult
@@ -101,8 +121,8 @@ func tick(server: GameServer) -> bool:
 		_next_log = t + log_dt
 		for p_name in server.players:
 			var ship: Ship = server.players[p_name][0]
-			if trace.has(ship.ship_name) and is_instance_valid(ship):
-				_log(ship, t)
+			if (trace.has(ship.ship_name) or trace.has(p_name)) and is_instance_valid(ship):
+				_log(ship, t, p_name if trace.has(p_name) else ship.ship_name)
 	return t >= duration_s
 
 ## Rudder toward the next waypoint not yet within PATH_REACHED_M; the last is held.
@@ -115,12 +135,30 @@ static func _steer(ship: Ship, path: Array) -> float:
 	var fwd := -ship.global_transform.basis.z
 	return clampf(-angle_difference(atan2(fwd.x, fwd.z), atan2(to.x, to.y)) * PATH_GAIN, -1.0, 1.0)
 
-func _log(ship: Ship, t: float) -> void:
+func _log(ship: Ship, t: float, label: String) -> void:
 	var fwd := -ship.global_transform.basis.z
-	var line := "SCN t=%5.1f %s hp=%.0f at=(%.0f,%.0f) hdg=%.0f spd=%.1f" % [t, ship.ship_name, ship.health_controller.current_hp,
+	var line := "SCN t=%5.1f %s hp=%.0f at=(%.0f,%.0f) hdg=%.0f spd=%.1f" % [t, label, ship.health_controller.current_hp,
 		ship.global_position.x, ship.global_position.z, rad_to_deg(atan2(fwd.x, fwd.z)), ship.linear_velocity.length()]
 	var bc := ship.get_node_or_null("Modules/BotController")
 	var shots: PackedInt32Array = bc.behavior.shots_by_ammo if bc != null and bc.behavior != null else PackedInt32Array([0, 0])
+	var fired := 0
+	if ship.artillery_controller != null:
+		var rt: float = ship.artillery_controller.get_params().reload_time
+		for g in ship.artillery_controller.guns:
+			fired += int(not g.disabled and g.reload * rt < log_dt)
+	line += " fired=%d cits=%d id=%d dmain=%.0f dsec=%.0f dfire=%.0f" % [fired, ship.stats.citadel_count, ship.get_instance_id(),
+		ship.stats.main_damage, ship.stats.sec_damage, ship.stats.fire_damage]
+	var hc = ship.health_controller
+	line += " shits=%d" % ship.stats.secondary_count
+	if ship.artillery_controller != null:
+		var on := ""
+		for g in ship.artillery_controller.guns:
+			on += "x" if g.disabled else "1" if g.can_fire else "0"
+		var rot := PackedStringArray()
+		for g in ship.artillery_controller.guns:
+			rot.append("%.0f" % rad_to_deg(g.rotation.y))
+		line += " on=" + on + " rot=" + ",".join(rot) + " trav=%.1f" % ship.artillery_controller.get_params().traverse_speed
+	line += " pools=%.0f/%.0f/%.0f/%.0f/%.0f" % [hc.hull.current_pool, hc.bow.current_pool, hc.stern.current_pool, hc.casemate.current_pool, hc.superstructure.current_pool]
 	line += " seen=%s shots=%d ap=%d fires=%d dcp=%s smoke=%s" % [ship.is_detected(), shots[0] + shots[1], shots[0],
 		ship.fire_manager.get_active_fires() if ship.fire_manager != null else 0, _dcp_state(ship),
 		ship.consumable_manager.is_using(ConsumableItem.ConsumableType.SMOKE_SCREEN) if ship.consumable_manager != null else false]

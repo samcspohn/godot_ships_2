@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use super::snapshot::{rot_y, ShipState};
 use crate::ballistics::drag_v2::ProjectilePhysicsWithDragV2;
 use crate::nav::map::NavigationMap;
-use crate::projectile::manager::point_store::Store;
+use crate::projectile::manager::point_store::{pool_room, Store};
 use crate::variant_cast::VariantCast;
 
 const AMMO_SWITCH_MARGIN: f32 = 1.15;
@@ -23,11 +23,18 @@ pub struct PairTables {
     pub raw_fire: [f32; 2],
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct TargetLive {
-    pub sat: i64,
+    /// Section HP left, PointTable.SAT_SECTIONS order.
+    pub pools: [f32; 4],
     pub fires: Vec<(Vector3, bool)>,
     pub fire_k: f32,
+}
+
+impl Default for TargetLive {
+    fn default() -> Self {
+        TargetLive { pools: [f32::INFINITY; 4], fires: Vec::new(), fire_k: 0.0 }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -36,7 +43,9 @@ pub struct Aim {
     pub world: Vector3,
     pub offset_local: Vector3,
     pub tof_game: f32,
+    /// Selected; `shot` is what the guns fire next, aimed for.
     pub ammo: usize,
+    pub shot: usize,
     pub value: f32,
     pub range: f32,
 }
@@ -113,7 +122,8 @@ impl Gunnery {
         let raw = pair.raw_fire[ammo] as f64;
         let fire_k = if raw > 0.0 { live.fire_k as f64 } else { 0.0 };
         let g2 = table.read().ok()?;
-        let b = g2.best(range, aspect, live.sat, self.damage[ammo] as f64, raw, fire_k, &live.fires)?;
+        let room = pool_room(&live.pools, me.barrels, self.damage[ammo]);
+        let b = g2.best_room(range, aspect, &room, self.damage[ammo] as f64, raw, fire_k, &live.fires)?;
         let mut off = g2.points[b.point];
         off.x *= if g.x < 0.0 { -1.0 } else { 1.0 };
         Some(Best { value: b.value as f32, offset: off })
@@ -121,7 +131,7 @@ impl Gunnery {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn solve(&mut self, store: &Store, me: &ShipState, t: &ShipState, live: &TargetLive, now: f64, time_mult: f64,
-            reads_turns: bool) -> Result<Aim, &'static str> {
+            reads_turns: bool, loaded: Option<usize>) -> Result<Aim, &'static str> {
         let tof0 = self.flight_time(me.pos, t.pos, time_mult).ok_or("no_solution")?;
         let mut opts: [Option<Best>; 2] = [None, None];
         for (ammo, o) in opts.iter_mut().enumerate() {
@@ -143,8 +153,9 @@ impl Gunnery {
             self.ammo = pick;
             self.ammo_since = now;
         }
-        let best = opts[pick].ok_or("no_table")?;
-        let shell = self.shell(pick).ok_or("no_shell")?;
+        let shot = loaded.filter(|&l| l < 2 && opts[l].is_some()).unwrap_or(pick);
+        let best = opts[shot].ok_or("no_table")?;
+        let shell = self.shell(shot).ok_or("no_shell")?;
         let fwd = t.fwd();
         let yaw = if reads_turns { t.yaw_rate as f64 } else { 0.0 };
         let speeds = Vector2::new(-t.max_speed * t.reverse_ratio, t.max_speed);
@@ -159,6 +170,7 @@ impl Gunnery {
             offset_local: best.offset,
             tof_game: (tof / time_mult.max(1e-6)) as f32,
             ammo: pick,
+            shot,
             value: best.value,
             range: me.pos.distance_to(t.pos),
         })

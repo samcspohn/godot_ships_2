@@ -3,6 +3,7 @@
 pub mod cover;
 pub mod enemies;
 pub mod dodge;
+pub mod duel;
 pub mod edge;
 pub mod shell_read;
 pub mod trade;
@@ -70,6 +71,8 @@ const WALL_SHORT_M: f32 = 200.0;
 /// Walls are re-sent to the navigator (a replan) only when one moves this much.
 const WALL_MOVE_M: f32 = 500.0;
 const STANCE_EVERY: i64 = 4;
+/// User rule: duel only when a turn-away would take more than this share of our hp.
+const DUEL_UTURN_HP: f32 = 1.0 / 3.0;
 const DODGE_EVERY: i64 = 3;
 /// v4's torpedo_track_range and obstacle id namespace.
 const TORP_TRACK_M: f32 = 3000.0;
@@ -206,6 +209,8 @@ struct BotInputs {
     smoke_left: i32,
     /// Emission plus puff lifetime.
     smoke_hold_s: f32,
+    /// The shell the next main shot fires (WeaponController.next_index): a switch fires what is loaded first.
+    loaded_ammo: Option<usize>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -299,6 +304,12 @@ struct Bot {
     /// Per main-battery mount: bit b set when it bears on a point b stance bins off the bow.
     mounts: Vec<u128>,
     gun_nodes: Vec<Gd<Node3D>>,
+    /// Torpedo launchers, as track_masks takes mounts.
+    tube_nodes: Vec<Option<Gd<Node3D>>>,
+    /// Main battery and launcher traverse, degrees per second.
+    traverse: f32,
+    tube_traverse: f32,
+    duel: Option<duel::Duel>,
     stance: Stance,
     /// Kiting: the quarter (+1/-1) the guns on us sit on, and this tick's heading and point.
     kite_side: f32,
@@ -374,6 +385,14 @@ pub struct World {
     torps_in: Vec<[f32; 5]>,
     vis: Option<Gd<VisibilityGrid>>,
     reach: Option<Gd<ReachField>>,
+    /// v4's per-cell secondary dps; GDScript sets each (shooter, target) pack.
+    sec: Option<Gd<crate::combat::stance_sec::SecCache>>,
+    /// Per ship: share of its main guns bearing every duel::BEAR_STEP_DEG off its bow.
+    bear: HashMap<i64, Vec<f32>>,
+    /// Per ship: its hull, for the duel's target replies.
+    kin: HashMap<i64, crate::nav::types::ShipParams>,
+    /// Scenario test hook: the only duel option a ship may take.
+    duel_force: HashMap<i64, String>,
     layout: Option<Layout>,
     features: Option<features::Features>,
     matrices: HashMap<i64, Arc<GunMatrix>>,
@@ -564,9 +583,11 @@ fn threats_of<'a>(field: &'a TeamField, bot: &Bot, en: &'a EnemyService, curves:
             tel.push("threat_no_table");
             continue;
         };
-        let f = if shell_read_on() { f.read(bot.reads.read(s.id)) } else { f };
+        let read = if shell_read_on() { bot.reads.read(s.id) } else { None };
+        let free = read.is_some().then(|| f.clone());
+        let f = f.read(read);
         let row = matrices.get(&s.id).and_then(|m| m.row(s.cell));
-        out.push(Threat { at: s.at, range: f.ship.gun_range, row, fire: f, aim: 1.0, ring: 0.0, spread: s.spread, certainty: s.certainty,
+        out.push(Threat { at: s.at, range: f.ship.gun_range, row, fire: f, free, aim: 1.0, ring: 0.0, spread: s.spread, certainty: s.certainty,
             seen: s.seen, presumed: s.presumed, weight: s.weight,
             front: f32::INFINITY, front_hp: 0.0, aggro: 1.0, focus: None });
     }
@@ -713,6 +734,23 @@ fn fire_trace() -> bool {
 fn helm_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SHIPS_BOT5_HELM_TRACE").is_some())
+}
+
+
+/// SHIPS_BOT5_DUEL=0 (A/B): no duel.
+fn duel_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on("SHIPS_BOT5_DUEL"))
+}
+
+fn duel_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SHIPS_BOT5_DUEL_TRACE").is_some())
+}
+
+fn probe_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SHIPS_BOT5_PROBE").is_some())
 }
 
 fn stance_trace() -> bool {
@@ -930,6 +968,11 @@ impl World {
             mounts: mount_masks(cfg),
             gun_nodes: cfg.get("guns").and_then(|v| v.try_to::<AnyArray>().ok())
                 .map_or_else(Vec::new, |a| a.iter_shared().filter_map(|g| g.try_to::<Gd<Node3D>>().ok()).collect()),
+            tube_nodes: cfg.get("tubes").and_then(|v| v.try_to::<AnyArray>().ok())
+                .map_or_else(Vec::new, |a| a.iter_shared().map(|g| g.try_to::<Gd<Node3D>>().ok()).collect()),
+            traverse: g("traverse"),
+            tube_traverse: g("tube_traverse"),
+            duel: None,
             stance: Stance::default(),
             kite_side: 0.0,
             kite: None,
@@ -1484,7 +1527,8 @@ impl World {
                 bands: bands.clone(), brawl: false, kite_axis: None, under_fire: now < bot.fired_on_until, pinned: bot.pinned, brawler: bot.brawler,
                 crossfire: 0.0, bounds: self.map.as_ref().map(|m| { let m = m.bind(); (Vector2::new(m.min_x, m.min_z), Vector2::new(m.max_x, m.max_z)) }),
                 cover_ok: me.class != HullClass::Dd, spot_dd: false, spot_for: None, spot_lights: false, torp_target: bot.torp_target,
-                smoke_hold: bot.smoke_fight.is_none() && now - bot.smoked_at < bot.inputs.smoke_hold_s as f64, smoke_fight: bot.smoke_fight, column, prefer, sector_targets, sector_cells };
+                smoke_hold: bot.smoke_fight.is_none() && now - bot.smoked_at < bot.inputs.smoke_hold_s as f64, smoke_fight: bot.smoke_fight, column, prefer, sector_targets, sector_cells,
+                dueling: bot.duel.is_some_and(|d| d.dueling()) };
             self.bots[i].danger = danger;
             let bot = &self.bots[i];
             let live = &self.live;
@@ -1832,7 +1876,21 @@ impl World {
                 self.tel.stance_calib(k, &parts, hp0 - hp);
             }
         }
-        let (st, vetoed) = self.stance_for(i, now);
+        let (mut st, vetoed, duel, dtel) = self.stance_for(i, now);
+        for k in dtel {
+            self.tel.count(k);
+        }
+        self.bots[i].duel = duel;
+        let at = |id: i64| self.snap.get(id).map(|x| x.p2());
+        let ends = self.bots[i].duel.and_then(|d| Some((at(self.bots[i].ship_id)?, at(d.target)?)));
+        let mut thr_out = None;
+        if let Some((h, thr)) = ends.and_then(|(my, tp)| self.bots[i].duel.as_mut().and_then(|d| d.helm(now, my, tp))) {
+            (st.active, st.heading, st.astern, st.why) = (true, h, thr < 0.0, "stance_duel");
+            thr_out = Some(thr);
+        }
+        if probe_trace() {
+            self.probe_line(i, now, &st, thr_out);
+        }
         if let (Some((parts, w, astern)), None, Some(me)) = (st.probe, &self.bots[i].probe, me.filter(|_| hp > 0.0)) {
             let key = format!("{:?}|{}", me.class, if astern { "astern" } else { "turn" });
             self.bots[i].probe = Some((key, parts, now + w as f64, hp));
@@ -1851,6 +1909,19 @@ impl World {
             }
         }
         self.set_stance(i, st);
+    }
+
+    /// Probe: the heading bot i wants this pass, signed degrees off its target's bearing.
+    fn probe_line(&self, i: usize, now: f64, st: &Stance, thr: Option<f32>) {
+        let b = &self.bots[i];
+        let (Some(me), Some(t)) = (self.snap.get(b.ship_id), b.assign.target.and_then(|id| self.snap.get(id))) else { return };
+        let to = stance::bearing(me.p2(), t.p2());
+        let deg = |h: f32| stance::wrap(h - to).to_degrees();
+        let want = if st.active { format!("{:.0}", deg(st.heading)) } else { "nav".into() };
+        let duel = b.duel.map_or("-", |d| d.name);
+        godot_print!("PROBE5 t={:.2} id={} d={:.0} off={:.0} want={} why={} duel={} thr={} astern={} ready={}/{} speed={:.1}",
+            now, me.id, me.p2().distance_to(t.p2()), deg(me.heading()), want, st.why, duel,
+            thr.map_or("-".to_string(), |x| format!("{x:.1}")), st.astern, b.inputs.ready_guns, b.gun_nodes.len(), me.speed());
     }
 
     /// v4's threat on bot i: each enemy whose shells land on us while we are seen (firing), at our aspect to it, now or
@@ -1990,12 +2061,12 @@ impl World {
 
     /// Heading and gear for bot i: damage in minus out by hull heading, within the progress cone; stance alone
     /// decides whether a station behind is reached by turning or backing. Some(gear) when the veto was priced.
-    fn stance_for(&self, i: usize, now: f64) -> (Stance, Option<bool>) {
+    fn stance_for(&self, i: usize, now: f64) -> (Stance, Option<bool>, Option<duel::Duel>, Vec<&'static str>) {
         use std::f32::consts::{FRAC_PI_2, PI};
         let b = &self.bots[i];
         let me = self.snap.get(b.ship_id).copied().filter(|s| s.alive);
         let (Some(me), Some(p), Some(vis), Some(h)) = (me, b.plan, &self.vis, self.teams.get(&b.team)) else {
-            return (Stance::default(), None);
+            return (Stance::default(), None, None, Vec::new());
         };
         let vis = vis.bind();
         let my = me.p2();
@@ -2027,7 +2098,7 @@ impl World {
         }
         rates.finish();
         if rates.idle() {
-            return (Stance::default(), None);
+            return (Stance::default(), None, None, Vec::new());
         }
         let wp = b.nav.bind().get_current_waypoint_impl();
         let wp = Vector2::new(wp.x, wp.z);
@@ -2154,13 +2225,108 @@ impl World {
                 None => st.why = if against { "stance_boxed" } else { "stance_land_none" },
             }
         }
+        let (duel, dtel) = self.duel_for(i, now, &me, &p, &st, &threats, &shooters, hull0, &sdf, clearance);
         drop(map);
         if stance_trace() {
             godot_print!("stance5 {} m={} t={:.0} {} ast={} near={} trained={:?} beam={:?} kite={} hdg={:.0} want={:.0} route={:.0} v={:.1} turn_loss={:.3} in={:.4} out={:.4}",
                 b.name, b.mounts.len(), now, st.why, st.astern, near, trained, side_ref.map(|s| stance::wrap(s - hdg).signum()), b.kite.is_some(), hdg.to_degrees(), st.heading.to_degrees(), route.to_degrees(), speed, st.turn_loss,
                 rates.inc[stance::bin(st.heading)], rates.out[stance::bin(st.heading)]);
         }
-        (st, vetoed)
+        (st, vetoed, duel, dtel)
+    }
+
+    /// v4 SkillStance._duel with our target inside gun or torpedo reach, only while under fire and when turning away
+    /// would cost more than DUEL_UTURN_HP of our hp: held until it expires, else repriced.
+    #[allow(clippy::too_many_arguments)]
+    fn duel_for(&self, i: usize, now: f64, me: &ShipState, p: &Plan, lie: &Stance, threats: &[Threat], shooters: &[stance::Shooter],
+            h0: Hull, sdf: &dyn Fn(Vector2) -> f32, clearance: f32) -> (Option<duel::Duel>, Vec<&'static str>) {
+        let b = &self.bots[i];
+        let (Some(h), true) = (self.teams.get(&b.team), duel_on()) else { return (None, Vec::new()) };
+        let Some(t) = b.assign.target.and_then(|id| h.enemies.live_ship(id)) else { return (None, Vec::new()) };
+        let my = me.p2();
+        let d = t.p2().distance_to(my);
+        let guns_free = !p.dark;
+        let tubes: &[Option<Gd<Node3D>>] = if b.torp.is_some() { &b.tube_nodes } else { &[] };
+        if !(guns_free && d <= me.gun_range) && !(!tubes.is_empty() && d <= me.torp_range) {
+            return (None, Vec::new());
+        }
+        let force = self.duel_force.get(&me.id).map(|s| s.as_str());
+        let under_fire = now < b.fired_on_until || h.enemies.tracks().any(|e| b.reads.on_us(e.ship.id, now, e.ship.reload as f64 * ON_US_RELOADS));
+        if force.is_none() && !under_fire {
+            if duel_trace() {
+                godot_print!("DUEL5G t={:.2} id={} gate=not_under_fire", now, me.id);
+            }
+            return (None, vec!["duel_not_under_fire"]);
+        }
+        if let Some(prev) = b.duel.filter(|x| x.target == t.id && now < x.until) {
+            return (Some(prev), Vec::new());
+        }
+        let (Some(pm), Some(sec)) = (&self.pm, &self.sec) else { return (None, vec!["duel_no_tables"]) };
+        let Some(t_hull) = self.kin.get(&t.id) else { return (None, vec!["duel_kin_missing"]) };
+        let fire = fire_of(&self.curves, me, t, b.gun.pairs.get(&t.id).map(|q| &q.keys)).map(|f| f.mains());
+        if guns_free && fire.is_none() {
+            return (None, vec!["duel_no_curve"]);
+        }
+        let ready_of = |g: &Gd<Node3D>, reload: f32| {
+            let r: f32 = g.get("reload").try_to().unwrap_or(0.0);
+            if crate::combat::turret::Turret::load(g.clone()).is_disabled() { f32::INFINITY } else { (1.0 - r.clamp(0.0, 1.0)) * reload }
+        };
+        let guns: Vec<Option<Gd<Node3D>>> = b.gun_nodes.iter().cloned().map(Some).collect();
+        let ready: Vec<f32> = b.gun_nodes.iter().map(|g| ready_of(g, b.gun.reload)).collect();
+        let tube_ready: Vec<f32> = tubes.iter().map(|g| g.as_ref().map_or(f32::INFINITY, |g| ready_of(g, me.torp_reload))).collect();
+        let th = threats.iter().find(|x| x.fire.ship.id == t.id);
+        let t_raw = th.map(|th| move |d: f32, a: f32| if d <= th.fire.gun_range() { (th.fire.at(d, a) - th.fire.sec_at(d)).max(0.0) * th.fire.ship.reload / 60.0 } else { 0.0 });
+        let reach = self.reach.as_ref().map(|r| r.bind());
+        let order = reach.as_ref().map_or_else(Vec::new, |r| r.team_order(b.team));
+        let tv = Vector2::new(t.vel.x, t.vel.z);
+        let mut jobs = Vec::new();
+        if me.sec_range > 0.0 {
+            jobs.extend_from_slice(&[me.id as f64, t.id as f64, me.sec_range as f64, 1.0, 1.0, t.heading() as f64, t.p2().x as f64, t.p2().y as f64,
+                tv.x as f64, tv.y as f64, -1.0, 1e6, -1.0]);
+        }
+        let n_out = jobs.len() / crate::combat::stance_sec::JOB_STRIDE;
+        let dark_w = duel::DARK_TAKEN[(me.class as usize).min(2)] as f64;
+        for g in shooters {
+            let Some(e) = self.snap.get(g.id).filter(|e| e.sec_range > 0.0) else { continue };
+            let (ep, ev) = if e.id == t.id { (t.p2(), tv) } else { (g.at, Vector2::ZERO) };
+            let bit = order.iter().position(|&x| x == e.id).filter(|&k| k < 63).map_or(-1.0, |k| k as f64);
+            jobs.extend_from_slice(&[e.id as f64, me.id as f64, e.sec_range as f64, if g.dark { dark_w } else { 1.0 }, 0.0,
+                e.heading() as f64, ep.x as f64, ep.y as f64, ev.x as f64, ev.y as f64, bit, 1e6, 0.0]);
+        }
+        let c = duel::Ctx {
+            who: &b.name, t_hull, bear: &self.bear, me, t, p: &b.hull, h0, guns: &guns, traverse: b.traverse, ready, reload: b.gun.reload, guns_free, fire,
+            tubes, tube_traverse: b.tube_traverse, tube_ready, shooters,
+            t_raw: t_raw.as_ref().map(|f| f as &dyn Fn(f32, f32) -> f32), t_next: b.reads.next_landing(t.id, now, t.reload), t_reload: t.reload,
+            sec_jobs: jobs, n_out_jobs: n_out, field: reach.as_deref(), team: b.team,
+            hp: me.hp_frac * me.hp_max, t_pools: self.live.get(&t.id).map_or([f32::INFINITY; 4], |l| l.pools),
+            my_pools: self.live.get(&me.id).map_or([f32::INFINITY; 4], |l| l.pools), sdf, clearance,
+        };
+        let lie_thr = if !lie.active { 1.0 } else if lie.astern { -1.0 } else if lie.holding { stance::HOLD_POWER } else { 1.0 };
+        let lie_h = if lie.active { lie.heading } else { me.heading() };
+        let mut cache = sec.clone();
+        if force.is_none() {
+            let u = duel::uturn_taken(&c, &mut cache.bind_mut(), &pm.bind());
+            if duel_trace() {
+                let gate = match u { None => "sec_missing", Some(x) if x <= c.hp * DUEL_UTURN_HP => "uturn_cheap", _ => "pass" };
+                godot_print!("DUEL5G t={:.2} id={} gate={} uturn={:.0} hp={:.0}", now, me.id, gate, u.unwrap_or(f32::NAN), c.hp);
+            }
+            match u {
+                None => return (None, vec!["duel_sec_missing"]),
+                Some(x) if x <= c.hp * DUEL_UTURN_HP => return (None, vec!["duel_uturn_cheap"]),
+                Some(_) => {}
+            }
+        }
+        let res = duel::choose(&c, (lie_h, lie_thr), force, now, &mut cache.bind_mut(), &pm.bind(), duel_trace());
+        match res {
+            Ok((x, _)) => {
+                let mut tel = vec![duel::counter(x.name)];
+                if x.wins {
+                    tel.push("duel_wins");
+                }
+                (Some(x), tel)
+            }
+            Err(e) => (None, vec![e]),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2229,9 +2395,17 @@ impl World {
             (e.torp_bear_s + d / e.torp_speed.max(1.0), lie(0.0), lie(90.0))
         });
         stance::Shooter {
+            id: e.id,
+            hdg: e.heading(),
+            dark: !t.seen,
             at: t.at,
             on,
             alpha: Box::new(move |d, a| if d <= t.fire.gun_range() { (t.fire.at(d, a) - t.fire.sec_at(d)).max(0.0) * reload / 60.0 * w } else { 0.0 }),
+            salvo: Some(Box::new(move |d, a, pools, share, first| if d <= t.fire.gun_range() {
+                let f = if first { &t.fire } else { t.free.as_ref().unwrap_or(&t.fire) };
+                let (v, draw) = f.salvo(d, a, pools, e.barrels * share);
+                (v * w, draw.map(|x| x * w))
+            } else { (0.0, [0.0; 4]) })),
             sec: Box::new(move |d| t.fire.sec_at(d) / 60.0 * w),
             lands: Box::new(move |p| d_ok(t, p) && vis.cell_of(p).is_some_and(|k| t.row.is_none_or(|r| r[k / 64].load(std::sync::atomic::Ordering::Relaxed) >> (k % 64) & 1 != 0))),
             next: b.reads.next_landing(e.id, now, e.reload),
@@ -2374,6 +2548,9 @@ impl World {
         if b.stance.active && b.stance.holding && !nav.torpedo_override_active && b.cmd.throttle > 0 {
             b.cmd.throttle = b.cmd.throttle.min((stance::HOLD_POWER * 4.0) as i32);
         }
+        if let Some(d) = b.duel.filter(|d| d.name != "lie" && !nav.torpedo_override_active && nav.nav_state != NavState::Emergency) {
+            b.cmd.throttle = if d.throttle < 0.0 { -1 } else { (d.throttle * 4.0).round() as i32 };
+        }
         if nav.torpedo_override_active {
             self.tel.count("torp_override_frames");
         } else if let Some(d) = b.dodge.active(now) {
@@ -2390,12 +2567,14 @@ impl World {
             let sdf = |p: Vector2| self.map.as_ref().map_or(f32::NAN, |m| m.bind().get_distance_impl(p.x, p.y));
             let e = self.teams.get(&b.team).and_then(|h| h.enemies.live().min_by(|x, y| x.p2().distance_to(my).total_cmp(&y.p2().distance_to(my))));
             let asp = e.map_or(f32::NAN, |e| stance::wrap(stance::bearing(my, e.p2()) - me.heading()).abs().to_degrees());
-            godot_print!("helm5 t={:.0} {}#{} cls={:?} post={:?} act={} hold={} ast={} why={} hdg={:.0} want={:.0} v={:.1} cmd={} nav={} ns={} gr={} sdf={:.0} bow={:.0} stern={:.0} st_d={:.0} hr={:.0} asp={:.0} ed={:.0} dodge={} torp={}",
+            godot_print!("helm5 t={:.0} {}#{} cls={:?} post={:?} act={} hold={} ast={} why={} hdg={:.0} want={:.0} v={:.1} cmd={} nav={} ns={} gr={} sdf={:.0} bow={:.0} stern={:.0} st_d={:.0} hr={:.0} asp={:.0} ed={:.0} dodge={} torp={} st_off={:.0} kite={} cover={} duel={}",
                 now, b.name, b.ship_id, me.class, b.plan.map(|p| p.posture), b.stance.active, b.stance.holding, b.stance.astern, b.stance.why,
                 me.heading().to_degrees(), b.stance.heading.to_degrees(), me.speed(), b.cmd.throttle, nav.out_throttle, nav.get_nav_state(),
                 b.inputs.grounded, sdf(my), sdf(my + f * (me.length * 0.5 + 30.0)), sdf(my - f * (me.length * 0.5 + 30.0)),
                 b.plan.map_or(f32::NAN, |p| p.station.distance_to(my)), b.plan.map_or(f32::NAN, |p| p.hold_radius), asp,
-                e.map_or(f32::NAN, |e| e.p2().distance_to(my)), b.dodge.active(now).map_or("-", |d| d.kind), nav.torpedo_override_active);
+                e.map_or(f32::NAN, |e| e.p2().distance_to(my)), b.dodge.active(now).map_or("-", |d| d.kind), nav.torpedo_override_active,
+                b.plan.zip(e).map_or(f32::NAN, |(p, e)| stance::wrap(stance::bearing(my, p.station) - stance::bearing(my, e.p2())).to_degrees()),
+                b.plan.is_some_and(|p| p.kite), b.plan.is_some_and(|p| p.cover), b.duel.map_or("-", |d| d.name));
         }
         if now < b.fired_on_until && frame % 3 == 0 && std::env::var("SHIPS_BOT5_RUDDER_TRACE").is_ok() {
             godot_print!("rud5 {} t={:.1} land_in={:.1} cmd={:.2} rudder={:.2} yaw={:.2}deg/s hdg={:.1} thr={} dodge={} kite={}",
@@ -2415,7 +2594,7 @@ impl World {
             b.fired_on_until = b.fired_on_until.max(now + t as f64);
         }
         for (e, tr) in &shells {
-            if let Some(src) = shell_source(en, e) {
+            if let Some(src) = shell_source(en, e).filter(|_| !e.secondary) {
                 b.reads.note(src.id, now + *tr as f64, e.is_he);
             }
         }
@@ -2610,7 +2789,7 @@ impl World {
         let stale = b.gun.aim.is_none_or(|a| a.target != t.id);
         if stale || frame % AIM_EVERY == i as i64 % AIM_EVERY {
             let live = self.live.get(&t.id).cloned().unwrap_or_default();
-            match b.gun.solve(&store, &me, &t, &live, now, time_mult, b.apt.reads_turns()) {
+            match b.gun.solve(&store, &me, &t, &live, now, time_mult, b.apt.reads_turns(), b.inputs.loaded_ammo) {
                 Ok(a) => b.gun.aim = Some(a),
                 Err(e) => {
                     b.gun.aim = None;
@@ -2857,6 +3036,7 @@ impl BotWorld {
             vis: Option<Gd<VisibilityGrid>>, reach: Option<Gd<ReachField>>) {
         self.w.vis = vis;
         self.w.reach = reach;
+        self.w.sec = Some(crate::combat::stance_sec::SecCache::new_gd());
         self.w.map = map;
         self.w.space = space;
         self.w.hpa = hpa;
@@ -2939,9 +3119,10 @@ impl BotWorld {
     }
 
     #[func]
-    fn set_target_live(&mut self, id: i64, sat: i64, fires: PackedFloat32Array, fire_k: f32) {
+    fn set_target_live(&mut self, id: i64, pools: PackedFloat32Array, fires: PackedFloat32Array, fire_k: f32) {
         let fires = fires.as_slice().chunks_exact(4).map(|c| (Vector3::new(c[0], c[1], c[2]), c[3] > 0.5)).collect();
-        self.w.live.insert(id, TargetLive { sat, fires, fire_k });
+        let pools = std::array::from_fn(|i| pools.get(i).unwrap_or(f32::INFINITY));
+        self.w.live.insert(id, TargetLive { pools, fires, fire_k });
     }
 
     /// [owner team, x, z, vx, vz] per armed enemy torpedo the other team has seen.
@@ -2992,6 +3173,7 @@ impl BotWorld {
             smoke_ready: v[23] > 0.5,
             smoke_left: v[24] as i32,
             smoke_hold_s: v[25],
+            loaded_ammo: v.get(26).filter(|&&a| a >= 0.0).map(|&a| a as usize),
         };
     }
 
@@ -3020,6 +3202,33 @@ impl BotWorld {
     }
 
     #[func]
+    fn set_bear(&mut self, id: i64, profile: PackedFloat32Array) {
+        self.w.bear.insert(id, profile.to_vec());
+    }
+
+    #[func]
+    fn set_duel_force(&mut self, id: i64, option: GString) {
+        self.w.duel_force.insert(id, option.to_string());
+    }
+
+    /// `k`: add_bot's kinematics in its order, turning_circle_radius .. turn_tightening.
+    #[func]
+    fn set_kin(&mut self, id: i64, k: PackedFloat32Array) {
+        let k = k.as_slice();
+        if k.len() < 11 {
+            return;
+        }
+        self.w.kin.insert(id, crate::nav::types::ShipParams { turning_circle_radius: k[0], rudder_response_time: k[1],
+            acceleration_time: k[2], deceleration_time: k[3], max_speed: k[4], reverse_speed_ratio: k[5], ship_length: k[6],
+            ship_beam: k[7], turn_speed_loss: k[8], linear_drag: k[9], turn_tightening: k[10] });
+    }
+
+    #[func]
+    fn sec_cache(&self) -> Option<Gd<crate::combat::stance_sec::SecCache>> {
+        self.w.sec.clone()
+    }
+
+    #[func]
     fn target_of(&self, slot: i32) -> i64 {
         self.w.bots.get(slot as usize).and_then(|b| b.assign.target).unwrap_or(0)
     }
@@ -3033,6 +3242,14 @@ impl BotWorld {
         let (Some(me), Some(t)) = (w.snap.get(b.ship_id), w.snap.get(a.target)) else { return };
         w.tel.salvo(now, me, t, a, guns);
         w.tel.count("salvo_n");
+        if duel_trace() {
+            let d = t.p2().distance_to(me.p2());
+            let asp = stance::wrap(stance::bearing(t.p2(), me.p2()) - t.heading()).abs().to_degrees();
+            let pools = w.live.get(&t.id).map_or([f32::INFINITY; 4], |l| l.pools);
+            let pv = fire_of(&w.curves, me, t, b.gun.pairs.get(&t.id).map(|q| &q.keys)).map(|f| f.read(Some(a.shot)))
+                .map_or(f32::NAN, |f| f.salvo(d, asp, &pools, me.barrels).0 / b.gun_nodes.len().max(1) as f32);
+            godot_print!("VOL5 t={:.2} id={} guns={} d={:.0} asp={:.0} pools={:?} ammo={} aim_v={:.0} curve_pv={:.0}", now, me.id, guns, d, asp, pools, a.shot, a.value, pv);
+        }
         if w.teams.get(&me.team).and_then(|h| h.contracts.get(&t.id)).is_some_and(|&s| s != me.id) {
             w.tel.count("salvo_spot_assist");
         }

@@ -187,6 +187,8 @@ pub struct Member<'a> {
     pub sector_cells: Vec<Vector2>,
     /// Soft sectors: our own sector inside the wider `column`.
     pub prefer: Option<Column>,
+    /// v4 dueling(): a duel we expect to win holds Disengage off.
+    pub dueling: bool,
     pub danger: Danger,
     /// Per enemy, the range band its trade (or our spot role) holds us to.
     pub bands: HashMap<i64, (f32, f32)>,
@@ -306,7 +308,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         }
         Posture::Disengage
     } else if m.plan.is_some_and(|p| p.posture == Posture::Disengage) {
-        if !me.seen {
+        if !me.seen || m.dueling {
             assign.dis_left = now;
             Posture::Engage
         } else if d.threat > REENGAGE_THREAT {
@@ -315,7 +317,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
             assign.dis_left = now;
             Posture::Engage
         }
-    } else if me.seen && d.threat > DISENGAGE_AT
+    } else if me.seen && d.threat > DISENGAGE_AT && !m.dueling
             && (now - assign.dis_left >= DISENGAGE_COOLDOWN_S || d.threat >= DISENGAGE_FORCE_THREAT) {
         assign.dis_since = now;
         (assign.dis_toward, assign.dis_ahead) = (Vector2::INF, false);
@@ -390,7 +392,9 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
                 axis = wrap(axis + off.clamp(-half, half));
             }
         }
-        CoverArgs { offense: false, axis, cone_half: half, away_ratio: ratio, near: None, clip: Vec::new(), exclude: Vec::new(),
+        // v4 SkillCover clip_pos: lit, every enemy within our concealment keeps the station on its side of us.
+        let clip = if me.seen { view.iter().map(|&(_, p)| p).filter(|p| p.distance_to(my) <= me.conceal).collect() } else { Vec::new() };
+        CoverArgs { offense: false, axis, cone_half: half, away_ratio: ratio, near: None, clip, exclude: Vec::new(),
             shield_ok: true, from: my, deep_only: false, allow_dark: !m.pinned }
     };
     let off_cone = |p: &Plan| !p.kite && !p.cover && kite.is_some_and(|a| {

@@ -12,7 +12,7 @@ pub(crate) const ROLES: usize = 6;
 const SAT_SECTIONS: [i32; 4] = [2, 3, 4, 5];
 const SEC_CITADEL: i32 = 1;
 const SEC_SUPER: i32 = 5;
-const MASKS: usize = 1 << SAT_SECTIONS.len();
+pub(crate) const MASKS: usize = 1 << SAT_SECTIONS.len();
 const NO_POINT: u32 = u32::MAX;
 
 /// One role's best point in a bucket: its value per shot (payout units, before shell damage) under each
@@ -26,6 +26,27 @@ pub(crate) struct Slot {
 
 impl Slot {
     const NONE: Slot = Slot { point: NO_POINT, v: [0.0; MASKS], landed: 0.0 };
+
+    /// Section i's saturable share per shot: what its pool pays on top of the hull's.
+    pub fn draw(&self, i: usize) -> f32 {
+        (self.v[0] - self.v[1 << i]).max(0.0)
+    }
+
+    /// Value per shot when section i's pool has `room[i]` per shot left (payout units); components are additive,
+    /// so a mask is the case room 0 or unbounded.
+    pub fn at_room(&self, room: &[f32; 4]) -> f32 {
+        self.v[0] - (0..SAT_SECTIONS.len()).map(|i| (self.draw(i) - room[i]).max(0.0)).sum::<f32>()
+    }
+}
+
+/// A saturation mask as room: drained sections have none.
+pub(crate) fn mask_room(sat: i64) -> [f32; 4] {
+    std::array::from_fn(|i| if sat.max(0) & (1 << i) != 0 { 0.0 } else { f32::INFINITY })
+}
+
+/// Room per shot (payout units) that `pools` (section HP left, SAT_SECTIONS order) leave a salvo of `shells`.
+pub(crate) fn pool_room(pools: &[f32; 4], shells: f32, damage: f32) -> [f32; 4] {
+    std::array::from_fn(|i| pools[i].max(0.0) / (shells * damage).max(1e-3))
 }
 
 pub(crate) struct PtTable {
@@ -142,7 +163,13 @@ impl PtTable {
     #[allow(clippy::too_many_arguments)]
     pub fn best(&self, range_m: f64, aspect_deg: f64, sat: i64, damage: f64, raw_fire: f64, fire_k: f64,
             fires: &[(Vector3, bool)]) -> Option<Best> {
-        let roles = self.roles(range_m, aspect_deg, sat, damage, raw_fire, fire_k, fires)?;
+        self.best_room(range_m, aspect_deg, &mask_room(sat), damage, raw_fire, fire_k, fires)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn best_room(&self, range_m: f64, aspect_deg: f64, room: &[f32; 4], damage: f64, raw_fire: f64, fire_k: f64,
+            fires: &[(Vector3, bool)]) -> Option<Best> {
+        let roles = self.roles_room(range_m, aspect_deg, room, damage, raw_fire, fire_k, fires)?;
         let visited = roles.iter().flatten().count();
         let mut best: Option<Best> = None;
         for b in roles.into_iter().flatten() {
@@ -160,8 +187,13 @@ impl PtTable {
     #[allow(clippy::too_many_arguments)]
     pub fn roles(&self, range_m: f64, aspect_deg: f64, sat: i64, damage: f64, raw_fire: f64, fire_k: f64,
             fires: &[(Vector3, bool)]) -> Option<[Option<Best>; ROLES]> {
+        self.roles_room(range_m, aspect_deg, &mask_room(sat), damage, raw_fire, fire_k, fires)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn roles_room(&self, range_m: f64, aspect_deg: f64, room: &[f32; 4], damage: f64, raw_fire: f64, fire_k: f64,
+            fires: &[(Vector3, bool)]) -> Option<[Option<Best>; ROLES]> {
         let cs = self.corners(range_m, aspect_deg)?;
-        let m = (sat.max(0) as usize) & (MASKS - 1);
         let heavy = cs.iter().max_by(|a, b| a.1.total_cmp(&b.1))?.0;
         let mut out: [Option<Best>; ROLES] = Default::default();
         for (r, slot) in out.iter_mut().enumerate() {
@@ -174,7 +206,7 @@ impl PtTable {
                     ok = false;
                     break;
                 }
-                v += s.v[m] as f64 * wt;
+                v += s.at_room(room) as f64 * wt;
                 l += s.landed as f64 * wt;
             }
             let k = self.slots[&heavy][r].point;

@@ -1005,6 +1005,11 @@ impl ReachField {
         self.fire_lookup(team, &ids)
     }
 
+    /// Enemy ids of `team` in mask bit order.
+    pub(crate) fn team_order(&self, team: i32) -> Vec<i64> {
+        self.teams.get(&team).map_or_else(Vec::new, |t| t.order.clone())
+    }
+
     pub(crate) fn fire_lookup(&self, team: i32, ids: &[i64]) -> Option<ReachLookup> {
         self.lookup(team, ids, None)
     }

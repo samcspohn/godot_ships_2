@@ -42,6 +42,16 @@ scenario:
 		--no-live-mods --metrics build/scenario/$(notdir $(basename $(S))).json 2>&1 | tee build/scenario/$(notdir $(basename $(S))).log \
 		| grep -E "^(SCN|DUEL)|SCRIPT ERROR"
 
+# Wanted headings in a set-up position, without playing it out: make probe SHIP=Montana VS=Montana D=12000 [ANGLE=0] [RELOAD=1]
+# [VS_ANGLE=0] [VS_RELOAD=1] [DUR=20] [ALL=1]; or make probe PS=tools/scenarios/x.json
+SHIP ?= Montana
+VS ?= Montana
+D ?= 12000
+DUR ?= 20
+probe:
+	GODOT="$(GODOT)" python3 tools/botmatch/probe.py $(if $(PS),--s $(PS),--ship $(SHIP) --vs $(VS) --d $(D) --angle $(or $(ANGLE),0) \
+		--vs-angle $(or $(VS_ANGLE),0) --reload $(or $(RELOAD),1) --vs-reload $(or $(VS_RELOAD),1)) --dur $(DUR) $(if $(ALL),--all)
+
 # Every scenario's checks over SCN_N seeds, SCN_JOBS at a time: make scenarios [ONLY=dd_*] [SCN_N=40] [SCN_JOBS=200] [TRACE=1]
 SCN_N ?= 40
 SCN_JOBS ?= 200
@@ -50,7 +60,7 @@ scenarios:
 	rm -rf build/scenarios; mkdir -p build/scenarios
 	for f in tools/scenarios/$(ONLY).json; do for s in $$(seq 1 $(SCN_N)); do echo "$$f $$s"; done; done | awk '{print $$0, NR}' | \
 		xargs -P $(SCN_JOBS) -L1 sh -c 'n=$$(basename $$0 .json); "$(GODOT)" --headless --path . --fixed-fps 12 --server \
-		--port $$((30480+$$2)) --botmatch res://$$0 --seed $$1 --no-replay --gun-matrix-cache --no-live-mods \
+		--port $$((30480+$$2)) --botmatch res://$$0 --seed $$1 --no-replay --gun-matrix-cache --point-table-cache --no-live-mods \
 		--metrics build/scenarios/$$n.s$$1.json > build/scenarios/$$n.s$$1.log 2>&1; true'
 	python3 tools/botmatch/scenario_report.py build/scenarios tools/scenarios --only "$(ONLY)" $(if $(TRACE),--trace)
 

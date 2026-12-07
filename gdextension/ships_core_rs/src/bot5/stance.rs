@@ -240,9 +240,16 @@ pub fn veto(p: &ShipParams, h0: Hull, r: &Rates, ahead: f32, risk: f32) -> (bool
 /// `torp.0` (HP bow-on, HP broadside). Weighted by the share of its aim we draw, uncalibrated; `on`: its shells are
 /// landing on us.
 pub struct Shooter<'a> {
+    pub id: i64,
+    pub hdg: f32,
+    /// Not seen: a believed position.
+    pub dark: bool,
     pub at: Vector2,
     pub on: bool,
     pub alpha: Box<dyn Fn(f32, f32) -> f32 + 'a>,
+    /// `alpha` against our section pools for a share of its barrels: damage, and HP drawn from each pool. `first`: its
+    /// next salvo, the shell already loaded; later ones its best shell.
+    pub salvo: Option<Box<dyn Fn(f32, f32, &[f32; 4], f32, bool) -> (f32, [f32; 4]) + 'a>>,
     pub sec: Box<dyn Fn(f32) -> f32 + 'a>,
     pub lands: Box<dyn Fn(Vector2) -> bool + 'a>,
     /// Seconds to its next landing; <= 0 loaded.
@@ -527,7 +534,7 @@ mod tests {
     }
 
     fn gun<'a>(at: Vector2, next: f32) -> Shooter<'a> {
-        Shooter { at, on: true, alpha: Box::new(|_, a| 1000.0 + 9000.0 * a.to_radians().sin()), sec: Box::new(|_| 0.0),
+        Shooter { id: 0, hdg: 0.0, dark: false, at, on: true, alpha: Box::new(|_, a| 1000.0 + 9000.0 * a.to_radians().sin()), salvo: None, sec: Box::new(|_| 0.0),
             lands: Box::new(|_| true), next, reload: 30.0, torp: None }
     }
 

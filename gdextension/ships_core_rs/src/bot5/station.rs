@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use crate::nav::visibility::VisibilityGrid;
-use crate::projectile::manager::point_store::{PtTable, Store};
+use crate::projectile::manager::point_store::{pool_room, PtTable, Store, ROLES};
 
 use super::features::Features;
 use super::field::{has, Layout, TeamField};
@@ -65,11 +65,13 @@ const LUT_M: f32 = 100.0;
 /// Curve rebuilds per hive pass while the point-table worker is still filling tables.
 pub const REBUILDS_PER_PASS: usize = 4;
 
-/// A point table flattened at damage 1, no fire, no saturation: per shot value by (range, aspect).
+/// A point table flattened at damage 1, no fire: per shot value by (range, aspect), LUT at no saturation.
 pub struct Curve {
     ranges: Vec<f32>,
     aspects: Vec<f32>,
     v: Vec<f32>,
+    /// Per node then role: [value at full pools, each saturable section's share], per shot; -inf value: no such role.
+    rv: Vec<[f32; 5]>,
     /// Per (range, aspect) node: the best aim's damage per hit, share of alpha.
     hit: Vec<f32>,
     mean: Vec<f32>,
@@ -86,18 +88,24 @@ impl Curve {
         let (nr, na) = (t.ranges.len(), t.aspects.len());
         let mut v = vec![0.0; nr * na];
         let mut hit = vec![0.0; nr * na];
+        let mut rv = vec![[0.0f32; 5]; nr * na * ROLES];
         // At a bucket's own node `best` blends that bucket alone: its best role's unsaturated value per shot.
         for (&key, slots) in &t.slots {
             if key < v.len() {
                 let best = slots.iter().filter(|s| s.point != u32::MAX).max_by(|a, b| a.v[0].total_cmp(&b.v[0]));
                 v[key] = best.map_or(0.0, |s| s.v[0].max(0.0));
                 hit[key] = best.filter(|s| s.landed > 1e-3).map_or(0.0, |s| s.v[0].max(0.0) / s.landed);
+                for (r, s) in slots.iter().enumerate() {
+                    rv[key * ROLES + r] = if s.point == u32::MAX { [f32::NEG_INFINITY, 0.0, 0.0, 0.0, 0.0] } else {
+                        [s.v[0].max(0.0), s.draw(0), s.draw(1), s.draw(2), s.draw(3)]
+                    };
+                }
             }
         }
         let done = t.slots.len() >= nr * na;
         let mean = (0..nr).map(|ri| v[ri * na..(ri + 1) * na].iter().sum::<f32>() / na.max(1) as f32).collect();
         let mut c = Curve { ranges: t.ranges.iter().map(|&r| r as f32).collect(), aspects: t.aspects.iter().map(|&a| a as f32).collect(),
-            v, hit, mean, lut: Vec::new(), lut_mean: Vec::new(), done, at: now, buckets: t.slots.len() };
+            v, rv, hit, mean, lut: Vec::new(), lut_mean: Vec::new(), done, at: now, buckets: t.slots.len() };
         c.resample();
         c
     }
@@ -156,6 +164,42 @@ impl Curve {
         row[ai] * (1.0 - af) + row[(ai + 1).min(na - 1)] * af
     }
 
+    /// The best role's value per shot when section i has `room[i]` per shot left (payout units), and that role's
+    /// draw on each section per shot.
+    pub fn at_room(&self, range: f32, aspect: f32, room: &[f32; 4]) -> (f32, [f32; 4]) {
+        let (na, nr) = (self.aspects.len(), self.ranges.len());
+        if self.rv.len() < na * nr * ROLES || na == 0 {
+            return (self.at(range, aspect), [0.0; 4]);
+        }
+        let (ri, rf) = Self::frac(&self.ranges, range);
+        let (ai, af) = Self::frac(&self.aspects, aspect);
+        let corners = [(ri, ai, (1.0 - rf) * (1.0 - af)), (ri + 1, ai, rf * (1.0 - af)), (ri, ai + 1, (1.0 - rf) * af), (ri + 1, ai + 1, rf * af)];
+        let mut best = (0.0f32, [0.0f32; 4]);
+        for r in 0..ROLES {
+            let mut x = [0.0f32; 5];
+            let mut ok = true;
+            for &(cr, ca, w) in corners.iter().filter(|c| c.2 > 0.0) {
+                let n = self.rv[(cr.min(nr - 1) * na + ca.min(na - 1)) * ROLES + r];
+                if !n[0].is_finite() {
+                    ok = false;
+                    break;
+                }
+                for j in 0..5 {
+                    x[j] += n[j] * w;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let draw: [f32; 4] = std::array::from_fn(|i| x[1 + i].min(room[i]).max(0.0));
+            let v = x[0] - (0..4).map(|i| x[1 + i] - draw[i]).sum::<f32>();
+            if v > best.0 {
+                best = (v, draw);
+            }
+        }
+        best
+    }
+
     /// Averaged over aspect: the shooter does not know how we will lie.
     pub fn mean_at(&self, range: f32) -> f32 {
         self.lut_mean[self.step(range)]
@@ -203,6 +247,7 @@ impl Curves {
 }
 
 /// Damage per minute from a shooter's AP/HE curves (the better shell at each range) plus its secondaries in their reach.
+#[derive(Clone)]
 pub struct Fire<'a> {
     curves: [Option<&'a Curve>; 2],
     gun: &'a ShipState,
@@ -262,6 +307,23 @@ impl<'a> Fire<'a> {
         let v = (0..2).filter_map(|a| self.curves[a].map(|c| c.at(d, aspect) * self.gun.damage[a])).fold(0.0, f32::max);
         v * self.per_min() + self.sec_at(d)
     }
+
+    /// One main salvo of `shells` against `pools` (section HP left, SAT_SECTIONS order): its damage, and the HP it
+    /// takes from each section's pool.
+    pub fn salvo(&self, d: f32, aspect: f32, pools: &[f32; 4], shells: f32) -> (f32, [f32; 4]) {
+        let mut best = (0.0f32, [0.0f32; 4]);
+        for a in 0..2 {
+            let (Some(c), dmg) = (self.curves[a], self.gun.damage[a]) else { continue };
+            if dmg <= 0.0 || shells <= 0.0 {
+                continue;
+            }
+            let (v, draw) = c.at_room(d, aspect, &pool_room(pools, shells, dmg));
+            if v * dmg * shells > best.0 {
+                best = (v * dmg * shells, draw.map(|x| x * dmg * shells));
+            }
+        }
+        best
+    }
 }
 
 pub struct Threat<'a> {
@@ -269,6 +331,8 @@ pub struct Threat<'a> {
     pub range: f32,
     pub row: Option<&'a [AtomicU64]>,
     pub fire: Fire<'a>,
+    /// Both shells, when `fire` is narrowed to the one it has been reading: what it switches to once we turn.
+    pub free: Option<Fire<'a>>,
     /// Share of its fire we draw, from where we are now.
     pub aim: f32,
     /// No station inside this; 0 for none.
@@ -1172,7 +1236,7 @@ mod tests {
 
     #[test]
     fn curve_blends_range_and_aspect() {
-        let mut c = Curve { ranges: vec![1000.0, 2000.0], aspects: vec![0.0, 90.0], v: vec![1.0, 3.0, 5.0, 7.0],
+        let mut c = Curve { ranges: vec![1000.0, 2000.0], aspects: vec![0.0, 90.0], v: vec![1.0, 3.0, 5.0, 7.0], rv: Vec::new(),
             hit: vec![0.5, 1.0, 1.5, 2.0], mean: vec![2.0, 6.0], lut: Vec::new(), lut_mean: Vec::new(), done: true, at: 0.0, buckets: 4 };
         c.resample();
         assert_eq!(c.at(1500.0, 45.0), 4.0);

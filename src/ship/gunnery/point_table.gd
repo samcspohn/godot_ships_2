@@ -11,7 +11,7 @@ const SAT_SECTIONS: Array[int] = [2, 3, 4, 5]
 const PEN_CODES: Array[int] = [NativeArmorInteraction.PENETRATION, NativeArmorInteraction.PARTIAL_PEN,
 	NativeArmorInteraction.CITADEL, NativeArmorInteraction.CITADEL_OVERPEN]
 ## Bump when anything that changes stored values changes.
-const VERSION: int = 11
+const VERSION: int = 12
 ## Mean along-track aim error at impact by target class, per DamageExpectation.LEAD_BAND_M band (m, + ahead):
 ## bot aim in the 2026-11-04 point-table A/Bs, 200 12v12 matches. Shells land behind the aim point.
 const LEAD_BIAS_ALONG := {
@@ -43,6 +43,13 @@ var n_aspect: int = 0
 ## bucket (range_i * n_aspect + aspect_i) -> PackedFloat32Array[n_points * STRIDE]
 var buckets: Dictionary = {}
 var stats := {"buckets": 0, "walks": 0, "walk_us": 0.0, "score_us": 0.0, "build_us": 0.0}
+
+
+## Bucket centres, but the end buckets sit exactly bow-on and stern-on: lookups clamp past the end centres, and
+## 4 degrees off the bow already reaches the belt.
+static func aspect_at(ai: int) -> float:
+	var last := GunneryModel.aspect_edges().size() - 2
+	return 0.0 if ai == 0 else 180.0 if ai == last else GunneryModel.aspect_center(ai)
 
 
 static func _comp_payouts() -> PackedFloat64Array:
@@ -335,7 +342,7 @@ static func runtime_job(shooter: Ship, target: Ship, ammo: int, cells: int = 700
 	var mc := _mc_samples(mounts_at.call(rs[0]))
 	var aspects := PackedFloat64Array()
 	for ai in GunneryModel.aspect_edges().size() - 1:
-		aspects.append(GunneryModel.aspect_center(ai))
+		aspects.append(aspect_at(ai))
 	return {"shell": sh, "secondary": sub >= 0, "shell_r": st["r"], "shell_desc": st["desc"], "shell_v": st["v"],
 		"shell_step": GunneryModel.SHELL_RANGE_STEP_M, "ranges": rs, "half_disp": hd,
 		"bias": PackedFloat32Array(LEAD_BIAS_ALONG.get(DamageExpectation.class_name_of(target), [])),
@@ -490,7 +497,7 @@ func values(range_m: float, aspect_deg: float, w: PackedFloat32Array) -> PackedF
 	var rf := _frac(ranges, range_m)
 	var centers := PackedFloat32Array()
 	for ai in n_aspect:
-		centers.append(GunneryModel.aspect_center(ai))
+		centers.append(aspect_at(ai))
 	var af := _frac(centers, aspect_deg)
 	for corner in 4:
 		var ri: int = int(rf.x) + (corner & 1)
@@ -553,7 +560,7 @@ func useful(target: Ship, tol: float) -> PackedInt32Array:
 	var w := comp_weights(target, shell.damage)
 	for ri in ranges.size():
 		for ai in n_aspect:
-			var v := values(ranges[ri], GunneryModel.aspect_center(ai), w)
+			var v := values(ranges[ri], aspect_at(ai), w)
 			var top := 0.0
 			for k in points.size():
 				top = maxf(top, v[2 * k])
@@ -573,7 +580,7 @@ func _corners(range_m: float, aspect_deg: float) -> Array:
 	var rf := _frac(ranges, range_m)
 	var centers := PackedFloat32Array()
 	for ai in n_aspect:
-		centers.append(GunneryModel.aspect_center(ai))
+		centers.append(aspect_at(ai))
 	var af := _frac(centers, aspect_deg)
 	for corner in 4:
 		var wt: float = (rf.y if corner & 1 else 1.0 - rf.y) * (af.y if corner >> 1 else 1.0 - af.y)

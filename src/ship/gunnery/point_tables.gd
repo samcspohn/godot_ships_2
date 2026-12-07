@@ -98,6 +98,9 @@ static func start_runtime_tables(ships: Array) -> void:
 static var _sec_shell_keys: Dictionary = {}
 
 ## shell_key for secondary sub-battery `i`'s `ammo`.
+static var _hull_keys: Dictionary = {}
+
+
 static func sec_shell_key(shooter: Ship, i: int, ammo: int) -> String:
 	var iid: int = (shooter.get_instance_id() * 64 + i) * 2 + ammo
 	if _sec_shell_keys.has(iid):
@@ -126,7 +129,7 @@ static func sec_point_key(shooter: Ship, i: int, ammo: int, target: Ship) -> Str
 	var sk := sec_shell_key(shooter, i, ammo)
 	if sk == "":
 		return ""
-	var key := "%s|%s" % [sk, target.scene_file_path]
+	var key := "%s|%s" % [sk, hull_key(target)]
 	return key if _point_tables.get(key, false) else ""
 
 
@@ -227,7 +230,7 @@ static func _queue_secondary_tables(pm, shooter: Ship, target: Ship) -> void:
 			var sk := sec_shell_key(shooter, i, ammo)
 			if sk == "":
 				continue
-			var key := "%s|%s" % [sk, target.scene_file_path]
+			var key := "%s|%s" % [sk, hull_key(target)]
 			if _point_tables.has(key):
 				continue
 			var path := PointTable.cache_path(key)
@@ -369,7 +372,15 @@ static func pair_progress(shooter: Ship, target: Ship) -> int:
 
 
 static func point_key(shooter: Ship, target: Ship, ammo: int) -> String:
-	return "%s|%s" % [shell_key(shooter, ammo), target.scene_file_path]
+	return "%s|%s" % [shell_key(shooter, ammo), hull_key(target)]
+
+
+## Scene path plus scene and model hashes: an armor change must not reuse old tables.
+static func hull_key(target: Ship) -> String:
+	var path := target.scene_file_path
+	if not _hull_keys.has(path):
+		_hull_keys[path] = "%s|%s|%s" % [path, FileAccess.get_md5(path), BotGunnery.hull_md5(target)]
+	return _hull_keys[path]
 
 
 ## The native store key of `shooter`'s `ammo` table against `target`, or "" without one. File mode loads the
@@ -399,7 +410,7 @@ static func _load_file(key: String, shell: ShellParams, target: Ship) -> bool:
 		return false
 	var aspects := PackedFloat64Array()
 	for ai in t.n_aspect:
-		aspects.append(GunneryModel.aspect_center(ai))
+		aspects.append(PointTable.aspect_at(ai))
 	GunneryModel.native_pm().point_table_put(key, t.ranges, aspects, t.points, PointTable.N_COMP, t.buckets,
 		PointTable.sections_of(target, t.points), PointTable.sat_weights())
 	return true
@@ -424,6 +435,23 @@ static func saturation_mask(target: Ship) -> int:
 		if part != null and part.current_pool <= 0.0:
 			mask |= 1 << i
 	return mask
+
+
+## HP left in each SAT_SECTIONS pool.
+static func section_pools(target: Ship) -> PackedFloat32Array:
+	var hp = target.health_controller
+	var out := PackedFloat32Array()
+	if hp == null:
+		return out
+	for sec in PointTable.SAT_SECTIONS:
+		var part: HpPartMod = null
+		match sec:
+			int(ArmorPart.Type.CASEMATE): part = hp.casemate
+			int(ArmorPart.Type.BOW): part = hp.bow
+			int(ArmorPart.Type.STERN): part = hp.stern
+			int(ArmorPart.Type.SUPERSTRUCTURE): part = hp.superstructure
+		out.append(maxf(part.current_pool, 0.0) if part != null else INF)
+	return out
 
 
 ## What a point-table answer depends on in `target`: its saturation mask and which fires burn.

@@ -13,6 +13,7 @@ const TRAINED_RAD: f64 = 0.01;
 
 /// Heading search resolution: half a degree.
 const STEPS: usize = 720;
+const EDGE_MARGIN_RAD: f64 = 3.0 * PI / 180.0;
 
 /// SkillStance.SWUNG.
 const SWUNG: f64 = 3.0 * PI / 180.0;
@@ -24,11 +25,41 @@ fn diff(from: f64, to: f64) -> f64 {
 /// Per mount (None when disabled or not a turret): the rotation, relative to
 /// the hull as it lies now, that bears it on `target`.
 fn mounts(list: &AnyArray, target: Vector2) -> Vec<Option<(f64, Turret)>> {
+    let nodes: Vec<Option<Gd<Node3D>>> = list.iter_shared().map(|g| g.try_to::<Gd<Node3D>>().ok()).collect();
+    mounts_of(&nodes, target)
+}
+
+fn mounts_of(nodes: &[Option<Gd<Node3D>>], target: Vector2) -> Vec<Option<(f64, Turret)>> {
     let t3 = Vector3::new(target.x, 0.0, target.y);
-    list.iter_shared().map(|g| {
-        let t = Turret::load(g.try_to::<Gd<Node3D>>().ok()?);
+    nodes.iter().map(|g| {
+        let t = Turret::load(g.clone()?);
         (!t.is_disabled()).then(|| (t.rot_y() + t.angle_to_target(t3), t))
     }).collect()
+}
+
+/// StanceSim.nearest_bearing over mounts: (one way, the other); None when no heading bears them.
+pub(crate) fn nearest_bearing_of(nodes: &[Option<Gd<Node3D>>], target: Vector2, heading: f32, want: f32, all: bool) -> Option<(f32, f32)> {
+    let live: Vec<(f64, Turret)> = mounts_of(nodes, target).into_iter().flatten().collect();
+    if live.is_empty() {
+        return None;
+    }
+    let (h0, w) = (heading as f64, want as f64);
+    let ok = |h: f64| {
+        let turned = diff(h0, h);
+        if all { live.iter().all(|m| bears(m, turned)) } else { live.iter().any(|m| bears(m, turned)) }
+    };
+    let step = TAU / STEPS as f64;
+    let inside = (EDGE_MARGIN_RAD / step).ceil() as usize;
+    let at = |sign: f64, k: usize| wrapf(w + sign * k as f64 * step, -PI, PI);
+    // A mount parked on its stop with the target just past it never reads trained, so stand clear of the arc edge.
+    let first = |sign: f64| (0..=STEPS / 2).find(|&k| ok(at(sign, k))).map(|k| if ok(at(sign, k + inside)) { at(sign, k + inside) } else { at(sign, k) });
+    Some((first(1.0)? as f32, first(-1.0)? as f32))
+}
+
+/// StanceSim.bearing_mask over mounts: per mount, bears on `target` with the hull at `at`.
+pub(crate) fn bearing_mask_of(nodes: &[Option<Gd<Node3D>>], target: Vector2, heading: f32, at: f32) -> Vec<bool> {
+    let turned = diff(heading as f64, at as f64);
+    mounts_of(nodes, target).iter().map(|m| m.as_ref().is_some_and(|m| bears(m, turned))).collect()
 }
 
 fn bears(m: &(f64, Turret), turned: f64) -> bool {
@@ -467,6 +498,14 @@ fn segment_in(a: (f64, f64), b: (f64, f64), r: Rect2) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn track_masks(list: &AnyArray, pos0: Vector2, hdg0: f32, pos: &[Vector2], hdg: &[f32], target: &[Vector2],
         traverse_deg_s: f32, dt: f32) -> Vec<i64> {
+    let nodes: Vec<Option<Gd<Node3D>>> = list.iter_shared().map(|g| g.try_to::<Gd<Node3D>>().ok()).collect();
+    track_masks_of(&nodes, pos0, hdg0, pos, hdg, target, traverse_deg_s, dt)
+}
+
+/// `track_masks` over mounts by bit position (None: not a mount).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn track_masks_of(nodes: &[Option<Gd<Node3D>>], pos0: Vector2, hdg0: f32, pos: &[Vector2], hdg: &[f32], target: &[Vector2],
+        traverse_deg_s: f32, dt: f32) -> Vec<i64> {
     let n = pos.len().min(hdg.len()).min(target.len());
     let mut out = vec![0i64; n];
     if n == 0 {
@@ -477,8 +516,8 @@ pub(crate) fn track_masks(list: &AnyArray, pos0: Vector2, hdg0: f32, pos: &[Vect
     // Signed angle off `f` to `d`, as Turret::angle_to_target measures it.
     let off = |f: Vector2, d: Vector2| { let d = d.normalized_or_zero(); d.cross(f).atan2(d.dot(f)) as f64 };
     let max_step = (traverse_deg_s as f64).to_radians() * dt as f64;
-    for (bit, g) in list.iter_shared().enumerate().take(63) {
-        let Ok(node) = g.try_to::<Gd<Node3D>>() else { continue };
+    for (bit, g) in nodes.iter().enumerate().take(63) {
+        let Some(node) = g else { continue };
         let t = Turret::load(node.clone());
         if t.is_disabled() {
             continue;

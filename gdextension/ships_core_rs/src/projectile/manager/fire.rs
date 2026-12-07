@@ -70,6 +70,7 @@ impl ProjectileManager {
             entry.caliber = caliber;
             entry.team_id = team_id;
             entry.is_he = shell.get("type").to_i32() == 0;
+            entry.secondary = shell.get("_secondary").booleanize();
 
             let impact_vel = ProjectilePhysicsWithDragV2::calculate_velocity_at_time_impl(vel, flight_time, shell);
             entry.landing_vx = impact_vel.x;

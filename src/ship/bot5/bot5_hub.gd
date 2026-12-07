@@ -11,6 +11,10 @@ const AIM_TOL_M := 5.0
 const PAIR_RETRY_S := 2.0
 ## Bots whose pair and threat keys are filled per frame: the first fill is every enemy for every bot.
 const PAIR_SLOTS_PER_FRAME := 2
+## Bots whose duel secondary packs are checked each frame; enemies this far past their secondary range are packed too.
+const SEC_SLOTS_PER_FRAME := 2
+const SEC_PACK_PAD_M := 2000.0
+const BEAR_PROFILE_DEG := 5.0
 const LIVE_EVERY_S := 0.5
 ## Real over predicted main-battery damage, from tools/botmatch/bot5_learn.py.
 const CALIB_PATH := "res://assets/bot5_calib.json"
@@ -48,6 +52,7 @@ const RS_PHASES := ["beliefs", "tracks", "flanks", "field", "curves", "spot_need
 	"drive", "guns", "torps", "consumables", "tel", "valid_station", "stance"]
 ## Slots holding every enemy's pair and threat keys; cleared when ships register.
 var _pairs_done: Dictionary = {}
+var _sec_slot := 0
 
 
 func add_ship(ship: Ship, team_data: Dictionary) -> void:
@@ -134,6 +139,7 @@ func _physics_process(delta: float) -> void:
 	for slot in _ships.size():
 		_push_inputs(slot)
 	_push_torpedoes()
+	_push_sec_packs()
 	ph[4] = Time.get_ticks_usec() - tp
 	tp = Time.get_ticks_usec()
 	world.tick(now, delta, ProjectileManager.get_shell_time_multiplier())
@@ -204,6 +210,7 @@ func _register(ship: Ship, cfg: Dictionary) -> void:
 		damage_he = gp.shell2.damage if gp.shell2 != null else 0.0,
 		gun_h = float(NavigationMapManager.reach_gun(ship).get("gun_h", 5.0)),
 		gun_range = gp._range,
+		traverse = gp.traverse_speed,
 		guns = ship.artillery_controller.guns,
 		hull = ship,
 		citadel = _citadel_box(ship),
@@ -263,7 +270,37 @@ static func _torp_cfg(ship: Ship) -> Dictionary:
 		tubes = maxi(tubes, l.muzzles.size())
 	var tp := tc.get_torp_params()
 	return {torp_speed = tp.speed * TorpedoManager.TORPEDO_SPEED_MULTIPLIER, torp_range = tc.get_params()._range,
-		torp_tubes = tubes, torp_detect = tp.detection_range, torp_damage = tp.damage, torp_reload = tc.get_params().reload_time}
+		torp_tubes = tubes, torp_detect = tp.detection_range, torp_damage = tp.damage, torp_reload = tc.get_params().reload_time,
+		tubes = tc.launchers, tube_traverse = tc.get_params().traverse_speed}
+
+
+## The duel's secondary packs: ours on our target, and each enemy's on us inside its secondary reach.
+func _push_sec_packs() -> void:
+	var cache: SecCache = world.sec_cache()
+	if cache == null:
+		return
+	for n in mini(SEC_SLOTS_PER_FRAME, _ships.size()):
+		_sec_slot = (_sec_slot + 1) % _ships.size()
+		var me := _ships[_sec_slot]
+		if not is_instance_valid(me) or not me.is_alive():
+			continue
+		var tid := world.target_of(_sec_slot)
+		var t = instance_from_id(tid) if tid != 0 and is_instance_id_valid(tid) else null
+		if t is Ship and t.is_alive():
+			_sec_ready(cache, me, t)
+		for e: Ship in server.get_all_ships():
+			if e.team == null or e.team.team_id == me.team.team_id or not e.is_alive() or not is_instance_valid(e.secondary_controller):
+				continue
+			if e.global_position.distance_to(me.global_position) <= e.secondary_controller.get_max_range() + SEC_PACK_PAD_M:
+				_sec_ready(cache, e, me)
+
+
+static func _sec_ready(cache: SecCache, shooter: Ship, target: Ship) -> void:
+	if not is_instance_valid(shooter.secondary_controller):
+		return
+	var sig := hash([PointTables.point_sig(target), PointTables._rt_keys.size()])
+	if not cache.has_pack(shooter.get_instance_id(), target.get_instance_id(), sig):
+		cache.set_pack(shooter.get_instance_id(), target.get_instance_id(), sig, PointTables.sec_pack(shooter, target))
 
 
 static func _spotter_index(ship: Ship) -> int:
@@ -314,6 +351,36 @@ func _ship_static(ship: Ship) -> Array:
 
 
 ## [range, speed m/s, damage, reload, tubes per launcher, detection, seconds to bring tubes to bear]; zeros without.
+## add_bot's kinematics, in BotWorld.set_kin's order.
+static func _kin(ship: Ship) -> PackedFloat32Array:
+	var mv: ShipMovementV4 = ship.movement_controller
+	var kp = mv._p()
+	return PackedFloat32Array([kp.turning_circle_radius, kp.rudder_response_time, kp.acceleration_time, kp.deceleration_time,
+		mv.max_speed, kp.reverse_speed_ratio, mv.ship_length, mv.ship_beam, kp.turn_speed_loss, mv.BASE_DRAG,
+		kp.slow_speed_turn_tightening])
+
+
+static var _bear_profiles: Dictionary = {}
+
+## Share of main guns bearing on a point every BEAR_PROFILE_DEG off the bow, both sides averaged.
+static func _bear_profile(ship: Ship) -> PackedFloat32Array:
+	var c = _bear_profiles.get(ship.scene_file_path)
+	if c != null:
+		return c
+	var out := PackedFloat32Array()
+	var guns: Array = ship.artillery_controller.guns if ship.artillery_controller != null else []
+	var a := 0.0
+	while a <= 180.0:
+		var n := 0
+		for side in [1.0, -1.0]:
+			for g in guns:
+				n += int(BotBehavior.gun_bears(ship, g, a, side))
+		out.append(n / maxf(2.0 * guns.size(), 1.0))
+		a += BEAR_PROFILE_DEG
+	_bear_profiles[ship.scene_file_path] = out
+	return out
+
+
 static func _torp_static(ship: Ship) -> Array:
 	var tc := ship.torpedo_controller
 	if not is_instance_valid(tc) or tc.launchers.is_empty():
@@ -372,6 +439,9 @@ func _push_ships(now: float) -> void:
 	for s: Ship in ships:
 		if not is_instance_valid(s) or s.team == null:
 			continue
+		if not _static.has(s):
+			world.set_bear(s.get_instance_id(), _bear_profile(s))
+			world.set_kin(s.get_instance_id(), _kin(s))
 		if refresh or not _static.has(s):
 			_static[s] = _ship_static(s)
 		var st: Array = _static[s]
@@ -492,7 +562,7 @@ func _push_live() -> void:
 				if f != null:
 					var p: Vector3 = (f as Fire).position
 					fires.append_array([p.x, p.y, p.z, 1.0 if (f as Fire).lifetime > 0.0 else 0.0])
-		world.set_target_live(t.get_instance_id(), PointTables.saturation_mask(t), fires,
+		world.set_target_live(t.get_instance_id(), PointTables.section_pools(t), fires,
 			GunneryModel.fire_dps(t) * GunneryModel.fire_burn_s(t))
 
 
@@ -567,7 +637,7 @@ func _push_inputs(slot: int) -> void:
 		1.0 if repair_ready else 0.0, 1.0 if dc_ready else 0.0,
 		mv.rudder_input, mv.engine_power, 1.0 if mv.is_grounded else 0.0,
 		torp_ready, torp_live, lc.x, lc.z, 1.0 if spot_ready else 0.0, 1.0 if spot_up else 0.0]) + sensors
-		+ PackedFloat32Array([1.0 if s.det_hydro or s.det_radar else 0.0]) + smoke)
+		+ PackedFloat32Array([1.0 if s.det_hydro or s.det_radar else 0.0]) + smoke + PackedFloat32Array([ac.next_index()]))
 
 
 func _apply(cmd: PackedFloat64Array, now: float) -> void:
@@ -670,6 +740,10 @@ func _gate(slot: int, k: String) -> void:
 		g[k] = int(g.get(k, 0)) + 1
 
 
+## Secondary aims with no table answer yet: aimed at the hull origin.
+var _sec_unanswered := 0
+
+
 func _secondaries(slot: int, s: Ship) -> void:
 	var sec = s.secondary_controller
 	if sec == null or sec.sub_controllers.is_empty():
@@ -690,6 +764,22 @@ func _secondaries(slot: int, s: Ship) -> void:
 				pick = e
 	sec.target = pick
 	sec.target_offset = Vector3.ZERO
+	var cache: SecCache = world.sec_cache()
+	if pick == null or cache == null:
+		return
+	_sec_ready(cache, s, pick)
+	var g := pick.to_local(s.global_position)
+	var fwd := -s.global_basis.z
+	var to := pick.global_position - s.global_position
+	var brg := rad_to_deg(absf(angle_difference(atan2(fwd.x, fwd.z), atan2(to.x, to.z))))
+	var a: PackedFloat32Array = cache.aim(GunneryModel.native_pm(), s.get_instance_id(), pick.get_instance_id(), g.length(),
+		rad_to_deg(atan2(absf(g.x), -g.z)), brg)
+	if a.is_empty():
+		_sec_unanswered += 1
+		return
+	sec.target_offset = Vector3(a[2] * signf(g.x if g.x != 0.0 else 1.0), a[3], a[4])
+	if a[0] > 0.0 and sec.shell_index != int(a[1]):
+		sec.select_shell(int(a[1]))
 
 
 func shots_of(ship: Ship) -> PackedInt32Array:
@@ -700,6 +790,7 @@ func shots_of(ship: Ship) -> PackedInt32Array:
 func telemetry() -> Dictionary:
 	var t := world.telemetry()
 	t["hub_frame_us"] = frame_stats()
+	t["sec_unanswered"] = _sec_unanswered
 	t["frame_phases"] = phase_stats()
 	return t
 

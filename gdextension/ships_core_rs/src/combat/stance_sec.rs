@@ -8,7 +8,8 @@ use godot::prelude::*;
 
 use crate::combat::stance_price::adiff;
 use crate::nav::reach::ReachField;
-use crate::projectile::manager::stance_cells::{salvo_fire_share, table_best};
+use crate::projectile::manager::point_store::ROLES;
+use crate::projectile::manager::stance_cells::salvo_fire_share;
 use crate::projectile::manager::ProjectileManager;
 
 const RANGE_BUCKET_M: f64 = 1000.0;
@@ -70,33 +71,50 @@ impl Pack {
 
     /// max(slot 0, slot 1) dps over the batteries bearing at `bearing` (NAN: all); None while a table is unanswered.
     fn dps(&self, pm: &ProjectileManager, range: f64, aspect: f64, bearing: f64) -> Option<f64> {
+        self.aim(pm, range, aspect, bearing).map(|a| a.0)
+    }
+
+    /// BotGunnery._score_sec_points: the controller has one offset for every battery, so the best (slot, role) summed
+    /// over the bearing batteries, aimed at its leading battery's point (target-local, shooter on +x).
+    /// (dps, slot, offset); None while a table is unanswered.
+    fn aim(&self, pm: &ProjectileManager, range: f64, aspect: f64, bearing: f64) -> Option<(f64, usize, Vector3)> {
         let bi = if bearing.is_nan() { None } else { Some(((bearing / 0.5).round() as i64).clamp(0, 360) as usize) };
-        let mut slot = [0.0f64; 2];
-        for b in &self.bats {
-            if b.range < range {
-                continue;
-            }
-            let all = b.counts.last().copied().unwrap_or(0);
-            let c = match bi { Some(i) => b.counts.get(i).copied().unwrap_or(0), None => all };
-            if c <= 0 {
-                continue;
-            }
-            let rate = c as f64 / b.reload;
-            for (s, key) in b.keys.iter().enumerate() {
-                let q = &b.q[s];
-                if key.is_empty() {
-                    // A shell without a queued table is unknown, not harmless.
-                    if q[0] > 0.0 {
-                        return None;
-                    }
+        let mut best: Option<(f64, usize, Vector3)> = None;
+        for s in 0..2 {
+            let mut roles = [(0.0f64, -1.0f64, Vector3::ZERO); ROLES];
+            for b in &self.bats {
+                if b.range < range {
                     continue;
                 }
-                let (value, damage, landed) = table_best(pm, key, range, aspect, self.sat, q[0], q[1], q[2], &self.fires)?;
-                let ev = damage * q[3] + (value - damage) * salvo_fire_share(c as i64, landed, q[4]);
-                slot[s] += rate * ev;
+                let all = b.counts.last().copied().unwrap_or(0);
+                let c = match bi { Some(i) => b.counts.get(i).copied().unwrap_or(0), None => all };
+                let q = &b.q[s];
+                if c <= 0 || q[0] <= 0.0 {
+                    continue;
+                }
+                // A shell without a queued table is unknown, not harmless.
+                let t = pm.point_store.read().unwrap().get(&b.keys[s]).cloned()?;
+                let g = t.read().unwrap();
+                let rows = g.roles(range, aspect, self.sat, q[0], q[1], q[2], &self.fires)?;
+                let rate = c as f64 / b.reload;
+                for (r, row) in rows.iter().enumerate() {
+                    let Some(x) = row else { continue };
+                    let ev = rate * (x.damage * q[3] + (x.value - x.damage) * salvo_fire_share(c as i64, x.landed, q[4]));
+                    let acc = &mut roles[r];
+                    acc.0 += ev;
+                    if ev > acc.1 {
+                        acc.1 = ev;
+                        acc.2 = g.points[x.point];
+                    }
+                }
+            }
+            for &(dps, lead, off) in &roles {
+                if lead >= 0.0 && best.is_none_or(|b| dps > b.0) {
+                    best = Some((dps, s, off));
+                }
             }
         }
-        Some(slot[0].max(slot[1]))
+        Some(best.unwrap_or((0.0, 0, Vector3::ZERO)))
     }
 }
 
@@ -144,6 +162,16 @@ impl SecCache {
             self.cell(&pm, shooter, target, r, aspect, bearing).map_or(f32::NAN, |(v, _)| v)
         }).collect();
         PackedFloat32Array::from(v.as_slice())
+    }
+
+    /// [dps, ammo slot, x, y, z] of `shooter`'s secondary aim on `target` (x for a shooter on +x); empty unanswered.
+    #[func]
+    fn aim(&self, pm: Gd<ProjectileManager>, shooter: i64, target: i64, range: f64, aspect: f64, bearing: f64) -> PackedFloat32Array {
+        let pm = pm.bind();
+        match self.packs.get(&(shooter, target)).and_then(|p| p.aim(&pm, range, aspect, bearing)) {
+            Some((dps, s, o)) => PackedFloat32Array::from(&[dps as f32, s as f32, o.x, o.y, o.z][..]),
+            None => PackedFloat32Array::new(),
+        }
     }
 
     #[func]
@@ -211,7 +239,8 @@ pub(crate) fn add(cache: &mut SecCache, pm: &ProjectileManager, track: &[f64], j
                 if d > reach {
                     continue;
                 }
-                (asp_fixed, (adiff(hdg, (to.x as f64).atan2(to.y as f64)).abs()) * deg, d)
+                let asp = if asp_fixed >= 0.0 { asp_fixed } else { adiff(e_hdg, (-to.x as f64).atan2(-to.y as f64)).abs() * deg };
+                (asp, (adiff(hdg, (to.x as f64).atan2(to.y as f64)).abs()) * deg, d)
             };
             match cache.cell(pm, sid, tid, d, a, brg) {
                 Ok((v, _)) => steps[k] = (steps[k] as f64 + w * v as f64 * dt) as f32,

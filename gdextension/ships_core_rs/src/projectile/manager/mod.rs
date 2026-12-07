@@ -59,6 +59,7 @@ pub struct ShellLandingEntry {
     pub threat_half_len: f32,
     /// HE rather than AP: what a player reads off the tracer.
     pub is_he: bool,
+    pub secondary: bool,
 }
 
 #[derive(Default)]

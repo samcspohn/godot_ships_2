@@ -17,6 +17,8 @@ var throttle_level: int = 0  # -1 = reverse, 0 = stop, 1-4 = forward speeds
 var throttle_settings: Array = [-0.5, 0.0, 0.25, 0.5, 0.75, 1.0]  # reverse, stop, 1/4, 1/2, 3/4, full
 var rudder_input: float = 0.0  # -1.0 to 1.0
 var target_rudder: float = 0.0
+## Scenario anchor: helm input ignored, guns unaffected.
+var locked := false
 
 # Internal state
 # var current_speed: float = 0.0
@@ -220,7 +222,7 @@ func _collect_mesh_aabb_recursive(node: Node, result: Dictionary) -> void:
 
 func set_movement_input(input_array: Array) -> void:
 	# Expect [throttle, rudder]
-	if input_array.size() >= 2:
+	if input_array.size() >= 2 and not locked:
 		throttle_level = clamp(int(input_array[0]), -1, 4)
 		target_rudder = clamp(float(input_array[1]), -1.0, 1.0)
 

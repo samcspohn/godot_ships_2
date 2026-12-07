@@ -30,6 +30,7 @@ var f_speed: SpinBox
 var f_hp: SpinBox
 var f_fixed: CheckBox
 var f_identified: CheckBox
+var f_anchored: CheckBox
 var form: GridContainer
 var open_dialog: FileDialog
 var save_dialog: FileDialog
@@ -142,6 +143,10 @@ func _build_ui() -> void:
 	f_identified.text = "Identified by enemy"
 	_row(form, "", f_identified)
 	f_identified.toggled.connect(func(on): _set_field("identified", on))
+	f_anchored = CheckBox.new()
+	f_anchored.text = "Anchored, guns live"
+	_row(form, "", f_anchored)
+	f_anchored.toggled.connect(func(on): _set_field("anchored", on))
 
 	v.add_child(HSeparator.new())
 	var pg := GridContainer.new()
@@ -279,6 +284,7 @@ func _fill_form() -> void:
 		f_hp.value = float(e.get("hp", 0.0))
 		f_fixed.button_pressed = e.has("fixed")
 		f_identified.button_pressed = bool(e.get("identified", false))
+		f_anchored.button_pressed = bool(e.get("anchored", false))
 	_syncing = false
 
 func _control() -> String:
