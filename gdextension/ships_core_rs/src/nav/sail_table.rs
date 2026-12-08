@@ -7,6 +7,7 @@ use std::collections::BinaryHeap;
 
 use crate::nav::reach::nav_pool;
 use crate::nav::visibility::VisibilityGrid;
+use crate::shm::Shared;
 
 /// Whole cells would count a diagonal step as one, understating routes by up to 41%.
 const UNITS_PER_CELL: f32 = 10.0;
@@ -24,7 +25,7 @@ pub(crate) struct SailTable {
     /// Per node, the fine water cell it is measured from.
     rep: Vec<u32>,
     /// Upper triangle by node.
-    dist: Vec<u16>,
+    dist: Shared<u16>,
 }
 
 impl SailTable {
@@ -48,7 +49,7 @@ impl SailTable {
                 rep.push(k);
             }
         }
-        Self { cell, w, h, node, rep, dist: Vec::new() }
+        Self { cell, w, h, node, rep, dist: Shared::default() }
     }
 
     pub(crate) fn build(g: &VisibilityGrid, cell: f32) -> Self {
@@ -64,7 +65,7 @@ impl SailTable {
                 })
                 .collect()
         });
-        t.dist = rows.into_iter().flatten().collect();
+        t.dist = Shared::new("sail", rows.into_iter().flatten().collect());
         t
     }
 
@@ -74,7 +75,7 @@ impl SailTable {
         if b.len() != n * (n + 1) {
             return None;
         }
-        t.dist = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        t.dist = Shared::new("sail", b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect());
         Some(t)
     }
 

@@ -157,7 +157,22 @@ static func lead_bias_along(target: Ship, range_m: float) -> float:
 
 
 static func cache_path(key: String) -> String:
-	return "%s/%s.pt" % [CACHE_DIR, ("%s|v%d" % [key, VERSION]).md5_text()]
+	return "%s/%s.pt" % [CACHE_DIR, ("%s|v%d|%s" % [key, VERSION, build_hash()]).md5_text()]
+
+
+const _BUILD_SOURCES := ["res://src/ship/gunnery/point_table.gd", "res://src/ship/gunnery/gunnery_model.gd",
+	"res://src/artillary/dispersion_calculator.gd", "res://src/artillary/dispersion_params.gd"]
+static var _build_hash := ""
+
+
+## The GDScript and native code that builds tables: an edit to any of it moves every cache path.
+static func build_hash() -> String:
+	if _build_hash == "":
+		var parts := PackedStringArray([GunneryModel.native_pm().point_build_hash()])
+		for p in _BUILD_SOURCES:
+			parts.append(FileAccess.get_md5(p))
+		_build_hash = "".join(parts).md5_text()
+	return _build_hash
 
 
 func save(path: String) -> bool:
@@ -446,21 +461,6 @@ static func candidate_sections(target: Ship) -> PackedInt32Array:
 	for t in [ArmorPart.Type.BOW, ArmorPart.Type.STERN]:
 		if types.has(t):
 			out.append_array([t, t, t])
-	return out
-
-
-## Each of `pts` (candidate points, pruned or not) as its section; -1 for none.
-static func sections_of(target: Ship, pts: PackedVector3Array) -> PackedInt32Array:
-	var cand := candidate_points(target)
-	var secs := candidate_sections(target)
-	var out := PackedInt32Array()
-	for p in pts:
-		var s := -1
-		for i in cand.size():
-			if cand[i].distance_squared_to(p) < 1e-4:
-				s = secs[i]
-				break
-		out.append(s)
 	return out
 
 

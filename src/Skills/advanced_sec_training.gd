@@ -55,11 +55,7 @@ func _proc(_delta: float) -> void:
 		priority_target = _ship.secondary_controller.target
 		priority_target_changed = true
 
-	var gun_targets = _ship.secondary_controller.gun_targets
-	for g in gun_targets.keys():
-		if gun_targets[g] != null:
-			secs_shooting = true
-			break
+	secs_shooting = _ship.secondary_controller.shooting()
 
 	var curr_accuracy_buildup = accuracy_buildup
 	if priority_target_changed:

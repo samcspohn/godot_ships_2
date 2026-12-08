@@ -1,6 +1,8 @@
 use godot::prelude::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use crate::projectile::ev_store::EvChunks;
 use crate::projectile::manager::ev::{ev_levels, ev_lookup, guarantee_share};
 
 /// HpParams defaults: light, pen, citadel repair.
@@ -39,7 +41,7 @@ struct Shooter {
 
 struct Hull {
     /// Baked chunks by aspect bucket * n_descent + descent bucket.
-    chunks: HashMap<usize, Vec<u8>>,
+    chunks: Arc<EvChunks>,
     max_hp: f32,
     max_buildup: f32,
     fire_dps: f32,
@@ -193,6 +195,8 @@ pub struct DamageModel {
     hulls: HashMap<i64, Hull>,
     grids: HashMap<(i64, i64), DpsGrid>,
     rules: Option<HpRules>,
+    /// One chunk image per hull table key, shared by every ship of that hull.
+    tables: HashMap<String, Arc<EvChunks>>,
 }
 
 fn upper(edges: &[f64], x: f64) -> usize {
@@ -283,7 +287,7 @@ impl DamageModel {
                 continue;
             }
             let di = even(upper(&self.descent_edges, desc as f64), n_desc);
-            let Some(chunk) = h.chunks.get(&(ai * self.bucket_stride + di)) else { continue };
+            let Some(chunk) = h.chunks.get(ai * self.bucket_stride + di) else { continue };
             let (perp, los) = lead_axes(desc, aspect_deg, range, &h.lead);
             let (sp, sl) = (s.sigma * perp, s.sigma * los);
             let look = |dh: f32, dv: f32| -> Option<(f32, f32, (f32, f32))> {
@@ -400,14 +404,21 @@ impl DamageModel {
         }
     }
 
-    /// `ev`: the hull table's "ev" dictionary, bucket id -> chunk.
+    /// `ev`: the hull table's "ev" dictionary, bucket id -> chunk. `key` names the table's content; empty for none.
     #[func]
     fn set_hull(&mut self, id: i64, ev: VarDictionary, max_hp: f32, max_buildup: f32, fire_dps: f32, fire_burn_s: f32, fire_zones: f32,
-        lead: PackedFloat32Array, mass: f32) {
-        let chunks = ev
-            .iter_shared()
-            .filter_map(|(k, v)| Some((k.try_to::<i64>().ok()? as usize, v.try_to::<PackedByteArray>().ok()?.to_vec())))
-            .collect();
+        lead: PackedFloat32Array, mass: f32, key: GString) {
+        let key = key.to_string();
+        let chunks = match self.tables.get(&key) {
+            Some(c) => c.clone(),
+            None => {
+                let c = Arc::new(EvChunks::build(&ev));
+                if !key.is_empty() {
+                    self.tables.insert(key, c.clone());
+                }
+                c
+            }
+        };
         self.grids.retain(|k, _| k.1 != id);
         let repair = self.hulls.get(&id).map_or(DEFAULT_REPAIR, |h| h.repair);
         let pools = self.hulls.get(&id).map_or(Vec::new(), |h| h.pools.clone());

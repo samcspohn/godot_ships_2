@@ -3,6 +3,7 @@
 # v5 on one team, v4 on the other. Each seed runs twice with sides swapped so spawn/side bias cancels.
 # xargs keeps <jobs> matches running, starting the next as each ends. Progress every VS_PROGRESS_S seconds to stderr
 # and <out_dir>/progress.txt.
+# VS_B_ENV=<var>: v5 on both teams, <var> set to the other team's id (arm B, reported as "v4"), e.g. SHIPS_BOT5_COLUMNS_OFF.
 set -euo pipefail
 GODOT=$1 LINEUP=$2 N=$3 JOBS=$4 OUT=$5 BASE=${6:-32100} SEED0=${7:-0}
 EVERY=${VS_PROGRESS_S:-300}
@@ -19,7 +20,8 @@ progress() {
 trap 'kill $reporter 2>/dev/null || true' EXIT
 seq 0 $((N - 1)) | xargs -P "$JOBS" -I{} sh -c '
 	i={}; t=$((i % 2)); s=$((i / 2 + '"$SEED0"')); port=$(('"$BASE"' + i))
-	SHIPS_BOT5_TEAMS=$t timeout -k 30 1800 "'"$GODOT"'" --headless --path . --fixed-fps 12 --server --port $port \
+	if [ -n "${VS_B_ENV:-}" ]; then export SHIPS_BOT5_TEAMS=all "$VS_B_ENV=$((1 - t))"; else export SHIPS_BOT5_TEAMS=$t; fi
+	timeout -k 30 1800 "'"$GODOT"'" --headless --path . --fixed-fps 12 --server --port $port \
 		--botmatch "'"$LINEUP"'" --seed $s --no-replay --gun-matrix-cache --point-table-cache --no-live-mods \
 		--metrics "'"$OUT"'/t${t}_s$s.json" > "'"$OUT"'/t${t}_s$s.log" 2>&1
 	rc=$?

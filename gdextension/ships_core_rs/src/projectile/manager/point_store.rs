@@ -1,9 +1,14 @@
 //! Point tables held natively: the runtime worker writes buckets straight in, file-mode tables are put in once,
 //! and `best` answers a lookup (PointTable.best_sorted's corner blend and early-exit walk) without GDScript.
 
+use godot::classes::file_access::{CompressionMode, ModeFlags};
+use godot::classes::FileAccess;
 use godot::prelude::*;
 use std::collections::HashMap;
+use std::hash::Hasher;
 use std::sync::{Arc, RwLock};
+
+use crate::shm::{self, Shared};
 
 /// Aim roles per bucket: superstructure twice (fore and aft of its middle, so a fire on one leaves the other),
 /// casemate, citadel, bow, stern.
@@ -14,10 +19,22 @@ const SEC_CITADEL: i32 = 1;
 const SEC_SUPER: i32 = 5;
 pub(crate) const MASKS: usize = 1 << SAT_SECTIONS.len();
 const NO_POINT: u32 = u32::MAX;
+/// Every role of a mapped bucket the file did not build.
+const UNBUILT: u32 = u32::MAX - 1;
+/// Any edit to this file (layout, `reduce`, the decode) renames every mapped table.
+fn source_hash() -> u64 {
+    static H: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *H.get_or_init(|| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        h.write(include_str!("point_store.rs").as_bytes());
+        h.finish()
+    })
+}
 
 /// One role's best point in a bucket: its value per shot (payout units, before shell damage) under each
 /// saturation mask, and the share of its shells that land.
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub(crate) struct Slot {
     pub point: u32,
     pub v: [f32; MASKS],
@@ -49,6 +66,21 @@ pub(crate) fn pool_room(pools: &[f32; 4], shells: f32, damage: f32) -> [f32; 4] 
     std::array::from_fn(|i| pools[i].max(0.0) / (shells * damage).max(1e-3))
 }
 
+/// The native code that builds point tables; PointTable.cache_path folds it in so an edit rebuilds them.
+pub(crate) fn build_source_hash() -> u64 {
+    const SOURCES: [&str; 14] = [include_str!("survey.rs"), include_str!("point_worker.rs"), include_str!("util.rs"),
+        include_str!("../armor/mod.rs"), include_str!("../armor/mesh.rs"), include_str!("../armor/walk.rs"),
+        include_str!("../armor/closure.rs"), include_str!("../armor/travel.rs"), include_str!("../armor/registry.rs"),
+        include_str!("../data.rs"), include_str!("../../ballistics/drag_v2/mod.rs"), include_str!("../../ballistics/drag_v2/api3d.rs"),
+        include_str!("../../ballistics/drag_v2/core2d.rs"), include_str!("../../ballistics/physics.rs")];
+    static H: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *H.get_or_init(|| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        SOURCES.iter().for_each(|s| h.write(s.as_bytes()));
+        h.finish()
+    })
+}
+
 pub(crate) struct PtTable {
     pub ranges: Vec<f64>,
     pub aspects: Vec<f64>,
@@ -58,9 +90,15 @@ pub(crate) struct PtTable {
     pub sections: Vec<i32>,
     /// Weight of a saturated section's component per pen-code slot (PointTable.PEN_CODES order).
     pub sat_w: [f32; 4],
-    /// bucket (range_i * n_aspect + aspect_i) -> per point n_comp values then landed (probes).
+    /// bucket (range_i * n_aspect + aspect_i) -> per point n_comp values then landed (probes); runtime tables only.
     pub buckets: HashMap<usize, Vec<f32>>,
-    pub slots: HashMap<usize, [Slot; ROLES]>,
+    slots: Slots,
+}
+
+enum Slots {
+    Built(HashMap<usize, [Slot; ROLES]>),
+    /// File tables: one entry per bucket, shared across processes; with the count built.
+    Mapped(Shared<[Slot; ROLES]>, usize),
 }
 
 pub(crate) type Store = Arc<RwLock<HashMap<String, Arc<RwLock<PtTable>>>>>;
@@ -75,13 +113,114 @@ pub(crate) struct Best {
 
 impl PtTable {
     pub fn new(ranges: Vec<f64>, aspects: Vec<f64>, points: Vec<Vector3>, n_comp: usize, sections: Vec<i32>, sat_w: [f32; 4]) -> Self {
-        PtTable { ranges, aspects, points, n_comp, sections, sat_w, buckets: HashMap::new(), slots: HashMap::new() }
+        PtTable { ranges, aspects, points, n_comp, sections, sat_w, buckets: HashMap::new(), slots: Slots::Built(HashMap::new()) }
     }
 
     pub fn insert(&mut self, bucket: usize, vals: Vec<f32>) {
         let slots = self.reduce(&vals);
-        self.slots.insert(bucket, slots);
+        let Slots::Built(m) = &mut self.slots else { panic!("point table {bucket}: insert into a file table") };
+        m.insert(bucket, slots);
         self.buckets.insert(bucket, vals);
+    }
+
+    fn bucket(&self, b: usize) -> Option<&[Slot; ROLES]> {
+        match &self.slots {
+            Slots::Built(m) => m.get(&b),
+            Slots::Mapped(s, _) => s.get(b).filter(|r| r[0].point != UNBUILT),
+        }
+    }
+
+    pub fn built(&self) -> usize {
+        match &self.slots {
+            Slots::Built(m) => m.len(),
+            Slots::Mapped(_, n) => *n,
+        }
+    }
+
+    pub fn built_slots(&self) -> Box<dyn Iterator<Item = (usize, &[Slot; ROLES])> + '_> {
+        match &self.slots {
+            Slots::Built(m) => Box::new(m.iter().map(|(&k, v)| (k, v))),
+            Slots::Mapped(s, _) => Box::new(s.iter().enumerate().filter(|(_, r)| r[0].point != UNBUILT)),
+        }
+    }
+
+    /// The table in the user:// file at `path`, reduced once per machine and mapped; None without a readable file of
+    /// `version`. `cand`/`cand_sec`: the target's candidate points and their sections (PointTable.candidate_*).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(key: &str, path: &str, version: i64, aspects: Vec<f64>, n_comp: usize, cand: &[Vector3], cand_sec: &[i32],
+            sat_w: [f32; 4]) -> Option<Self> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        h.write(key.as_bytes());
+        h.write_u64(source_hash());
+        h.write_i64(version);
+        h.write(&std::fs::read(path).ok()?);
+        h.write_usize(n_comp);
+        aspects.iter().for_each(|a| h.write_u64(a.to_bits()));
+        cand.iter().for_each(|c| [c.x, c.y, c.z].iter().for_each(|v| h.write_u32(v.to_bits())));
+        cand_sec.iter().for_each(|&c| h.write_i32(c));
+        sat_w.iter().for_each(|w| h.write_u32(w.to_bits()));
+        let id = h.finish();
+        if let (Some(m), Some(slots)) = (shm::find::<f64>("ptm", id), shm::find::<[Slot; ROLES]>("pts", id)) {
+            let n = slots.iter().filter(|r| r[0].point != UNBUILT).count();
+            return Self::from_meta(&m, aspects, n_comp, sat_w, Slots::Mapped(slots, n));
+        }
+        let (t, slots) = Self::read(path, version, aspects, n_comp, cand, cand_sec, sat_w)?;
+        let mut m = vec![t.ranges.len() as f64, t.points.len() as f64];
+        m.extend(&t.ranges);
+        m.extend(t.points.iter().flat_map(|p| [p.x as f64, p.y as f64, p.z as f64]));
+        m.extend(t.sections.iter().map(|&s| s as f64));
+        shm::put("ptm", id, m);
+        let n = slots.iter().filter(|r| r[0].point != UNBUILT).count();
+        Some(PtTable { slots: Slots::Mapped(shm::put("pts", id, slots), n), ..t })
+    }
+
+    fn from_meta(m: &[f64], aspects: Vec<f64>, n_comp: usize, sat_w: [f32; 4], slots: Slots) -> Option<Self> {
+        let (nr, np) = (*m.first()? as usize, *m.get(1)? as usize);
+        let ranges = m.get(2..2 + nr)?.to_vec();
+        let pts = m.get(2 + nr..2 + nr + 3 * np)?;
+        let points = pts.chunks_exact(3).map(|c| Vector3::new(c[0] as f32, c[1] as f32, c[2] as f32)).collect();
+        let sections = m.get(2 + nr + 3 * np..2 + nr + 4 * np)?.iter().map(|&s| s as i32).collect();
+        Some(PtTable { ranges, aspects, points, n_comp, sections, sat_w, buckets: HashMap::new(), slots })
+    }
+
+    /// PointTable.load_from + _decode, each bucket reduced to its slots (UNBUILT where the file has none).
+    #[allow(clippy::too_many_arguments)]
+    fn read(path: &str, version: i64, aspects: Vec<f64>, n_comp: usize, cand: &[Vector3], cand_sec: &[i32], sat_w: [f32; 4])
+            -> Option<(Self, Vec<[Slot; ROLES]>)> {
+        let mut f = FileAccess::open_compressed_ex(path, ModeFlags::READ).compression_mode(CompressionMode::ZSTD).done()?;
+        let d = f.get_var().try_to::<VarDictionary>().ok()?;
+        if d.get("version").and_then(|v| v.try_to::<i64>().ok()) != Some(version) {
+            return None;
+        }
+        let points: Vec<Vector3> = d.get("points")?.try_to::<PackedVector3Array>().ok()?.to_vec();
+        let ranges: Vec<f64> = d.get("ranges")?.try_to::<PackedFloat32Array>().ok()?.as_slice().iter().map(|&r| r as f64).collect();
+        let n_aspect = d.get("n_aspect")?.try_to::<i64>().ok()? as usize;
+        if n_aspect != aspects.len() {
+            godot_error!("point table {path}: {n_aspect} aspects in the file, {} expected", aspects.len());
+            return None;
+        }
+        let sections = points.iter().map(|p| cand.iter().position(|c| c.distance_squared_to(*p) < 1e-4).map_or(-1, |i| cand_sec[i])).collect();
+        let t = PtTable::new(ranges, aspects, points, n_comp, sections, sat_w);
+        let stride = n_comp + 1;
+        let dq = |q: u8| { let x = q as f64 / 255.0; (x * x) as f32 };
+        let mut slots = vec![[Slot { point: UNBUILT, ..Slot::NONE }; ROLES]; t.ranges.len() * n_aspect];
+        for (k, v) in d.get("enc")?.try_to::<VarDictionary>().ok()?.iter_shared() {
+            let (b, e) = (k.try_to::<i64>().ok()? as usize, v.try_to::<PackedByteArray>().ok()?);
+            let e = e.as_slice();
+            let mut vals = vec![0.0f32; t.points.len() * stride];
+            let mut o = 0;
+            for p in 0..t.points.len() {
+                vals[p * stride + n_comp] = dq(*e.get(o)?);
+                let n = *e.get(o + 1)? as usize;
+                o += 2;
+                for _ in 0..n {
+                    *vals.get_mut(p * stride + *e.get(o)? as usize)? = dq(*e.get(o + 1)?);
+                    o += 2;
+                }
+            }
+            *slots.get_mut(b)? = t.reduce(&vals);
+        }
+        Some((t, slots))
     }
 
     /// Each role's best point at full pools, priced under every mask.
@@ -149,9 +288,7 @@ impl PtTable {
                 continue;
             }
             let key = (ri + (corner & 1)).min(self.ranges.len() - 1) * na + (ai + (corner >> 1)).min(na - 1);
-            if !self.slots.contains_key(&key) {
-                return None;
-            }
+            self.bucket(key)?;
             out.push((key, wt));
         }
         Some(out)
@@ -201,7 +338,7 @@ impl PtTable {
             let mut l = 0.0f64;
             let mut ok = true;
             for &(key, wt) in &cs {
-                let s = &self.slots[&key][r];
+                let s = &self.bucket(key)?[r];
                 if s.point == NO_POINT {
                     ok = false;
                     break;
@@ -209,7 +346,7 @@ impl PtTable {
                 v += s.at_room(room) as f64 * wt;
                 l += s.landed as f64 * wt;
             }
-            let k = self.slots[&heavy][r].point;
+            let k = self.bucket(heavy)?[r].point;
             if !ok || k == NO_POINT {
                 continue;
             }

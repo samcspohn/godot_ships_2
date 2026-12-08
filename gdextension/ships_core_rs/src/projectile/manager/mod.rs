@@ -753,20 +753,23 @@ impl ProjectileManager {
         out
     }
 
-    /// Puts a whole table in the store (file mode): `buckets` maps bucket index -> per point n_comp values then landed;
-    /// `sections` each point's ArmorPart.Type, `sat_w` PointTable.sat_weights.
+    /// Loads the user:// table file at `path` (absolute) into the store, shared across processes; false without a
+    /// readable one of `version`. `cand`/`cand_sec`: the target's PointTable.candidate_points/_sections, `sat_w`
+    /// PointTable.sat_weights.
     #[func]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn point_table_put(&mut self, key: GString, ranges: PackedFloat32Array, aspects: PackedFloat64Array,
-            points: PackedVector3Array, n_comp: i32, buckets: VarDictionary, sections: PackedInt32Array, sat_w: PackedFloat64Array) {
-        let mut t = point_store::PtTable::new(ranges.as_slice().iter().map(|&x| x as f64).collect(), aspects.as_slice().to_vec(),
-            points.as_slice().to_vec(), n_comp.max(1) as usize, sections.to_vec(), self::sat_w(sat_w.as_slice()));
-        for (k, v) in buckets.iter_shared() {
-            if let Ok(vals) = v.try_to::<PackedFloat32Array>() {
-                t.insert(k.to::<i64>() as usize, vals.as_slice().to_vec());
-            }
-        }
-        self.point_store.write().unwrap().insert(key.to_string(), std::sync::Arc::new(std::sync::RwLock::new(t)));
+    pub(crate) fn point_table_load(&mut self, key: GString, path: GString, version: i64, aspects: PackedFloat64Array, n_comp: i32,
+            cand: PackedVector3Array, cand_sec: PackedInt32Array, sat_w: PackedFloat64Array) -> bool {
+        let key = key.to_string();
+        let Some(t) = point_store::PtTable::load(&key, &path.to_string(), version, aspects.to_vec(), n_comp.max(1) as usize,
+            cand.as_slice(), cand_sec.as_slice(), self::sat_w(sat_w.as_slice())) else { return false };
+        self.point_store.write().unwrap().insert(key, std::sync::Arc::new(std::sync::RwLock::new(t)));
+        true
+    }
+
+    #[func]
+    pub(crate) fn point_build_hash(&self) -> GString {
+        GString::from(&format!("{:016x}", point_store::build_source_hash()))
     }
 
     #[func]

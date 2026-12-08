@@ -5,8 +5,6 @@ class_name SecondaryController_
 # var shell_index: int = 1 # default HE
 # var _ship: Ship
 var target: Ship
-var sequential_fire_delay: float = 0.2 # Delay between sequential gun fires
-var sequential_fire_timer: float = 0.0 # Timer for sequential firing
 
 # ui elements
 # var select_held: bool = false
@@ -17,11 +15,6 @@ var sequential_fire_timer: float = 0.0 # Timer for sequential firing
 # var switched_shell: bool = false
 # var button_key: int = -1
 
-var gun_targets: Dictionary[Gun, Ship] = {}
-var target_leads: Dictionary[SecSubController, Dictionary] = {}
-
-var gun_can_shoot_over_terrain: Dictionary[Gun, bool] = {}
-
 var target_mod: TargetMod
 var manual_target_mod: TargetMod = TargetMod.new()
 var target_mods: Dictionary[Ship, TargetMod] = {}
@@ -31,12 +24,9 @@ var aim_point: Variant = null # for manual control
 var fire_held: bool = false
 
 var target_offset: Vector3 = Vector3.ZERO
-var guns_shooting_at_aim_point: Dictionary[Gun, bool] = {}
 var just_switched_mode: bool = false
 # var _found_target: bool = false
 # var not_all_returned_to_base: bool
-var targets_guns: Dictionary[Ship, Array] = {}
-var target_seq_timers: Dictionary[Ship, float] = {}
 var dispersion_calculator: Dictionary[Ship, DispersionCalculator] = {}
 var man_dispersion_calculator: DispersionCalculator = DispersionCalculator.new()
 var priority_target_dispersion: DispersionCalculator = DispersionCalculator.new()
@@ -49,6 +39,8 @@ var weapons: Array[Turret]:
 		return all_weapons
 
 var active: bool
+var _battery := SecondaryBattery.new()
+var _server: GameServer = null
 
 func _build_tooltip_text(_shell_index: int) -> String:
 	var shell_label := "AP" if _shell_index == 0 else "HE"
@@ -207,10 +199,7 @@ func _ready() -> void:
 	for sc in sub_controllers:
 		sc.init(_ship)
 		sc.controller = self
-		target_leads[sc] = {}
-		for g in sc.guns:
-			gun_targets[g] = null
-			gun_can_shoot_over_terrain[g] = false
+	_battery.setup(self, _ship, sub_controllers)
 	if _Utils.authority():
 		set_physics_process(true)
 		set_process(false)
@@ -241,230 +230,55 @@ func set_aim_input(target_point: Variant):
 
 @rpc("any_peer", "reliable", "call_remote")
 func fire_all():
-	for sc in sub_controllers:
-		for g in sc.guns:
-			if guns_shooting_at_aim_point.has(g) and g.reload >= 1 and g.can_fire:
-				g.fire(manual_target_mod)
+	for g in _battery.manual_guns():
+		if g.reload >= 1 and g.can_fire:
+			_fire_manual(g)
 
 @rpc("any_peer", "reliable", "call_remote")
 func fire_next_ready():
 	if fires_full_salvo():
 		fire_all()
 		return
-	for sc in sub_controllers:
-		for g in sc.guns:
-			if guns_shooting_at_aim_point.has(g) and g.reload >= 1 and g.can_fire:
-				g.fire(manual_target_mod)
-				return
+	for g in _battery.manual_guns():
+		if g.reload >= 1 and g.can_fire:
+			_fire_manual(g)
+			return
 
 @rpc("any_peer", "call_remote")
 func set_fire_held(held: bool) -> void:
-					fire_held = held
+	fire_held = held
 
-var num_guns = 0
-var _aim_solve_t: float = randf() * ArtilleryController.AIM_SOLVE_INTERVAL
+## Whether any secondary has an auto target.
+func shooting() -> bool:
+	return _battery.shooting()
+
 func _physics_process(delta: float) -> void:
-	# return
-	priority_target_dispersion._citadel_guarantee_enabled = false
-	man_dispersion_calculator._citadel_guarantee_enabled = false
 	if !(_Utils.authority()):
 		return
-	if not enabled:
-		for sc in sub_controllers:
-			for g in sc.guns:
-				gun_targets[g] = null
-				gun_can_shoot_over_terrain[g] = false
-				g.return_to_base(delta)
-		return
-	# _my_gun_params.shell = _my_gun_params.shell1
-	var server: GameServer = get_tree().root.get_node_or_null("Server")
-	if not server:
-		return
+	if _server == null:
+		_server = get_tree().root.get_node_or_null("Server")
+		if _server == null:
+			return
 	if not _ship.team:
 		return
+	var enemies = _server.get_valid_targets(_ship.team.team_id) if enabled and Engine.get_physics_frames() % 5 == _ship.id % 5 else null
+	active = _battery.tick(delta, enabled, target, target_offset, aim_point, fire_held, just_switched_mode, enemies,
+		ProjectileManager.get_shell_time_multiplier())
+	just_switched_mode = false
 
-	var max_range = 0.0
-	for sc in sub_controllers:
-		target_leads[sc].clear()
-		var r = sc.params.p()._range
-		if r > max_range:
-			max_range = r
-
-	active = _update_manual_targeting(delta, max_range)
-	if just_switched_mode:
-		just_switched_mode = false
-		active = true
-
-	if Engine.get_physics_frames() % 5 == _ship.id % 5:
-		_update_auto_target_cache(server, max_range, active)
-
-	_aim_solve_t += delta
-	var solve: bool = _aim_solve_t >= ArtilleryController.AIM_SOLVE_INTERVAL
-	if solve:
-		_aim_solve_t = 0.0
-	var auto_active: bool = SecondaryAim.aim(sub_controllers, gun_targets, gun_can_shoot_over_terrain,
-		guns_shooting_at_aim_point, target, target_offset, ProjectileManager.get_shell_time_multiplier(),
-		_ship.global_position, delta, solve)
-	if not auto_active and !active:
+func _fire_auto(g: Gun, e: Ship) -> void:
+	if e == target:
+		g.dispersion_calculator = priority_target_dispersion
+		g.fire(target_mod.dynamic_mod)
 		return
-	active = auto_active || active
+	if !dispersion_calculator.has(e):
+		dispersion_calculator[e] = DispersionCalculator.new()
+	g.dispersion_calculator = dispersion_calculator[e]
+	g.fire()
 
-	# get min reload time
-	var min_reload_time = INF
-	var num_secs = 0
-	for sec in sub_controllers:
-		min_reload_time = min(min_reload_time, sec.get_params().reload_time)
-		# num_secs += sec.guns.size()
-
-	# num_secs = gun_targets.size()
-	for g in gun_targets.keys():
-		if gun_targets[g] != null:
-			num_secs += 1
-
-	for t in target_seq_timers.keys():
-		if not targets_guns.has(t) or targets_guns[t].size() == 0:
-			target_seq_timers[t] = 0.0
-
-	if num_guns > 0:
-		sequential_fire_timer += delta
-		var delay = min(sequential_fire_delay, min_reload_time / num_secs)
-
-		while sequential_fire_timer >= 0.0:
-			sequential_fire_timer -= delay
-			# pick random target from targets_guns
-			var target_list = targets_guns.keys()
-			target_list.shuffle()
-			var fired = false
-			for e in target_list:
-				var guns: Array = targets_guns[e].duplicate()
-				guns.shuffle()
-				for g in guns:
-					if guns_shooting_at_aim_point.has(g) or gun_targets.get(g) != e or not gun_can_shoot_over_terrain.get(g, false):
-						continue
-					if g.reload >= 1 and g.can_fire:
-						if gun_targets[g] == target:
-							g.fire(target_mod.dynamic_mod)
-						else:
-							g.fire()
-						fired = true
-						break
-				if fired:
-					break
-			if not fired:
-				break
-
-func _update_manual_targeting(delta: float, max_range: float) -> bool:
-	var manual_active = false
-	guns_shooting_at_aim_point.clear()
-	if aim_point == null:
-		return manual_active
-
-	var ship_pos = _ship.global_position
-	ship_pos.y = 0
-	var aim_offset = (aim_point - ship_pos)
-	aim_point = aim_offset.normalized() * min(aim_offset.length(), max_range) + ship_pos
-	for sc in sub_controllers:
-		for g in sc.guns:
-			if g.is_aimpoint_valid(aim_point):
-				manual_active = true
-				guns_shooting_at_aim_point[g] = true
-				gun_targets[g] = null
-				gun_can_shoot_over_terrain[g] = false
-				g.dispersion_calculator = man_dispersion_calculator
-				g._aim(aim_point, delta)
-
-	if fire_held:
-		sequential_fire_timer += delta
-		# get min reload time
-		var min_reload = INF
-		# var num_secs = 0
-		for sec in sub_controllers:
-			min_reload = min(min_reload, sec.get_params().reload_time)
-			# num_secs += sec.guns.size()
-
-		var adjusted_sequential_fire_delay = min(sequential_fire_delay, min_reload)
-		while sequential_fire_timer >= adjusted_sequential_fire_delay:
-			sequential_fire_timer -= adjusted_sequential_fire_delay
-			fire_next_ready()
-	else:
-		sequential_fire_timer = 0.0
-	return manual_active
-
-func _update_auto_target_cache(server: GameServer, max_range: float, manual_active: bool) -> void:
-	var enemies_in_range : Array[Ship] = server.get_valid_targets(_ship.team.team_id).filter(func(p):
-		return p.global_position.distance_to(_ship.global_position) <= max_range
-	)
-	enemies_in_range.sort_custom(func(a, b):
-		if a == target and b != target:
-			return true
-		elif b == target and a != target:
-			return false
-		else:
-			return a.global_position.distance_to(_ship.global_position) < b.global_position.distance_to(_ship.global_position)
-	)
-	if enemies_in_range.size() == 0:
-		_clear_auto_target_cache(manual_active)
-		return
-
-	targets_guns.clear()
-	num_guns = 0
-	# var gi = 0
-	for sc in sub_controllers:
-		var _range = sc.params.p()._range
-		# var _gi = gi
-		if not target_leads.has(sc):
-			target_leads[sc] = {}
-		target_leads[sc].clear()
-		for g in sc.guns:
-			if guns_shooting_at_aim_point.has(g):
-				gun_targets[g] = null
-				gun_can_shoot_over_terrain[g] = false
-				# gi += 1
-				continue
-			var found_target = false
-			for e: Ship in enemies_in_range:
-				var pos = e.super_structure.global_position
-				if e == target:
-					pos = e.to_global(target_offset)
-				# var lead_target = target_leads[sc].get(e, g.get_leading_position(pos, e.linear_velocity / ProjectileManager.get_shell_time_multiplier(), true))
-				var lead_target = target_leads[sc].get(e)
-				if not lead_target:
-					lead_target = g.get_leading_position(pos, e.linear_velocity / ProjectileManager.get_shell_time_multiplier(), true)
-					target_leads[sc][e] = lead_target
-				if lead_target:
-					target_leads[sc][e] = lead_target
-				if not lead_target or not g.is_aimpoint_valid(pos):
-					continue
-				var can_shoot_over_terrain = g.sim_can_shoot_over_terrain(lead_target)
-				if can_shoot_over_terrain:
-					gun_targets[g] = e
-					gun_can_shoot_over_terrain[g] = true
-					num_guns += 1
-					if not targets_guns.has(e):
-						targets_guns[e] = []
-					targets_guns[e].append(g)
-					if e == target:
-						g.dispersion_calculator = priority_target_dispersion
-					else:
-						if !dispersion_calculator.has(e):
-							dispersion_calculator[e] = DispersionCalculator.new()
-							dispersion_calculator[e]._citadel_guarantee_enabled = false
-						g.dispersion_calculator = dispersion_calculator[e]
-
-					found_target = true
-					break
-			if not found_target:
-				gun_targets[g] = null
-				gun_can_shoot_over_terrain[g] = false
-
-func _clear_auto_target_cache(clear_manual_state: bool) -> void:
-	targets_guns.clear()
-	num_guns = 0
-	for sc in sub_controllers:
-		for g in sc.guns:
-			if clear_manual_state or not guns_shooting_at_aim_point.has(g):
-				gun_targets[g] = null
-				gun_can_shoot_over_terrain[g] = false
+func _fire_manual(g: Gun) -> void:
+	g.dispersion_calculator = man_dispersion_calculator
+	g.fire(manual_target_mod)
 
 # @rpc("authority", "reliable", "call_remote")
 # func select_shell_c(new_type: int):

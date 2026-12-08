@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use crate::nav::reach::{new_table, segment_clear, RBlockTable, Shell, Terrain};
+use crate::shm::{self, Shared};
 
 /// Threads filling tables in the background; the main thread keeps the rest.
 const MATRIX_THREADS: usize = 4;
@@ -21,7 +22,7 @@ const RADIATE_M: f32 = 900.0;
 /// The VisibilityGrid's water cells and their line of sight, owned by the worker.
 pub(crate) struct Cells {
     pub centres: Vec<Vector2>,
-    pub los: Vec<u64>,
+    pub los: Shared<u64>,
     pub los_stride: usize,
 }
 
@@ -43,7 +44,7 @@ pub(crate) struct GunMatrix {
     /// Built and zeroed on the worker the first time it needs them, not at registration.
     table: OnceLock<Arc<RBlockTable>>,
     words: usize,
-    bits: OnceLock<Box<[AtomicU64]>>,
+    bits: OnceLock<Words>,
     ready: Box<[AtomicBool]>,
     pub done: AtomicUsize,
     /// Per team, where ships carrying this gun are believed to be.
@@ -59,6 +60,22 @@ pub(crate) struct GunMatrix {
     /// Bumped per demand change; `demand_done` holds the last one found all built.
     demand_gen: AtomicUsize,
     demand_done: AtomicUsize,
+}
+
+/// A loaded table is mapped read-only; atomic loads on it are plain reads.
+enum Words {
+    Heap(Box<[AtomicU64]>),
+    Map(Shared<u64>),
+}
+
+impl std::ops::Deref for Words {
+    type Target = [AtomicU64];
+    fn deref(&self) -> &[AtomicU64] {
+        match self {
+            Words::Heap(b) => b,
+            Words::Map(s) => unsafe { std::slice::from_raw_parts(s.as_ptr() as *const AtomicU64, s.len()) },
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -207,7 +224,7 @@ impl GunMatrix {
     }
 
     fn bits(&self) -> &[AtomicU64] {
-        self.bits.get_or_init(|| (0..self.rows() * self.words).map(|_| AtomicU64::new(0)).collect())
+        self.bits.get_or_init(|| Words::Heap((0..self.rows() * self.words).map(|_| AtomicU64::new(0)).collect()))
     }
 
     fn table(&self) -> &RBlockTable {
@@ -300,6 +317,20 @@ impl GunMatrix {
     pub fn load(&self, bytes: &[u8]) -> bool {
         if bytes.len() != self.rows() * self.words * 8 {
             return false;
+        }
+        if shm::enabled() && self.bits.get().is_none() {
+            match Shared::<u64>::from_bytes("gmx", bytes) {
+                Ok(s) => {
+                    if self.bits.set(Words::Map(s)).is_ok() {
+                        for r in self.ready.iter() {
+                            r.store(true, Release);
+                        }
+                        self.done.store(self.rows(), Release);
+                        return true;
+                    }
+                }
+                Err(e) => godot_error!("shm: gun matrix {:016x} not shared: {e}", self.key),
+            }
         }
         for i in 0..self.rows() {
             let row: Vec<u64> = (0..self.words)
@@ -397,5 +428,30 @@ impl Drop for MatrixWorker {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loaded_matrix_reads_back_every_bit() {
+        let n = 300;
+        let m = GunMatrix::new(7, Shell { speed: 800.0, drag: 0.0, range: 20000.0, gun_h: 10.0 }, n);
+        let words = n.div_ceil(64);
+        let raw: Vec<u64> = (0..(n * words) as u64).map(|i| i.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 3).collect();
+        let bytes: Vec<u8> = raw.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert!(m.load(&bytes));
+        assert!(m.complete());
+        for i in 0..n {
+            let row: Vec<u64> = m.row(i).unwrap().iter().map(|w| w.load(Relaxed)).collect();
+            assert_eq!(row, raw[i * words..(i + 1) * words]);
+            for j in 0..n {
+                assert_eq!(m.bit(i, j), raw[i * words + j / 64] >> (j % 64) & 1 != 0);
+            }
+        }
+        assert_eq!(m.to_bytes(), bytes);
+        assert_eq!(shm::enabled(), matches!(m.bits.get(), Some(Words::Map(_))));
     }
 }

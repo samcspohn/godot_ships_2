@@ -7,6 +7,7 @@ pub mod nav;
 pub(crate) mod names;
 pub mod panic_guard;
 pub mod projectile;
+pub mod shm;
 pub mod ship;
 pub mod ui;
 pub(crate) mod sched;

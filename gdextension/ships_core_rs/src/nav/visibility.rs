@@ -8,6 +8,7 @@ use crate::nav::reach::{nav_pool, ReachField, Terrain};
 use crate::nav::cover_search::{forecast_exposed, safety, CoverArgs};
 use crate::nav::fight_search::FightArgs;
 use crate::nav::sail_table::SailTable;
+use crate::shm::Shared;
 use crate::nav::spot_walk::{Enemy, SpotInputs, AVOID_DET};
 use crate::variant_cast::VariantCast;
 
@@ -34,7 +35,7 @@ pub struct VisibilityGrid {
     /// SDF at each water cell's centre, for hull clearance.
     pub(crate) sdf_c: Vec<f32>,
     pub(crate) stride: usize,
-    pub(crate) bits: Vec<u64>,
+    pub(crate) bits: Shared<u64>,
     build_ms: f64,
     terrain: Option<Arc<Terrain>>,
     sail: Option<SailTable>,
@@ -54,7 +55,7 @@ impl IRefCounted for VisibilityGrid {
             centres: Vec::new(),
             sdf_c: Vec::new(),
             stride: 0,
-            bits: Vec::new(),
+            bits: Shared::default(),
             build_ms: 0.0,
             terrain: None,
             sail: None,
@@ -197,7 +198,7 @@ impl VisibilityGrid {
         self.index = index;
         self.centres = centres;
         self.sdf_c = sdf_c;
-        self.bits.clear();
+        self.bits = Shared::default();
         self.sail = None;
         self.terrain = Some(Arc::new(t));
         true
@@ -254,7 +255,7 @@ impl VisibilityGrid {
                 })
                 .collect()
         });
-        self.bits = rows.into_iter().flatten().collect();
+        self.bits = Shared::new("vis", rows.into_iter().flatten().collect());
         self.build_ms = t0.elapsed().as_secs_f64() * 1000.0;
     }
 
@@ -282,7 +283,7 @@ impl VisibilityGrid {
     #[func]
     fn to_bytes(&self) -> PackedByteArray {
         let mut out = Vec::with_capacity(self.bits.len() * 8);
-        for w in &self.bits {
+        for w in self.bits.iter() {
             out.extend_from_slice(&w.to_le_bytes());
         }
         PackedByteArray::from(out.as_slice())
@@ -299,7 +300,7 @@ impl VisibilityGrid {
             self.centres.clear();
             return false;
         }
-        self.bits = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        self.bits = Shared::new("vis", b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect());
         self.build_ms = 0.0;
         true
     }

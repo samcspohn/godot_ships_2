@@ -405,15 +405,24 @@ static func table_key(shooter: Ship, target: Ship, ammo: int) -> String:
 
 ## Puts the user:// table for `key` into the native store; false without a readable one.
 static func _load_file(key: String, shell: ShellParams, target: Ship) -> bool:
-	var t = PointTable.load_from(PointTable.cache_path(key), shell) if shell != null else null
-	if t == null:
+	if shell == null:
 		return false
-	var aspects := PackedFloat64Array()
-	for ai in t.n_aspect:
-		aspects.append(PointTable.aspect_at(ai))
-	GunneryModel.native_pm().point_table_put(key, t.ranges, aspects, t.points, PointTable.N_COMP, t.buckets,
-		PointTable.sections_of(target, t.points), PointTable.sat_weights())
-	return true
+	var hk := hull_key(target)
+	if not _candidates.has(hk):
+		_candidates[hk] = [PointTable.candidate_points(target), PointTable.candidate_sections(target)]
+	if _aspects.is_empty():
+		for ai in GunneryModel.aspect_edges().size() - 1:
+			_aspects.append(PointTable.aspect_at(ai))
+		_sat_w = PointTable.sat_weights()
+	var c: Array = _candidates[hk]
+	return GunneryModel.native_pm().point_table_load(key, ProjectSettings.globalize_path(PointTable.cache_path(key)),
+		PointTable.VERSION, _aspects, PointTable.N_COMP, c[0], c[1], _sat_w)
+
+
+## Per hull_key: [PointTable.candidate_points, candidate_sections].
+static var _candidates: Dictionary = {}
+static var _aspects := PackedFloat64Array()
+static var _sat_w := PackedFloat64Array()
 
 
 ## Per (target, shell damage, saturation signature): [component weights, fire array] for point_best.

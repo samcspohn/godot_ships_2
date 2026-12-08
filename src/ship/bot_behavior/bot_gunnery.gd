@@ -290,7 +290,8 @@ static func _register(ship: Ship) -> void:
 	var fp := fm.fparams.p() as DOTParams if fm != null and fm.fparams != null else null
 	_model.set_hull(id, table["ev"] if table != null and (table as Dictionary).has("ev") else {}, hp,
 		rp.max_buildup if rp != null else 0.0, fire_dps(ship), fire_burn_s(ship), fire_zones(ship),
-		DamageExpectation.lead_sigmas(ship), ship.mass)
+		DamageExpectation.lead_sigmas(ship), ship.mass,
+		"%s|%s|%d" % [ship.scene_file_path, table.get("glb_md5", ""), SOLVER_VERSION] if table != null else "")
 	var hpp := ship.health_controller.params.p() as HPParams if ship.health_controller.params != null else null
 	if hpp != null:
 		_model.set_repair(id, hpp.light_repair, hpp.pen_repair, hpp.citadel_repair)

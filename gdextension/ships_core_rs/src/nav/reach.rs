@@ -9,6 +9,7 @@ use crate::ballistics::drag_v2::{ProjectilePhysicsWithDragV2 as P, GRAVITY};
 use crate::nav::map::NavigationMap;
 use crate::nav::gun_matrix::{Cells, GunMatrix, MatrixWorker};
 use crate::nav::visibility::VisibilityGrid;
+use crate::shm::Shared;
 
 // R_block(x, h): the shortest target range whose low-arc trajectory clears an
 // obstacle `h` above the muzzle at `x` downrange. Height at fixed x rises
@@ -325,14 +326,14 @@ pub(crate) struct Terrain {
     pub(crate) cell: f32,
     pub(crate) min_x: f32,
     pub(crate) min_z: f32,
-    pub(crate) sdf: Vec<f32>,
-    pub(crate) height: Vec<f32>,
+    pub(crate) sdf: Shared<f32>,
+    pub(crate) height: Shared<f32>,
     /// Per grid square, the least SDF and the greatest height of its four
     /// corners: bounds on the bilinear surface for one nearest read.
-    sdf_min: Vec<f32>,
-    h_max: Vec<f32>,
+    sdf_min: Shared<f32>,
+    h_max: Shared<f32>,
     /// h_max pooled over 2^k squares, k = 1..=PYRAMID_MAX: (width, maxima).
-    pyramid: Vec<(i32, Vec<f32>)>,
+    pyramid: Vec<(i32, Shared<f32>)>,
 }
 
 impl Terrain {
@@ -348,10 +349,10 @@ impl Terrain {
             cell,
             min_x,
             min_z,
-            sdf,
-            height,
-            sdf_min: Vec::new(),
-            h_max: Vec::new(),
+            sdf: Shared::new("sdf", sdf),
+            height: Shared::new("height", height),
+            sdf_min: Shared::default(),
+            h_max: Shared::default(),
             pyramid: Vec::new(),
         };
         let corners = |grid: &[f32], ix: i32, iz: i32, f: fn(f32, f32) -> f32| {
@@ -369,9 +370,9 @@ impl Terrain {
                 }
             }
         }
-        (t.sdf_min, t.h_max) = (lo, hi);
+        let mut below = hi.clone();
+        (t.sdf_min, t.h_max) = (Shared::new("sdf_min", lo), Shared::new("h_max", hi));
         let (mut pw, mut ph) = (t.w, t.h);
-        let mut below = t.h_max.clone();
         for _ in 0..PYRAMID_MAX {
             let (nw, nh) = ((pw + 1) / 2, (ph + 1) / 2);
             let mut up = vec![f32::NEG_INFINITY; (nw * nh) as usize];
@@ -383,7 +384,7 @@ impl Terrain {
                     }
                 }
             }
-            t.pyramid.push((nw, up.clone()));
+            t.pyramid.push((nw, Shared::new("pyramid", up.clone())));
             (pw, ph, below) = (nw, nh, up);
         }
         t

@@ -90,7 +90,7 @@ impl Curve {
         let mut hit = vec![0.0; nr * na];
         let mut rv = vec![[0.0f32; 5]; nr * na * ROLES];
         // At a bucket's own node `best` blends that bucket alone: its best role's unsaturated value per shot.
-        for (&key, slots) in &t.slots {
+        for (key, slots) in t.built_slots() {
             if key < v.len() {
                 let best = slots.iter().filter(|s| s.point != u32::MAX).max_by(|a, b| a.v[0].total_cmp(&b.v[0]));
                 v[key] = best.map_or(0.0, |s| s.v[0].max(0.0));
@@ -102,10 +102,10 @@ impl Curve {
                 }
             }
         }
-        let done = t.slots.len() >= nr * na;
+        let done = t.built() >= nr * na;
         let mean = (0..nr).map(|ri| v[ri * na..(ri + 1) * na].iter().sum::<f32>() / na.max(1) as f32).collect();
         let mut c = Curve { ranges: t.ranges.iter().map(|&r| r as f32).collect(), aspects: t.aspects.iter().map(|&a| a as f32).collect(),
-            v, rv, hit, mean, lut: Vec::new(), lut_mean: Vec::new(), done, at: now, buckets: t.slots.len() };
+            v, rv, hit, mean, lut: Vec::new(), lut_mean: Vec::new(), done, at: now, buckets: t.built() };
         c.resample();
         c
     }
@@ -225,7 +225,7 @@ impl Curves {
         }
         let all = t.ranges.len() * t.aspects.len();
         let first = match self.map.get_mut(key) {
-            Some(c) if t.slots.len() < all && t.slots.len() < c.buckets + (all / 10).max(1) => {
+            Some(c) if t.built() < all && t.built() < c.buckets + (all / 10).max(1) => {
                 c.at = now;
                 return false;
             }

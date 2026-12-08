@@ -829,7 +829,6 @@ pub(super) fn sector_fix_on() -> bool {
     *ON.get_or_init(|| env_on("SHIPS_BOT5_SECTOR_FIX"))
 }
 
-/// SHIPS_BOT5_COLUMNS=0: no column gate (A/B).
 /// SHIPS_BOT5_SOFT_SECTOR=1 (A/B): search SOFT_SECTOR_WIDEN sector widths past each edge, preferring the midline.
 fn soft_sector_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -843,9 +842,12 @@ pub(super) fn station_walk_on() -> bool {
     *ON.get_or_init(|| env_on("SHIPS_BOT5_STATION_WALK"))
 }
 
-fn columns_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_on("SHIPS_BOT5_COLUMNS"))
+/// SHIPS_BOT5_COLUMNS=0: no column gate (A/B); SHIPS_BOT5_COLUMNS_OFF: the comma list of teams without one.
+fn columns_on(team: i32) -> bool {
+    static ON: std::sync::OnceLock<(bool, Vec<i32>)> = std::sync::OnceLock::new();
+    let (all, off) = ON.get_or_init(|| (env_on("SHIPS_BOT5_COLUMNS"), std::env::var("SHIPS_BOT5_COLUMNS_OFF").unwrap_or_default()
+        .split(',').filter_map(|t| t.trim().parse().ok()).collect()));
+    *all && !off.contains(&team)
 }
 
 fn scan_trace() -> bool {
@@ -1502,7 +1504,7 @@ impl World {
             p.next += 1;
             let snap = &self.snap;
             let Some(me) = snap.get(self.bots[i].ship_id).filter(|s| s.alive) else { continue };
-            let line = self.teams[&team].line.as_ref().filter(|_| columns_on());
+            let line = self.teams[&team].line.as_ref().filter(|_| columns_on(team));
             let b = &mut self.bots[i];
             if let Some(l) = line.filter(|l| l.dealt != b.grow_dealt) {
                 (b.sector_grow, b.grow_dealt) = (0.0, l.dealt);
