@@ -23,8 +23,6 @@ const RADIUS_MAX_M: f32 = 9000.0;
 const SPREAD_MAX_M: f32 = 2500.0;
 /// A shot this recent places an unseen shooter where it is now (v4 note_gunfire).
 const GUNFIRE_FIX_S: f64 = 1.0;
-/// Water this near one of our ships with nothing spotted is presumed empty of the never-seen.
-const SEARCH_M: f32 = 8000.0;
 const SYM_SAMPLES: i32 = 48;
 const ROUTE_CLEARANCE_M: f32 = 100.0;
 /// Steps back along a lost ship's march until it is on water.
@@ -54,7 +52,7 @@ pub struct Track {
     spawn: Vector2,
     /// Never seen: route points to the midline with the distance sailed to each.
     path: Vec<(Vector2, f32)>,
-    /// Pushed out of searched water: stays there instead of marching.
+    /// Moved off searched water: stays there instead of marching.
     held: Option<Vector2>,
 }
 
@@ -138,6 +136,8 @@ pub struct EnemyService {
     max_advance: f32,
     pub seen_count: usize,
     identified: usize,
+    /// Set by the hub once the map's bounds are known.
+    pub searched: Option<super::searched::Searched>,
 }
 
 fn radius(unseen_s: f32, max_speed: f32) -> f32 {
@@ -160,7 +160,11 @@ impl EnemyService {
         }
         let (mut fresh, mut seen, mut ident) = (0, 0, 0);
         let t = ((now - self.start) as f32).max(0.0);
-        let allies: Vec<Vector2> = snap.allies_of(team).map(|a| a.p2()).collect();
+        if let Some(s) = self.searched.as_mut() {
+            let friends: Vec<(Vector2, f32)> = snap.allies_of(team).map(|a| (a.p2(), a.force_spot)).collect();
+            let reach = snap.enemies_of(team).map(|e| e.conceal).fold(0.0, f32::max);
+            s.update(now, &friends, reach, los);
+        }
         let (axis, max_advance, es) = (self.axis, self.max_advance, self.enemy_spawn);
         for e in snap.ships.iter().filter(|e| e.team != team) {
             let Some(&i) = self.index.get(&e.id) else { continue };
@@ -219,22 +223,12 @@ impl EnemyService {
                     }
                 }
             };
-            let never = tr.know == Know::Never;
-            let search = if never { SEARCH_M } else { SEARCH_M.min(e.conceal) };
-            let mut pos = pos;
-            let mut pushed = false;
-            for &a in &allies {
-                let off = pos - a;
-                let d = off.length();
-                if d < search && (never || los(a, pos)) {
-                    pos = a + if d > 1.0 { off / d } else { axis } * search;
-                    pushed = true;
-                }
+            let since = if tr.know == Know::Never { f64::NEG_INFINITY } else { tr.last_seen };
+            let moved = self.searched.as_ref().map(|s| s.relocate(pos, e.conceal, since, now, water)).filter(|q| *q != pos);
+            if moved.is_some() {
+                tr.held = moved;
             }
-            if pushed {
-                tr.held = Some(pos);
-            }
-            let ahead = if pushed { pos } else { ahead };
+            let (pos, ahead) = moved.map_or((pos, ahead), |q| (q, q));
             let r = radius(unseen_s, e.max_speed);
             (tr.spread, tr.certainty) = (spread(r), certainty(r));
             let step = ahead - pos;

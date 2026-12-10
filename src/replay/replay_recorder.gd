@@ -238,9 +238,13 @@ func _write_bot_debug(i: int) -> void:
 		_flush_bot_debug(i)
 		return
 	var bot := ship.get_node_or_null("Modules/BotController") as BotControllerV4
-	if bot == null or bot.behavior == null:
+	if bot != null and bot.behavior != null:
+		_append_debug(i, bot.debug_state(_ship_to_id))
 		return
-	_append_debug(i, bot.debug_state(_ship_to_id))
+	var server: GameServer = get_node_or_null("/root/Server")
+	var hub: Bot5Hub = server.bot5_hub if server != null else null
+	if hub != null and is_instance_valid(hub) and hub.is_v5(ship):
+		_append_debug(i, hub.replay_state(ship, _ship_to_id))
 
 func _write_team_debug(team_id: int) -> void:
 	var server: GameServer = get_node_or_null("/root/Server")

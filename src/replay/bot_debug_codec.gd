@@ -42,6 +42,30 @@ static func schema(stream: int) -> Array:
 	return TEAM if stream >= TEAM_STREAM else BOT
 
 
+## A BOT record with every field at its "none" value, for writers that fill only some.
+static func blank_bot() -> Dictionary:
+	var s := {}
+	for group in BOT:
+		for f in group:
+			s[f[0]] = _blank(f[1])
+	return s
+
+
+static func _blank(kind: int):
+	match kind:
+		K.ANGLE: return INF
+		K.UNIT, K.METERS: return -1.0
+		K.STR: return ""
+		K.BOOL: return false
+		K.U8, K.ID: return NONE_U8
+		K.F32S: return PackedFloat32Array()
+		K.POS: return Vector2.INF
+		K.POSLIST: return PackedVector2Array()
+		K.U16LIST: return PackedInt32Array()
+		K.LIST: return []
+	return 0
+
+
 static func _put_pos(out: StreamPeerBuffer, p: Vector2) -> void:
 	if not p.is_finite():
 		out.put_16(NO_ANGLE)

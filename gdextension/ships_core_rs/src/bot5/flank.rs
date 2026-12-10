@@ -7,7 +7,7 @@ use super::line::{Column, Line};
 const LLOYD_ITERS: usize = 4;
 const OWN_FLOOR: f32 = 0.25;
 const ROLE_HOLD_S: f64 = 60.0;
-/// SHIPS_BOT5_FLANK_PRESSURE=1 (A/B): HP-weighted flanks, one able bot at a time to a short-handed one, past this
+/// SHIPS_BOT5_FLANK_PRESSURE=1 (A/B): no loss trigger; one able bot at a time to a short-handed flank, past this
 /// pressure and only against one this many times calmer.
 const REBALANCE_P: f32 = 1.5;
 const REBALANCE_RATIO: f32 = 2.0;
@@ -19,7 +19,9 @@ fn pressure_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SHIPS_BOT5_FLANK_PRESSURE").is_ok_and(|v| v == "1"))
 }
-/// A bot moves only when the move cuts the two flanks' summed miss from their shares of the enemy by more than this.
+/// Our ships a flank loses before every flank is re-dealt by enemy share; until then nobody moves.
+const LOSS_REBALANCE: u32 = 2;
+/// On a re-deal, a bot moves only when that cuts the two flanks' summed miss from their shares by more than this.
 const BALANCE_SLACK: f32 = 0.5;
 pub const IMBALANCED: f32 = 2.0;
 /// Neighbouring flanks closer than this across the front merge; a gap this wide inside one splits it.
@@ -60,6 +62,8 @@ pub struct Group {
     merge_since: Option<f64>,
     split_since: Option<f64>,
     pub line: Option<Line>,
+    /// Our ships sunk holding this flank since the last re-deal.
+    lost: u32,
 }
 
 impl Group {
@@ -76,6 +80,7 @@ pub struct Seat {
     pub idx: usize,
     pub pos: Vector2,
     pub hp: f32,
+    pub alive: bool,
     pub apt: i32,
     pub role: Option<Role>,
     pub since: f64,
@@ -116,10 +121,9 @@ impl Flanks {
         (p - self.origin).dot(self.right)
     }
 
-    /// Every enemy where the service places it: a flank dies when its ships sink, not when we lose them. Counted in ships,
-    /// not HP, so damage does not pull bots off a flank.
+    /// Every enemy where the service places it: a flank dies when its ships sink, not when we lose them.
     pub fn update(&mut self, en: &EnemyService, now: f64) {
-        let pts: Vec<(Vector2, f32, i64)> = en.tracks().map(|t| (t.pos(), if pressure_on() { t.ship.hp_frac.max(0.05) } else { 1.0 }, t.ship.id)).collect();
+        let pts: Vec<(Vector2, f32, i64)> = en.tracks().map(|t| (t.pos(), t.ship.hp_frac.max(0.05), t.ship.id)).collect();
         if self.groups.is_empty() {
             if pts.is_empty() {
                 return;
@@ -192,6 +196,7 @@ impl Flanks {
         if let Some(j) = merge {
             let b = self.groups.remove(j + 1);
             let a = &mut self.groups[j];
+            a.lost += b.lost;
             let w = a.enemy + b.enemy;
             a.u = if w > 0.0 { (a.u * a.enemy + b.u * b.enemy) / w } else { (a.u + b.u) * 0.5 };
             self.reset_timers();
@@ -254,7 +259,7 @@ impl Flanks {
                 let mut on: Vec<usize> = Vec::new();
                 for (i, s) in seats.iter_mut().enumerate() {
                     s.role = s.role.map(|Role::Flank(f)| Role::Flank(if f > g { f + 1 } else { f }));
-                    if s.role == Some(Role::Flank(g)) {
+                    if s.role == Some(Role::Flank(g)) && s.alive {
                         on.push(i);
                     }
                 }
@@ -284,7 +289,8 @@ impl Flanks {
         }
     }
 
-    /// Sets missing roles, applies merges and splits, frees bots off dead flanks, and moves bots toward each flank's share.
+    /// Sets missing roles, applies merges and splits, charges sunk bots (`!alive`, role cleared) to their flank, frees
+    /// bots off dead flanks, and re-deals every flank once one has lost LOSS_REBALANCE ships.
     pub fn assign(&mut self, seats: &mut [Seat], now: f64) -> Vec<&'static str> {
         let mut why = Vec::new();
         if self.groups.is_empty() || seats.is_empty() {
@@ -296,6 +302,17 @@ impl Flanks {
                 Reshape::Merge(_) => "flank_merge",
                 Reshape::Split(_) => "flank_split",
             });
+        }
+        for s in seats.iter_mut().filter(|s| !s.alive) {
+            if let Some(Role::Flank(f)) = s.role.take() {
+                self.groups[f].lost += 1;
+            }
+        }
+        seats.sort_by_key(|s| !s.alive);
+        let n = seats.iter().filter(|s| s.alive).count();
+        let seats = &mut seats[..n];
+        if seats.is_empty() {
+            return why;
         }
         if seats.iter().all(|s| s.role.is_none()) {
             self.initial(seats, now);
@@ -321,8 +338,12 @@ impl Flanks {
             }
             return why;
         }
-        for _ in 0..self.balance(seats, now) {
-            why.push("flank_rebalance");
+        if self.groups.iter().any(|g| g.lost >= LOSS_REBALANCE) {
+            why.push("flank_loss_redeal");
+            for _ in 0..self.balance(seats, now) {
+                why.push("flank_rebalance");
+            }
+            self.groups.iter_mut().for_each(|g| g.lost = 0);
         }
         self.tally_own(seats);
         why
@@ -361,7 +382,7 @@ impl Flanks {
         self.groups.iter().map(|g| if g.live() { base + spare * g.enemy / total } else { 0.0 }).collect()
     }
 
-    /// Moves bots held past ROLE_HOLD_S from the most over-share flank to the most under-share one, the mover nearest it.
+    /// Moves bots from the most over-share flank to the most under-share one, the mover nearest it.
     fn balance(&self, seats: &mut [Seat], now: f64) -> usize {
         let share = self.shares(seats.len());
         let mut count = vec![0.0f32; self.groups.len()];
@@ -373,14 +394,14 @@ impl Flanks {
         let mut moved = 0;
         for _ in 0..seats.len() {
             let miss = |g: usize| count[g] - share[g];
-            let movable = |g: usize| seats.iter().any(|s| s.role == Some(Role::Flank(g)) && now - s.since >= ROLE_HOLD_S);
+            let movable = |g: usize| seats.iter().any(|s| s.role == Some(Role::Flank(g)));
             let Some(from) = (0..count.len()).filter(|&g| movable(g)).max_by(|&a, &b| miss(a).total_cmp(&miss(b))) else { break };
             let Some(to) = (0..count.len()).filter(|&g| self.groups[g].live()).min_by(|&a, &b| miss(a).total_cmp(&miss(b))) else { break };
             if miss(from) - miss(to) <= 1.0 + BALANCE_SLACK {
                 break;
             }
             let u = self.groups[to].u;
-            let Some(i) = (0..seats.len()).filter(|&i| seats[i].role == Some(Role::Flank(from)) && now - seats[i].since >= ROLE_HOLD_S)
+            let Some(i) = (0..seats.len()).filter(|&i| seats[i].role == Some(Role::Flank(from)))
                 .min_by(|&a, &b| (self.lat(seats[a].pos) - u).abs().total_cmp(&(self.lat(seats[b].pos) - u).abs())) else { break };
             seats[i].role = Some(Role::Flank(to));
             seats[i].since = now;
@@ -389,6 +410,14 @@ impl Flanks {
             moved += 1;
         }
         moved
+    }
+
+    /// The live flank that has lost a ship since the last re-deal and is under the most pressure, when another live
+    /// flank is under less.
+    pub fn losing(&self) -> Option<usize> {
+        let live = || (0..self.groups.len()).filter(|&g| self.groups[g].live());
+        let g = live().filter(|&g| self.groups[g].lost >= 1).max_by(|&a, &b| self.groups[a].pressure().total_cmp(&self.groups[b].pressure()))?;
+        live().any(|o| o != g && self.groups[o].pressure() < self.groups[g].pressure()).then_some(g)
     }
 
     /// The bot's sector in its flank's fan, and that fan's deal.
@@ -462,7 +491,7 @@ mod tests {
     }
 
     fn seat(idx: usize, x: f32, role: Role) -> Seat {
-        Seat { idx, pos: Vector2::new(x, 0.0), hp: 1.0, apt: 1, role: Some(role), since: 0.0 }
+        Seat { idx, pos: Vector2::new(x, 0.0), hp: 1.0, alive: true, apt: 1, role: Some(role), since: 0.0 }
     }
 
     fn pts(xs: &[f32]) -> Vec<(Vector2, f32, i64)> {
@@ -502,18 +531,33 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_flank_sends_its_spare_bots_to_the_other() {
+    fn two_losses_on_a_flank_redeal_and_reset() {
         let mut f = Flanks::new(Vector2::ZERO, Vector2::new(0.0, 20000.0), 7);
         f.groups = vec![Group { u: -10000.0, ..Default::default() }, Group { u: 10000.0, ..Default::default() }];
         f.cluster(&pts(&[-10000.0, 8000.0, 9000.0, 10000.0, 11000.0, 12000.0, 13000.0]));
         let mut seats: Vec<Seat> = (0..12).map(|i| seat(i, if i < 6 { -10000.0 } else { 10000.0 }, Role::Flank(if i < 6 { 0 } else { 1 }))).collect();
-        assert_eq!(f.balance(&mut seats, ROLE_HOLD_S - 1.0), 0);
-        assert_eq!(f.balance(&mut seats, ROLE_HOLD_S), 3);
-        assert_eq!(seats.iter().filter(|s| s.role == Some(Role::Flank(0))).count(), 3);
-        let mut even = vec![seat(0, 0.0, Role::Flank(0)), seat(1, 0.0, Role::Flank(1)), seat(2, 0.0, Role::Flank(1))];
-        f.groups[0].enemy = 1.4;
-        f.groups[1].enemy = 1.6;
-        assert_eq!(f.balance(&mut even, ROLE_HOLD_S), 0);
+        assert!(f.assign(&mut seats, 100.0).is_empty());
+        seats[6].alive = false;
+        assert!(f.assign(&mut seats, 101.0).is_empty());
+        assert_eq!(seats.iter().find(|s| s.idx == 6).unwrap().role, None);
+        seats.iter_mut().find(|s| s.idx == 7).unwrap().alive = false;
+        let why = f.assign(&mut seats, 102.0);
+        assert!(why.contains(&"flank_loss_redeal"));
+        let on = |s: &[Seat], g| s.iter().filter(|x| x.alive && x.role == Some(Role::Flank(g))).count();
+        assert_eq!((on(&seats, 0), on(&seats, 1)), (2, 8));
+        assert!(f.groups.iter().all(|g| g.lost == 0));
+    }
+
+    #[test]
+    fn losing_is_the_worse_flank_with_a_loss() {
+        let mut f = Flanks::new(Vector2::ZERO, Vector2::new(0.0, 20000.0), 6);
+        f.groups = vec![Group { enemy: 3.0, own: 2.0, lost: 1, ..Default::default() }, Group { enemy: 3.0, own: 3.0, ..Default::default() }];
+        assert_eq!(f.losing(), Some(0));
+        f.groups[0].own = 4.0;
+        assert_eq!(f.losing(), None);
+        f.groups[1].enemy = 0.0;
+        f.groups[0].own = 1.0;
+        assert_eq!(f.losing(), None);
     }
 
     #[test]

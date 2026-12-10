@@ -96,6 +96,8 @@ pub struct Plan {
     pub cover: bool,
     /// Cover whose every neighbour is cover too.
     pub deep: bool,
+    /// A dark destroyer closing on a belief to light it.
+    pub hunt: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -215,12 +217,16 @@ pub struct Member<'a> {
     pub spot_dd: bool,
     /// Our spot contract.
     pub spot_for: Option<i64>,
+    /// A destroyer's spot point (contract: true) or the belief a dark torpedo boat sails at until it lights something.
+    pub hunt: Option<(i64, Vector2, bool)>,
     /// v4 spot_holding's test: we light an enemy a friend has in gun range.
     pub spot_lights: bool,
     /// The torpedo rule's target (torp_pick); the torpedo run sails at it.
     pub torp_target: Option<i64>,
     /// Our smoke is still up: hold Disengage until it fades.
     pub smoke_hold: bool,
+    /// In that smoke, an enemy will close inside SMOKE_LEAVE_M or its sensor reach within SMOKE_RUN_LEAD_S.
+    pub smoke_run: bool,
     /// Offensive smoke: hold in the cloud at this point, fighting this target.
     pub smoke_fight: Option<(Vector2, i64)>,
 }
@@ -296,12 +302,12 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         let tp = en.ship(id).map_or(at, |t| t.p2());
         let p = Plan { posture: Posture::Engage, station: at, anchor: tp, heading: broadside(my, tp, me.heading()), heading_weight: 0.0,
             hold_radius: super::SMOKE_HOLD_M, set_at: now, hold_until: now + HOLD_S, serial: 0, shot: true, score: 0.0, dark: false,
-            anchor_id: Some(id), kite: false, cover: false, deep: false };
+            anchor_id: Some(id), kite: false, cover: false, deep: false, hunt: false };
         let fresh = m.plan.is_none_or(|q| q.station != at);
         return (Some(p), assign, fresh.then_some("smoke_fight"));
     }
-    // v4: Disengage runs only while we are lit; in our own smoke, only while some gun still reaches us.
-    let posture = if m.smoke_hold && d.ttd.is_finite() {
+    // v4: Disengage runs only while we are lit; in our own smoke, only while the threat would keep a lit disengage going.
+    let posture = if m.smoke_hold && (d.threat > REENGAGE_THREAT || m.smoke_run) {
         if !m.plan.is_some_and(|p| p.posture == Posture::Disengage) {
             assign.dis_since = now;
             (assign.dis_toward, assign.dis_ahead) = (Vector2::INF, false);
@@ -343,6 +349,8 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         (Posture::Engage, Some((range, _)), Some(t)) if me.torp_boat() => Some(if super::sector_fix_on() { torp_station(t, range, me, my, en, &m.sector_cells, m.prefer, lane) } else { torp_station_ring(t, range, me, my, en, m.column, lane) }),
         _ => None,
     };
+    // Reached with tubes still loading: a dark destroyer hunts meanwhile instead of idling there.
+    let run = run.map(|r| r.and_then(|st| if m.hunt.is_some() && m.torp.is_some_and(|t| !t.1) && st.distance_to(my) < HOLD_RADIUS_M { Err("torp_run_reloading") } else { Ok(st) }));
     assign.run_decline = run.and_then(|r| r.err());
     let run_station = run.and_then(|r| r.ok());
     let posture = if run_station.is_some() { Posture::TorpRun } else { posture };
@@ -425,18 +433,18 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         if let Some(f) = hid {
             return Plan { posture: Posture::Disengage, station: f.station, anchor, heading: 0.0, heading_weight: 0.0,
                 hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + REPLAN_FAST_S, serial: 0, shot: false, score: f.net, dark: f.dark,
-                anchor_id: None, kite: false, cover: true, deep: false };
+                anchor_id: None, kite: false, cover: true, deep: false, hunt: false };
         }
         if let Some(&(axis, _)) = cones.first().filter(|_| me.seen) {
             return Plan { posture: Posture::Disengage, station: kite_leg(axis), anchor, heading: 0.0, heading_weight: 0.0,
                 hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + REPLAN_FAST_S, serial: 0, shot: false, score: 0.0, dark: false,
-                anchor_id: None, kite: true, cover: false, deep: false };
+                anchor_id: None, kite: true, cover: false, deep: false, hunt: false };
         }
         let f = scan(&Req { cones: if me.seen { cones.clone() } else { Vec::new() }, hide: None, ..hide_req(keep, None, defense(dis)) });
         let (station, dark) = f.map_or((m.column.map_or(my, |c| c.clamp(my)), false), |f| (f.station, f.dark));
         Plan { posture: Posture::Disengage, station, anchor, heading: 0.0, heading_weight: 0.0, hold_radius: HOLD_RADIUS_M,
             set_at: now, hold_until: now + REPLAN_FAST_S, serial: 0, shot: false, score: f.map_or(0.0, |f| f.net), dark, anchor_id: None,
-            kite: f.is_some_and(|f| f.kite), cover: false, deep: false }
+            kite: f.is_some_and(|f| f.kite), cover: false, deep: false, hunt: false }
     };
     let went_dark = |p: &Plan| p.posture == Posture::Disengage && p.kite && m.cover_ok && !me.seen;
     let hold_fail = |p: &Plan, scan: &mut dyn FnMut(&Req) -> Option<Found>, loose: bool| -> Option<&'static str> {
@@ -469,7 +477,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
                 assign.spot = st;
                 let p = Plan { posture: Posture::Engage, station, anchor, heading, heading_weight: 0.0, hold_radius: me.length * 0.5,
                     set_at: now, hold_until: now + HOLD_S, serial: 0, shot: false, score: 0.0, dark: true, anchor_id: picked.and_then(|c| c.0),
-                    kite: false, cover: false, deep: false };
+                    kite: false, cover: false, deep: false, hunt: false };
                 let reason = if !was { Some(if holding { "spot_hold" } else { "spot" }) } else if moved { Some("spot_moved") } else { None };
                 return (Some(p), assign, reason);
             }
@@ -483,6 +491,21 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     }
     assign.spot = Default::default();
 
+    if let Some((id, at, contract)) = m.hunt.filter(|_| posture == Posture::Engage) {
+        let why = match m.plan {
+            Some(p) if p.hunt => (p.anchor_id != Some(id)).then_some("hunt_next").or((p.station.distance_to(at) >= HUNT_MOVE_M).then_some("hunt_moved")),
+            Some(p) if !contract && p.posture == Posture::Engage && p.station.distance_to(my) >= p.hold_radius => None,
+            _ => Some(if contract { "spot_contract" } else { "hunt" }),
+        };
+        if why.is_some() || m.plan.is_some_and(|p| p.hunt) {
+            assign.source = Some("src_hunt");
+            let p = Plan { posture, station: at, anchor: at, heading: broadside(my, at, me.heading()), heading_weight: 0.0, hold_radius: HOLD_RADIUS_M,
+                set_at: now, hold_until: now + HOLD_S, serial: 0, shot: false, score: 0.0, dark: true, anchor_id: Some(id), kite: false,
+                cover: false, deep: false, hunt: true };
+            return (Some(p), assign, why);
+        }
+    }
+
     // v4 _keep_mode STATION.
     if let Some(p) = m.plan {
         let blocked = blocked(m, &p, my, assign.target);
@@ -491,6 +514,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         let moved = p.posture == Posture::Engage && p.anchor.distance_to(anchor) >= ANCHOR_MOVE_M;
         let recheck = moved || p.cover && p.posture == Posture::Disengage;
         let fail = if p.posture != posture { Some("posture") }
+            else if p.hunt { Some("hunt_found") }
             else if blocked { Some("blocked") }
             else if p.posture == Posture::Engage && m.column.is_some_and(|c| !c.contains(p.station)) { Some("column") }
             else if let Some(f) = recheck.then(|| hold_fail(&p, scan, moved && !p.kite)).flatten() { Some(f) }
@@ -523,6 +547,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     let reason = match m.plan {
         None => "first",
         Some(p) if p.posture != posture => "posture",
+        Some(p) if p.hunt => "hunt_found",
         Some(_) if blocked => "blocked",
         Some(p) if p.cover && p.posture == Posture::Disengage => "dis_cover_lost",
         Some(p) if p.posture == Posture::Engage && m.column.is_some_and(|c| !c.contains(p.station)) => "column",
@@ -543,12 +568,12 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
             let avoid = prev.filter(|_| matches!(reason, "arrived" | "blocked")).map(|p| p.station);
             let station_plan = |f: &Found| Plan { posture, station: f.station, anchor, heading: broadside(my, anchor, me.heading()),
                 heading_weight: 0.0, hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + rescan_s().unwrap_or(HOLD_S), serial: 0,
-                shot: f.shot, score: f.net, dark: f.dark, anchor_id: picked.and_then(|c| c.0), kite: false, cover: false, deep: false };
+                shot: f.shot, score: f.net, dark: f.dark, anchor_id: picked.and_then(|c| c.0), kite: false, cover: false, deep: false, hunt: false };
             if let Some(a) = kite {
                 assign.source = Some("src_kite");
                 return (Some(Plan { posture, station: kite_leg(a), anchor, heading: broadside(my, anchor, me.heading()),
                     heading_weight: 0.0, hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + rescan_s().unwrap_or(HOLD_S), serial: 0, shot: true, score: 0.0,
-                    dark: false, anchor_id: picked.and_then(|c| c.0), kite: true, cover: false, deep: false }), assign, Some(reason));
+                    dark: false, anchor_id: picked.and_then(|c| c.0), kite: true, cover: false, deep: false, hunt: false }), assign, Some(reason));
             }
             let moved_from = Some((my, prev.filter(|p| p.station.distance_to(my) <= WINDOW_M).map_or(0.0, |p| p.score)));
             if let Some(f) = scan(&Req { moved_from, ..req(keep, avoid, None) }) {
@@ -563,7 +588,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
             let tp = t.p2();
             Plan { posture, station, anchor: tp, heading: broadside(my, tp, me.heading()),
                 heading_weight: 0.0, hold_radius: HOLD_RADIUS_M, set_at: now, hold_until: now + REPLAN_FAST_S, serial: 0, shot: false,
-                score: 0.0, dark: true, anchor_id: Some(t.id), kite: false, cover: false, deep: false }
+                score: 0.0, dark: true, anchor_id: Some(t.id), kite: false, cover: false, deep: false, hunt: false }
         }
         Posture::Disengage => {
             let keep = m.plan.filter(|p| p.posture == Posture::Disengage && reason == "expired").map(|p| p.station);
@@ -574,6 +599,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
 }
 
 const TORP_RUN_TRIES: usize = 12;
+const HUNT_MOVE_M: f32 = 500.0;
 
 /// The nearest of our sector's cells from the target's threat radius (our detection by it, or its hydro/radar) out to
 /// TORP_RUN_RANGE of the torpedoes, with a clear lane (v4 torp_mask) outside every seen enemy's sight of us or its sensor.

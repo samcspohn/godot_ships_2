@@ -67,6 +67,46 @@ func debug_of(ship: Ship) -> Dictionary:
 	return world.debug_bot(_slot_of[ship])
 
 
+## `ship`'s decisions as a replay record (BotDebugCodec.BOT): posture, station, target and why.
+func replay_state(ship: Ship, ids: Dictionary) -> Dictionary:
+	var s := BotDebugCodec.blank_bot()
+	var b: Dictionary = world.debug_bot(_slot_of[ship])
+	var now := SimClock.now()
+	var posture: String = b.get("posture", "none")
+	s.skill = "v5 " + posture + ("/cover" if b.get("cover", false) else "/kite" if b.get("kite", false) else "")
+	if b.has("station"):
+		var st: Vector3 = b.station
+		s.dest_pos = Vector2(st.x, st.z)
+		s.st_pos = s.dest_pos
+		s.st_kind = 0
+	var me := Vector2(ship.global_position.x, ship.global_position.z)
+	var t := instance_from_id(int(b.get("target", 0))) as Ship if int(b.get("target", 0)) != 0 else null
+	if t != null:
+		s.tgt = ids.get(t, BotDebugView.NO_ID)
+		s.tgt_name = t.ship_name
+		s.tgt_d = me.distance_to(Vector2(t.global_position.x, t.global_position.z))
+	var torp := instance_from_id(int(b.get("torp_target", 0))) as Ship if int(b.get("torp_target", 0)) != 0 else null
+	s.threat = clampf(b.get("threat", -1.0), -1.0, 1.0)
+	s.hp = int(round(100.0 * b.get("hp", 0.0)))
+	s.throttle = int(b.get("throttle", 0))
+	s.visible = b.get("seen", false)
+	s.cover = b.get("cover", false)
+	s.dis_on = b.get("disengage", false)
+	s.apt = "v5"
+	s.apt_name = String(b.get("playstyle", ""))
+	s.st_text = ("lights · " if b.get("lights", false) else "dark · ") + ("hunt · " if b.get("hunt", false) else "") + ("spot %s · " % ids.get(instance_from_id(int(b.spot_for)), "?") if b.has("spot_for") else "") + "src %s · why %s · gate %s · ttd %.0f · ttw %.0f · torp %s" % [b.get("src", ""), b.get("reason", ""), b.get("gate", ""),
+		b.get("ttd", INF), b.get("ttw", -1.0), torp.ship_name if torp != null else "-"]
+	var smoke: float = b.get("smoke_until", -INF)
+	s.dis_text = ("run %s" % b.run_decline if String(b.get("run_decline", "")) != "" else "") \
+		+ (" · smoke %.0fs" % (smoke - now) if smoke > now else "")
+	s.stance_text = String(b.get("stance", ""))
+	var path := PackedVector2Array()
+	for p: Vector3 in b.get("path", PackedVector3Array()):
+		path.append(Vector2(p.x, p.z))
+	s.path = path
+	return s
+
+
 ## ExposureStats mode label.
 func mode_of(ship: Ship) -> String:
 	var b: Dictionary = world.debug_bot(_slot_of[ship])

@@ -16,6 +16,7 @@ pub mod line;
 pub mod params;
 pub mod shot;
 pub mod snapshot;
+pub mod searched;
 pub mod spot;
 pub mod stance;
 pub mod station;
@@ -95,6 +96,8 @@ const BOT_INPUT_STRIDE: usize = 26;
 const SMOKE_MARGIN: f32 = 1.5;
 /// Offensive smoke ends when an enemy closes inside this.
 const SMOKE_LEAVE_M: f32 = 1500.0;
+/// Leave a smoke-fight cloud this long before a closing enemy or sensor would reach us.
+const SMOKE_RUN_LEAD_S: f32 = 30.0;
 const SMOKE_LKP_S: f64 = 30.0;
 /// Hold radius inside our own cloud (puffs are 300 m).
 pub const SMOKE_HOLD_M: f32 = 200.0;
@@ -129,9 +132,23 @@ const TORP_MIN_CHANCE: [f32; 4] = [0.1, 0.2, 0.25, 0.3];
 const TORP_FRESH_SALVO_S: f64 = 5.0;
 const SPOT_MAX_AGE_S: f64 = 45.0;
 const SPOT_DETECT_USE: f32 = 0.8;
+const MOVING_SHARE: f32 = 0.15;
+const HUNT_TRIED_S: f64 = 90.0;
+const MOTION_KEYS: [[[&str; 2]; 2]; 4] = [
+    [["bb_still_dark_s", "bb_still_lights_s"], ["bb_moving_dark_s", "bb_moving_lights_s"]],
+    [["ca_still_dark_s", "ca_still_lights_s"], ["ca_moving_dark_s", "ca_moving_lights_s"]],
+    [["dd_still_dark_s", "dd_still_lights_s"], ["dd_moving_dark_s", "dd_moving_lights_s"]],
+    [["cv_still_dark_s", "cv_still_lights_s"], ["cv_moving_dark_s", "cv_moving_lights_s"]],
+];
+
 /// An ally whose guns already have a lit target counts this share of its fire on an enemy waiting on a spotter.
 const SPOT_BUSY_W: f32 = 0.25;
 const SPOT_KEEP_SHARE: f32 = 0.3;
+/// Spotting short of the target's detection by this much.
+const SPOT_INSET_M: f32 = 500.0;
+const SPOT_BAND_OUT_M: f32 = 1500.0;
+/// A spotter's column grows this share of its width on each side: 20% wider, overlapping its neighbours.
+const SPOT_COLUMN_WIDEN: f32 = 0.1;
 const LANE_CLEARANCE_M: f32 = 300.0;
 /// Time to die under this share of the match left scores DISENGAGE_THREAT.
 const DISENGAGE_TTD_SHARE: f32 = 0.2;
@@ -179,6 +196,16 @@ fn team_ttw(fights: &[Fight], time_left: f32) -> Option<f32> {
 
 fn threat_horizon(time_left: f32) -> f32 {
     -(1.0 - hive::DISENGAGE_THREAT).ln() * DISENGAGE_TTD_SHARE * time_left.max(0.0)
+}
+
+impl Bot {
+    fn aggression(&self) -> f32 {
+        self.style.style().aggression * if self.passive { PASSIVE_AGGRESSION } else { 1.0 }
+    }
+
+    fn risk(&self) -> f32 {
+        self.style.style().risk * if self.passive { PASSIVE_RISK } else { 1.0 }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -230,6 +257,22 @@ struct Command {
     spot: Option<Vector2>,
 }
 
+/// On the losing flank, aggression and risk are scaled by these.
+const PASSIVE_AGGRESSION: f32 = 0.5;
+const PASSIVE_RISK: f32 = 2.0;
+
+/// SHIPS_BOT5_DD_HOLD=0 (A/B): torpedo DDs fire their guns while undetected; otherwise only once seen or from smoke.
+fn dd_hold_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on("SHIPS_BOT5_DD_HOLD"))
+}
+
+/// SHIPS_BOT5_FLANK_PASSIVE=0 (A/B): the losing flank plays as usual until the loss re-deal.
+fn passive_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on("SHIPS_BOT5_FLANK_PASSIVE"))
+}
+
 struct Bot {
     ship_id: i64,
     name: String,
@@ -240,6 +283,8 @@ struct Bot {
     /// Last pass: pushing as a brawler, the enemy spotted for the flank, the trade band on the target.
     brawl: bool,
     spot_for: Option<i64>,
+    /// Where the spot contract lights `spot_for` from.
+    spot_at: Vector2,
     trade_band: Option<(f32, f32)>,
     /// Last pass, per enemy: (ring, trade range), for metrics.
     ring_log: Vec<(i64, f32, f32)>,
@@ -273,6 +318,13 @@ struct Bot {
     def_cone: Option<(Vector2, f32, f32, f32)>,
     last_release: Option<(&'static str, f64)>,
     last_gate: &'static str,
+    /// Lights an enemy itself now: eyes inside its detection with line of sight, or radar/hydro.
+    lights: bool,
+    motion_next: f64,
+    /// Hunted beliefs reached without lighting anything, and when.
+    hunt_tried: HashMap<i64, f64>,
+    /// Last pass's station source, replan reason and torpedo-run decline, for replays.
+    why: [&'static str; 3],
     gates: std::collections::BTreeMap<&'static str, u32>,
     torp: Option<TorpSpec>,
     torp_aim: Option<TorpAim>,
@@ -291,6 +343,8 @@ struct Bot {
     spot_point: Option<Vector2>,
     role: Option<Role>,
     role_since: f64,
+    /// Holds the losing flank: waits on the other flank rather than trading.
+    passive: bool,
     column: Option<line::Column>,
     /// Metres added to our sector's margin while LOS gun stations fail; reset when the sectors are re-dealt.
     sector_grow: f32,
@@ -918,6 +972,7 @@ impl World {
             brawler: g("brawler") > 0.5,
             brawl: false,
             spot_for: None,
+            spot_at: Vector2::INF,
             trade_band: None,
             ring_log: Vec::new(),
             ease: Ease::default(),
@@ -944,7 +999,7 @@ impl World {
             def_cone: None,
             blocked_serial: 0,
             last_release: None,
-            last_gate: "",
+            last_gate: "", why: [""; 3], lights: false, motion_next: 0.0, hunt_tried: HashMap::new(),
             gates: Default::default(),
             torp,
             torp_aim: None,
@@ -960,7 +1015,7 @@ impl World {
             spot_target: None,
             spot_point: None,
             role: None,
-            role_since: 0.0, column: None, sector_grow: 0.0, grow_dealt: 0,
+            role_since: 0.0, passive: false, column: None, sector_grow: 0.0, grow_dealt: 0,
             threats: HashMap::new(),
             dmg: None,
             probe: None,
@@ -1087,6 +1142,7 @@ impl World {
             let c = std::time::Instant::now();
             self.consumables(i, now);
             self.spot_cmd(i);
+            self.motion(i, now);
             self.ph[10] += (g - t).as_micros() as u32;
             self.ph[11] += (c - g).as_micros() as u32;
             self.ph[12] += us(c);
@@ -1101,12 +1157,85 @@ impl World {
         self.phases.push(self.ph);
     }
 
+    /// 1 Hz: whether the ship lights anything, and seconds moving / still by class and lighting.
+    fn motion(&mut self, i: usize, now: f64) {
+        let b = &self.bots[i];
+        let Some(me) = self.snap.get(b.ship_id).copied().filter(|s| s.alive) else { return };
+        if now < b.motion_next {
+            return;
+        }
+        let vis = self.vis.as_ref().map(|v| v.bind());
+        let sees = |p: Vector2| vis.as_ref().is_none_or(|v| v.cell_of(me.p2()).zip(v.cell_of(p)).is_none_or(|(a, c)| v.visible_idx(a, c)));
+        let lights = self.snap.enemies_of(me.team).filter(|e| e.seen)
+            .any(|e| { let d = e.p2().distance_to(me.p2()); d <= me.force_spot || d <= e.conceal && sees(e.p2()) });
+        drop(vis);
+        let moving = me.speed().abs() > MOVING_SHARE * me.max_speed;
+        let cls = match me.class { HullClass::Bb => 0, HullClass::Ca => 1, HullClass::Dd => 2, HullClass::Cv => 3 };
+        self.tel.count(MOTION_KEYS[cls][moving as usize][lights as usize]);
+        if me.class == HullClass::Dd && !moving && !lights && std::env::var("SHIPS_BOT5_MOTION_TRACE").is_ok() {
+            let nav = b.nav.bind();
+            godot_print!("still5 t={:.0} {} thr={} spd={:.1} st_d={:.0} hunt={:?} post={:?} stance={} hold={} why={} ns={:?} torp_ovr={} gate={} src={} reason={}",
+                now, b.name, b.cmd.throttle, me.speed(), b.plan.map_or(-1.0, |p| p.station.distance_to(me.p2())), b.plan.map(|p| p.hunt),
+                b.plan.map(|p| p.posture), b.stance.active, b.stance.holding, b.stance.why, nav.nav_state, nav.torpedo_override_active, b.last_gate, b.why[0], b.why[1]);
+        }
+        if me.class == HullClass::Dd && !moving && !lights {
+            let smoke = b.smoke_fight.is_none() && now - b.smoked_at < b.inputs.smoke_hold_s as f64;
+            let nav = b.nav.bind();
+            self.tel.count(match b.plan {
+                _ if smoke => "dd_still_dark_smoke",
+                _ if b.dodge.active(now).is_some() => "dd_still_dark_dodge",
+                _ if b.duel.is_some() => "dd_still_dark_duel",
+                _ if nav.nav_state == NavState::Emergency => "dd_still_dark_emergency",
+                None => "dd_still_dark_noplan",
+                Some(p) if p.hunt => if p.station.distance_to(me.p2()) < p.hold_radius { "dd_still_dark_hunt_at" } else { "dd_still_dark_hunt_going" },
+                Some(p) if p.station.distance_to(me.p2()) < p.hold_radius => match p.posture {
+                    Posture::Engage => "dd_still_dark_engage_at", Posture::TorpRun => "dd_still_dark_torp_at", Posture::Disengage => "dd_still_dark_dis_at" },
+                Some(p) => match p.posture {
+                    Posture::Engage => "dd_still_dark_engage_going", Posture::TorpRun => "dd_still_dark_torp_going", Posture::Disengage => "dd_still_dark_dis_going" },
+            });
+        }
+        let b = &mut self.bots[i];
+        b.lights = lights;
+        b.motion_next = now + 1.0;
+        if let Some(p) = b.plan.filter(|p| p.hunt && !lights && p.station.distance_to(me.p2()) < p.hold_radius) {
+            b.hunt_tried.insert(p.anchor_id.unwrap_or(0), now);
+            self.tel.count("hunt_reached_dark");
+        }
+    }
+
+    /// A destroyer under spot contract sails to its spot point. A torpedo boat lighting nothing sails at a belief: its
+    /// torpedo target, then its gun target, then the nearest in its sector, then the nearest; none reached dark within
+    /// HUNT_TRIED_S.
+    fn hunt_target(&self, i: usize, me: &ShipState, en: &EnemyService, sector: Option<&HashSet<i64>>, now: f64) -> Option<(i64, Vector2, bool)> {
+        let b = &self.bots[i];
+        if me.class != HullClass::Dd || b.smoke_fight.is_some() || std::env::var("SHIPS_BOT5_DD_HUNT").is_ok_and(|v| v == "0") {
+            return None;
+        }
+        if let Some(id) = b.spot_for {
+            return Some((id, b.spot_at, true));
+        }
+        if b.lights || !me.torp_boat() {
+            return None;
+        }
+        let open = |id: i64| b.hunt_tried.get(&id).is_none_or(|&t| now - t > HUNT_TRIED_S);
+        let ok: Vec<(i64, Vector2)> = en.tracks().filter(|t| t.ship.alive && open(t.ship.id)).map(|t| (t.ship.id, t.ship.p2())).collect();
+        let near = |it: &mut dyn Iterator<Item = &(i64, Vector2)>| it.min_by(|a, c| a.1.distance_to(me.p2()).total_cmp(&c.1.distance_to(me.p2()))).copied();
+        [b.torp_target, b.assign.target].into_iter().flatten().find_map(|id| ok.iter().find(|t| t.0 == id).copied())
+            .or_else(|| near(&mut ok.iter().filter(|t| sector.is_some_and(|s| s.contains(&t.0)))))
+            .or_else(|| near(&mut ok.iter()))
+            .map(|(id, p)| (id, p, false))
+    }
+
     fn update_beliefs(&mut self, now: f64) {
         let map = self.map.as_ref().map(|m| m.bind());
         let water = |p: Vector2| map.as_ref().is_none_or(|m| m.is_navigable_impl(p.x, p.y, LANE_CLEARANCE_M));
         let vis = self.vis.as_ref().map(|v| v.bind());
         let los = |a: Vector2, b: Vector2| vis.as_ref().is_none_or(|v| v.cell_of(a).zip(v.cell_of(b)).is_none_or(|(i, j)| v.visible_idx(i, j)));
+        let bounds = map.as_ref().map(|m| (Vector2::new(m.min_x, m.min_z), Vector2::new(m.max_x, m.max_z)));
         for (&team, h) in self.teams.iter_mut() {
+            if h.enemies.searched.is_none() {
+                h.enemies.searched = bounds.map(|(lo, hi)| searched::Searched::new(lo, hi));
+            }
             if h.enemies.update(now, &self.snap, team, &water, &los) > 0 {
                 h.event = true;
             }
@@ -1173,8 +1302,8 @@ impl World {
         f.update(&h.enemies, now);
         let mut seats: Vec<Seat> = self.bots.iter().enumerate()
             .filter(|(_, b)| b.team == team)
-            .filter_map(|(i, b)| self.snap.get(b.ship_id).filter(|s| s.alive).map(|s| Seat {
-                idx: i, pos: s.p2(), hp: s.hp_frac, apt: b.apt.level, role: b.role, since: b.role_since,
+            .filter_map(|(i, b)| self.snap.get(b.ship_id).filter(|s| s.alive || b.role.is_some()).map(|s| Seat {
+                idx: i, pos: s.p2(), hp: s.hp_frac, alive: s.alive, apt: b.apt.level, role: b.role, since: b.role_since,
             }))
             .collect();
         for w in f.assign(&mut seats, now) {
@@ -1187,6 +1316,13 @@ impl World {
         for s in seats {
             self.bots[s.idx].role = s.role;
             self.bots[s.idx].role_since = s.since;
+        }
+        let losing = f.losing().filter(|_| passive_on());
+        if losing.is_some() {
+            self.tel.count("flank_passive_pass");
+        }
+        for b in self.bots.iter_mut().filter(|b| b.team == team) {
+            b.passive = losing.is_some_and(|g| b.role == Some(Role::Flank(g)));
         }
     }
 
@@ -1282,6 +1418,7 @@ impl World {
         self.ph[5] += us(ts);
         let t = std::time::Instant::now();
         self.plane_spotters(team, &spot, now);
+        self.match_spotters(team, &spot, now);
         self.ph[8] += us(t);
         self.teams.get_mut(&team).unwrap().pass = Some(Pass { order, next: 0, committed: Vec::with_capacity(n), spot });
         self.run_pass(team, now);
@@ -1392,7 +1529,7 @@ impl World {
     }
 
     fn aggression(&self, i: usize) -> f32 {
-        self.bots[i].style.style().aggression
+        self.bots[i].aggression()
     }
 
     fn holds(&self, i: usize, team: i32, me: &snapshot::ShipState) -> HashMap<i64, Hold> {
@@ -1526,12 +1663,18 @@ impl World {
             let bot = &self.bots[i];
             let threat_axis = self.threat_axis(i, team, now);
             let fired_on = now < bot.fired_on_until || en.tracks().any(|t| bot.reads.on_us(t.ship.id, now, t.ship.reload as f64 * ON_US_RELOADS));
+            let smoke_hold = bot.smoke_fight.is_none() && now - bot.smoked_at < bot.inputs.smoke_hold_s as f64;
+            let smoke_run = smoke_hold && self.smoke_closing(me, now);
+            if smoke_run && !danger.ttd.is_finite() {
+                self.tel.count("smoke_run_unthreatened");
+            }
             let m = Member { threat_axis, fired_on, me, engage_r, aggression: self.aggression(i), apt: bot.apt, plan: bot.plan, assign: bot.assign,
                 blocked_s: bot.blocked_s, torp: bot.torp.map(|t| (t.range, bot.inputs.torp_ready > 0)), flank: None, danger,
                 bands: bands.clone(), brawl: false, kite_axis: None, under_fire: now < bot.fired_on_until, pinned: bot.pinned, brawler: bot.brawler,
                 crossfire: 0.0, bounds: self.map.as_ref().map(|m| { let m = m.bind(); (Vector2::new(m.min_x, m.min_z), Vector2::new(m.max_x, m.max_z)) }),
                 cover_ok: me.class != HullClass::Dd, spot_dd: false, spot_for: None, spot_lights: false, torp_target: bot.torp_target,
-                smoke_hold: bot.smoke_fight.is_none() && now - bot.smoked_at < bot.inputs.smoke_hold_s as f64, smoke_fight: bot.smoke_fight, column, prefer, sector_targets, sector_cells,
+                hunt: self.hunt_target(i, me, en, sector_targets.as_ref(), now),
+                smoke_hold, smoke_run, smoke_fight: bot.smoke_fight, column, prefer, sector_targets, sector_cells,
                 dueling: bot.duel.is_some_and(|d| d.dueling()) };
             self.bots[i].danger = danger;
             let bot = &self.bots[i];
@@ -1605,7 +1748,7 @@ impl World {
                     .filter_map(|q| Some((q, own?.col(vis.cell_of(q)?)?))).collect();
                 let sc = Scan { lay, vis, feats, foes, threats, seen, shot: &field.shot, field, island: self.island.as_ref(), arc: bot.flight, nav_ok: &nav_ok,
                     land: &land, aims, route: Default::default(), moved: Default::default(), window: Default::default(), why: Default::default(), my: me.p2(),
-                    speed: me.max_speed, conceal: me.conceal, clearance, turn_radius: me.turn_radius, risk: bot.style.style().risk, reach: me.gun_range, my_hp,
+                    speed: me.max_speed, conceal: me.conceal, clearance, turn_radius: me.turn_radius, risk: bot.risk(), reach: me.gun_range, my_hp,
                     k_in, mates: Vec::new(), taken: Vec::new(), front: None, column, prefer, dark_ok: me.class == HullClass::Dd,
                     needs_los: me.class == HullClass::Dd && !me.torp_boat(), allies: None };
                 let aim = req.aim.unwrap_or(req.anchor);
@@ -1641,6 +1784,7 @@ impl World {
             drop(vis);
             drop(map);
             drop(nav);
+            self.bots[i].why = [assign.source.unwrap_or(""), reason.unwrap_or(""), assign.run_decline.unwrap_or("")];
             let needs_los = me.class == HullClass::Dd && !me.torp_boat();
             if plan.is_none() && needs_los && column.is_some() && sector_fix_on() && scan_tel.contains(&"sub_los") && self.bots[i].sector_grow < SECTOR_GROW_MAX_M {
                 self.bots[i].sector_grow = (self.bots[i].sector_grow + SECTOR_GROW_STEP_M).min(SECTOR_GROW_MAX_M);
@@ -1708,6 +1852,95 @@ impl World {
         if p.next < p.order.len() {
             self.tel.count("hive_pass_resumed");
             self.teams.get_mut(&team).unwrap().pass = Some(p);
+        }
+    }
+
+    /// Destroyer spot contracts: planes on task and allies already lighting an enemy (now or from their held station)
+    /// cover it; the rest go greedily to the (destroyer, enemy) pair whose spot point unlocks the most allied fire for the
+    /// least exposure. A held contract keeps SPOT_KEEP_SHARE.
+    fn match_spotters(&mut self, team: i32, spot: &HashMap<i64, SpotNeed>, now: f64) {
+        struct Cand { i: usize, id: i64, p: Vector2, score: f32 }
+        let Some(vis) = &self.vis else { return };
+        let vis = vis.bind();
+        let (field, en) = (&self.teams[&team].field, &self.teams[&team].enemies);
+        let mates: Vec<usize> = (0..self.bots.len()).filter(|&i| self.bots[i].team == team
+            && self.snap.get(self.bots[i].ship_id).is_some_and(|s| s.alive && s.class != HullClass::Cv)).collect();
+        let foes: Vec<(&field::Source, &ShipState)> = field.sources.iter().filter(|s| !s.ahead).filter_map(|s| Some((s, en.ship(s.id)?))).collect();
+        let sees = |from: Vector2, s: &field::Source, e: &ShipState| from.distance_to(s.at) <= e.conceal
+            && vis.cell_of(from).is_some_and(|k| vis.visible_idx(k, s.cell));
+        let holder = |id: i64| mates.iter().map(|&i| &self.bots[i]).find(|b| b.spot_for == Some(id)).map(|b| b.ship_id);
+        let planes: Vec<i64> = self.bots.iter().filter(|b| b.team == team && (b.inputs.spot_active || b.inputs.spot_ready))
+            .filter_map(|b| b.spot_target).collect();
+        let mut covered: HashSet<i64> = foes.iter().filter(|(s, e)| {
+            let h = holder(s.id);
+            planes.contains(&s.id) || spot.get(&s.id).is_some_and(|n| n.lit_by.iter().any(|&l| Some(l) != h))
+                || mates.iter().map(|&i| &self.bots[i]).filter(|b| Some(b.ship_id) != h)
+                    .filter_map(|b| b.plan.filter(|p| p.posture != Posture::Disengage && !p.hunt)).any(|p| sees(p.station, s, e))
+        }).map(|(s, _)| s.id).collect();
+        let mut cands: Vec<Cand> = Vec::new();
+        for &i in &mates {
+            let b = &self.bots[i];
+            let Some(me) = self.snap.get(b.ship_id).filter(|s| s.class == HullClass::Dd) else { continue };
+            if b.plan.is_some_and(|p| p.posture == Posture::Disengage) {
+                continue;
+            }
+            let col = self.teams[&team].flanks.as_ref().filter(|_| columns_on(team)).and_then(|f| f.column(me.id))
+                .map(|(c, _)| line::Column { margin: c.margin + b.sector_grow, ..c }.widened(SPOT_COLUMN_WIDEN));
+            let cells = self.sector_cells(col, b.nav.bind().get_ship_clearance());
+            let my_hp = (me.hp_frac * me.hp_max).max(1.0);
+            let k_in = *self.calib_in.get(&class_key(me.class)).unwrap_or(&1.0);
+            let shooters: Vec<(Vector2, f32, f32, f32, Fire)> = foes.iter()
+                .filter_map(|(s, e)| Some((s.at, s.weight, e.sensor_reach(), e.gun_range, fire_of(&self.curves, e, e, b.threats.get(&s.id))?))).collect();
+            for (s, e) in foes.iter().filter(|(s, _)| !covered.contains(&s.id) && b.hunt_tried.get(&s.id).is_none_or(|&t| now - t > HUNT_TRIED_S)) {
+                let hi = (e.conceal - SPOT_INSET_M).max(0.0);
+                let dark = (me.conceal * snapshot::SPOT_SAFE).max(e.sensor_reach());
+                let lo = if dark >= hi { (hi - SPOT_BAND_OUT_M).max(0.0) } else { dark };
+                let lit = |q: Vector2| shooters.iter().any(|f| f.0.distance_to(q) <= (me.conceal * snapshot::SPOT_SAFE).max(f.2));
+                // Our column's cells between its threat radius and its detection with sight of it: dark first, then nearest.
+                let Some((seen, p)) = cells.iter().copied()
+                    .filter(|q| (lo..=hi.max(lo)).contains(&q.distance_to(s.at)) && vis.cell_of(*q).is_some_and(|k| vis.visible_idx(k, s.cell)))
+                    .map(|q| (lit(q), q))
+                    .min_by(|a, c| a.0.cmp(&c.0).then(a.1.distance_to(me.p2()).total_cmp(&c.1.distance_to(me.p2())))) else { continue };
+                let cost = if seen {
+                    shooters.iter().filter(|f| f.0.distance_to(p) <= f.3).map(|f| f.4.mean_at(f.0.distance_to(p)) * f.1).sum::<f32>() * k_in / my_hp
+                } else { 0.0 };
+                let others: f32 = spot.get(&s.id).map_or(0.0, |n| n.fire.iter().filter(|f| f.0 != me.id).map(|f| f.1).sum());
+                let keep = if b.spot_for == Some(s.id) { 1.0 + SPOT_KEEP_SHARE } else { 1.0 };
+                let score = others * keep - b.risk() * cost;
+                if score > 0.0 {
+                    cands.push(Cand { i, id: s.id, p, score });
+                }
+            }
+        }
+        cands.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut out: HashMap<usize, (i64, Vector2)> = HashMap::new();
+        for c in cands {
+            if out.contains_key(&c.i) || covered.contains(&c.id) {
+                continue;
+            }
+            out.insert(c.i, (c.id, c.p));
+            covered.insert(c.id);
+            for (s, e) in &foes {
+                if sees(c.p, s, e) {
+                    covered.insert(s.id);
+                }
+            }
+        }
+        let unmatched = foes.iter().filter(|(s, _)| !covered.contains(&s.id)).count();
+        drop(vis);
+        let mut contracts = HashMap::new();
+        for &i in &mates {
+            let b = &mut self.bots[i];
+            let c = out.get(&i).copied();
+            if let Some((id, _)) = c {
+                contracts.insert(id, b.ship_id);
+                self.tel.count(if b.spot_for != Some(id) { "spot_contract_new" } else { "spot_contract_kept" });
+            }
+            (b.spot_for, b.spot_at) = c.map_or((None, Vector2::INF), |(id, p)| (Some(id), p));
+        }
+        self.teams.get_mut(&team).unwrap().contracts = contracts;
+        for _ in 0..unmatched {
+            self.tel.count("spot_unmatched");
         }
     }
 
@@ -2083,7 +2316,7 @@ impl World {
         let mut shooters = Vec::new();
         if let Some(k) = vis.cell_of(my).filter(|&k| h.field.seen_at(&vis, k, bloom)) {
             let k_in = *self.calib_in.get(&class_key(me.class)).unwrap_or(&1.0);
-            let w = b.style.style().risk * k_in / (me.hp_frac * me.hp_max).max(1.0);
+            let w = b.risk() * k_in / (me.hp_frac * me.hp_max).max(1.0);
             for t in &threats {
                 let d = t.at.distance_to(my);
                 let lands = t.row.is_none_or(|row| row[k / 64].load(std::sync::atomic::Ordering::Relaxed) >> (k % 64) & 1 != 0);
@@ -2168,7 +2401,7 @@ impl World {
                     stance::turn_or_astern(&b.hull, hull0, &shooters, best(route, half, None), best(back_c, half, None),
                         p.station, me.hp_frac * me.hp_max, &k("turn"), &k("astern"))
                 } else {
-                    let (astern, loss) = stance::veto(&b.hull, hull0, &rates, best(route, half, None), b.style.style().risk);
+                    let (astern, loss) = stance::veto(&b.hull, hull0, &rates, best(route, half, None), b.risk());
                     stance::Decision { why: astern.then_some("astern_swing"), loss, way: 0.0, parts: [0.0; stance::PARTS], w: 0.0 }
                 };
                 let astern = dec.why.is_some();
@@ -2831,8 +3064,10 @@ impl World {
         }
         let hold = in_range && blocked.is_none() && b.gun.sync_hold(now, b.inputs.ready_guns, b.inputs.max_lag_s);
         let dark = b.plan.is_some_and(|p| p.dark) && !b.pinned;
-        b.cmd.fire = in_range && blocked.is_none() && !hold && !dark;
-        b.last_gate = if !in_range { "out_of_range" } else if let Some(k) = blocked { k } else if hold { "sync_hold" } else if dark { "dark" } else { "fire" };
+        let unseen = me.torp_boat() && !me.seen && b.smoke_fight.is_none() && dd_hold_on();
+        b.cmd.fire = in_range && blocked.is_none() && !hold && !dark && !unseen;
+        b.last_gate = if !in_range { "out_of_range" } else if let Some(k) = blocked { k } else if hold { "sync_hold" } else if dark { "dark" }
+            else if unseen { "dd_unseen" } else { "fire" };
         *b.gates.entry(b.last_gate).or_default() += 1;
         b.last_gate
     }
@@ -2885,6 +3120,13 @@ impl World {
                 b.danger.ttw_hold.map(|w| w as i32), me.hp_frac, inp.smoke_left, seen.iter().filter(|e| e.p2().distance_to(my) < me.conceal).count());
         }
         Some(kind)
+    }
+
+    fn smoke_closing(&self, me: &ShipState, now: f64) -> bool {
+        self.teams.get(&me.team).is_some_and(|h| {
+            let seen: Vec<&ShipState> = h.enemies.live().collect();
+            self.smoke_window(me, &seen, f32::INFINITY, now) < SMOKE_RUN_LEAD_S
+        })
     }
 
     /// Seconds the cloud hides us where we sit: its life, cut short by the first seen enemy, or a fresh last-known one,
@@ -2945,8 +3187,8 @@ impl World {
         cover.map_or(sail, |c| c.min(sail))
     }
 
-    /// Leave the cloud when it fades, a sensor finds us, an enemy closes inside SMOKE_LEAVE_M, or the target is gone
-    /// or dark; a threat ends it into the defensive hold for what is left of the cloud.
+    /// Leave the cloud when it fades, a sensor finds us, an enemy closes inside SMOKE_LEAVE_M or a sensor's reach (or will
+    /// within SMOKE_RUN_LEAD_S), or the target is gone or dark; a threat ends it into the defensive hold for what is left.
     fn smoke_fight_exit(&mut self, i: usize, me: &ShipState, now: f64) {
         let b = &self.bots[i];
         let Some((_, id)) = b.smoke_fight else { return };
@@ -2957,6 +3199,8 @@ impl World {
             "smoke_fight_pinged"
         } else if self.teams.get(&me.team).is_some_and(|h| h.enemies.live().any(|e| e.p2().distance_to(my) < SMOKE_LEAVE_M)) {
             "smoke_fight_closed"
+        } else if self.smoke_closing(me, now) {
+            "smoke_fight_run"
         } else if !self.teams.get(&me.team).is_some_and(|h| h.enemies.live_ship(id).is_some()) {
             "smoke_fight_target_gone"
         } else {
@@ -3439,6 +3683,18 @@ impl BotWorld {
         d.set("path", &b.nav.bind().get_current_path_impl());
         d.set("trajectory", &b.nav.bind().get_predicted_trajectory_impl());
         d.set("gate", b.last_gate);
+        d.set("src", b.why[0]);
+        d.set("lights", b.lights);
+        d.set("hunt", b.plan.is_some_and(|p| p.hunt));
+        d.set("reason", b.why[1]);
+        d.set("run_decline", b.why[2]);
+        d.set("torp_target", b.torp_target.unwrap_or(0));
+        d.set("throttle", b.cmd.throttle);
+        d.set("smoke_until", if b.smoke_fight.is_none() { b.smoked_at + b.inputs.smoke_hold_s as f64 } else { f64::NEG_INFINITY });
+        if let Some(me) = self.w.snap.get(b.ship_id) {
+            d.set("seen", me.seen);
+            d.set("hp", me.hp_frac);
+        }
         d.set("mounts", b.mounts.len() as i64);
         if b.stance.active {
             d.set("stance", b.stance.why);

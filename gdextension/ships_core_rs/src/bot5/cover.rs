@@ -130,7 +130,8 @@ impl Scan<'_> {
         let mut dark = true;
         for s in self.field.sources.iter() {
             let r = s.at.distance_to(c);
-            if a.allow_dark && r >= self.conceal.max(s.at.distance_to(self.my) + DARK_MARGIN_M) {
+            let sensor = if s.force > 0.0 { s.force + super::snapshot::SENSOR_MARGIN_M } else { 0.0 };
+            if a.allow_dark && r >= self.conceal.max(sensor).max(s.at.distance_to(self.my) + DARK_MARGIN_M) {
                 continue;
             }
             dark = false;
