@@ -1,5 +1,6 @@
 use godot::prelude::*;
 use std::f32::consts::{FRAC_PI_2, PI};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const UPDATE_S: f64 = 8.0;
 /// A centre this far behind the enemy makes the sectors parallel columns.
@@ -13,11 +14,14 @@ const TURN_MIN: f32 = 5.0 * PI / 180.0;
 const R_STEP: f32 = 2.0;
 const R_DEADBAND: f32 = 0.1;
 const R_FLOOR_M: f32 = 500.0;
+/// Past this many depths a fan is columns to the eye; R steps from and jumps to anything beyond it.
+const R_COLUMNS_DEPTHS: f32 = 8.0;
 const SHIFT_MAX_M: f32 = 2000.0;
 const SHIFT_MIN_M: f32 = 500.0;
 const DEPTH_MIN_M: f32 = 1000.0;
-/// Past the enemy's flank ships on each side.
+/// Past the enemy's flank ships on each side, or half the gap to the next flank.
 const FRONT_PAD_M: f32 = 8000.0;
+static DEALS: AtomicU32 = AtomicU32::new(1);
 /// A bot's sector reaches this far past its edges, into its neighbours'.
 pub const SECTOR_MARGIN_M: f32 = 1200.0;
 
@@ -92,10 +96,10 @@ impl Column {
     }
 }
 
-/// The fan: a centre R beyond the enemy on the line from our centre through theirs, its bearings over the map (at most
-/// SPAN_MAX) dealt one even sector per bot. R = w·D/(W − w), W the enemy front's first width: a front of width W at depth D
-/// converges to the enemy's now w, so an unthinned enemy gives columns and a clumped one gets surrounded. Not our own
-/// width: our sectors spread us, which would close the fan at once.
+/// One enemy flank's fan: a centre R beyond the flank on the line from its bots through it, its bearings (at most SPAN_MAX)
+/// dealt one even sector per bot. R = w·D/(W − w): W the width the flank's bots would face in an enemy line of normal
+/// spacing, w the flank's now. Not our own width: our sectors spread us, which would close the fan at once.
+#[derive(Clone)]
 pub struct Line {
     pub enemy: Vector2,
     pub fwd: Vector2,
@@ -104,20 +108,21 @@ pub struct Line {
     pub a1: f32,
     /// Ship id per sector, in bearing order.
     pub ids: Vec<i64>,
-    pub w0: Option<f32>,
+    pub w_us: f32,
     pub w: f32,
+    fresh: bool,
     lo: Vector2,
     hi: Vector2,
     pub next: f64,
-    /// Counts re-deals of the sectors.
+    /// Unique per deal across every line, so a bot changing flank also sees a new deal.
     pub dealt: u32,
 }
 
 impl Line {
     pub fn new(own: Vector2, enemy: Vector2, lo: Vector2, hi: Vector2) -> Self {
         let fwd = (enemy - own).normalized_or_zero();
-        let mut l = Line { enemy, fwd, r: R_MAX, a0: 0.0, a1: 0.0, ids: Vec::new(), w0: None, w: 0.0, lo, hi, next: 0.0, dealt: 0 };
-        (l.a0, l.a1) = l.span(&[], None);
+        let mut l = Line { enemy, fwd, r: R_MAX, a0: 0.0, a1: 0.0, ids: Vec::new(), w_us: 0.0, w: 0.0, fresh: true, lo, hi, next: 0.0, dealt: 0 };
+        (l.a0, l.a1) = l.span(&[], None, (0.0, 0.0));
         l
     }
 
@@ -129,16 +134,16 @@ impl Line {
         Column { centre: self.centre(), back: -self.fwd, a0: self.a0, a1: self.a1, margin: SECTOR_MARGIN_M }
     }
 
-    /// The enemy front (lateral offsets from the axis, FRONT_PAD_M added each side) as bearings at the enemy's line, kept
+    /// The enemy front (lateral offsets from the axis, `pad` added each side) as bearings at the enemy's line, kept
     /// on the map within SPAN_MAX; without a front, the map. A team spread past SPAN_MAX widens it to take in every ship.
-    fn span(&self, own: &[Vector2], front: Option<(f32, f32)>) -> (f32, f32) {
+    fn span(&self, own: &[Vector2], front: Option<(f32, f32)>, pad: (f32, f32)) -> (f32, f32) {
         let f = self.frame();
         let (lo, hi) = (self.lo, self.hi);
         let a = [lo, hi, Vector2::new(lo.x, hi.y), Vector2::new(hi.x, lo.y)].map(|c| f.ang(c));
         let m0 = a.iter().copied().fold(f32::INFINITY, f32::min).max(-SPAN_MAX * 0.5);
         let m1 = a.iter().copied().fold(f32::NEG_INFINITY, f32::max).min(SPAN_MAX * 0.5);
         let (mut a0, mut a1) = front.map_or((m0, m1), |(u0, u1)| {
-            ((u0 - FRONT_PAD_M).atan2(self.r).max(m0), (u1 + FRONT_PAD_M).atan2(self.r).min(m1))
+            ((u0 - pad.0).atan2(self.r).max(m0), (u1 + pad.1).atan2(self.r).min(m1))
         });
         let b = |p: &Vector2| (f.ang(*p), OWN_PAD_M.atan2(p.distance_to(f.centre)));
         let lo_b = own.iter().map(|p| { let (x, d) = b(p); x - d }).fold(f32::INFINITY, f32::min);
@@ -150,7 +155,8 @@ impl Line {
     }
 
     /// Turns toward the enemy's weighted centre and sets R from both fronts' widths, rate-limited so held stations survive.
-    pub fn aim(&mut self, own: &[Vector2], enemies: &[(Vector2, f32)]) {
+    /// `others`: the other flanks' enemies, whose gaps cap the pads.
+    pub fn aim(&mut self, own: &[Vector2], enemies: &[(Vector2, f32)], w_us: f32, others: &[Vector2]) {
         let wsum: f32 = enemies.iter().map(|e| e.1).sum();
         if own.is_empty() || wsum <= 0.0 {
             return;
@@ -174,18 +180,25 @@ impl Line {
             hi - lo
         };
         let w_them = width(&mut enemies.iter().map(|e| e.0));
-        let w_us = *self.w0.get_or_insert(w_them);
-        self.w = w_them;
+        (self.w, self.w_us) = (w_them, w_us);
         let depth = (self.enemy - mine).dot(self.fwd).max(DEPTH_MIN_M);
         let goal = if w_us > w_them { (w_them * depth / (w_us - w_them)).min(R_MAX) } else { R_MAX };
-        if goal < R_FLOOR_M && self.r < R_FLOOR_M {
+        let cols = R_COLUMNS_DEPTHS * depth;
+        let (r, g) = (self.r.min(cols), goal.min(cols));
+        if std::mem::take(&mut self.fresh) || (goal < R_FLOOR_M && r < R_FLOOR_M) {
             self.r = goal;
-        } else if (goal.max(1.0) / self.r.max(1.0)).ln().abs() >= R_DEADBAND {
-            self.r = goal.clamp(self.r / R_STEP, self.r * R_STEP).min(R_MAX);
+        } else if (g.max(1.0) / r.max(1.0)).ln().abs() >= R_DEADBAND {
+            let step = g.clamp(r / R_STEP, r * R_STEP);
+            self.r = if step >= cols { goal } else { step };
+        } else if g >= cols {
+            self.r = goal;
         }
         let lat = enemies.iter().map(|e| (e.0 - self.enemy).dot(right));
         let front = lat.fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), u| (a.min(u), b.max(u)));
-        (self.a0, self.a1) = self.span(own, Some(front));
+        let gap = |edge: f32, s: f32| others.iter().map(|o| ((*o - self.enemy).dot(right) - edge) * s).filter(|g| *g > 0.0)
+            .fold(2.0 * FRONT_PAD_M, f32::min);
+        let pad = (0.5 * gap(front.0, -1.0), 0.5 * gap(front.1, 1.0));
+        (self.a0, self.a1) = self.span(own, Some(front), pad);
     }
 
     /// Living ships keep their bearing order; a change in who is alive re-deals the sectors in that order.
@@ -202,7 +215,7 @@ impl Line {
         }).collect();
         order.sort_by(|a, b| a.1.total_cmp(&b.1));
         self.ids = order.into_iter().map(|o| o.0).collect();
-        self.dealt += 1;
+        self.dealt = DEALS.fetch_add(1, Ordering::Relaxed);
     }
 
     fn width(&self, n: usize) -> f32 {
@@ -274,11 +287,11 @@ mod tests {
         let mut l = line();
         let own: Vec<Vector2> = (-5..=5).map(|i| Vector2::new(i as f32 * 4000.0, -9000.0)).collect();
         let even: Vec<(Vector2, f32)> = (-5..=5).map(|i| (Vector2::new(i as f32 * 2000.0, 9000.0), 1.0)).collect();
-        l.aim(&own, &even);
+        l.aim(&own, &even, 20000.0, &[]);
         assert_eq!(l.r, R_MAX);
         let clump = [(Vector2::new(6000.0, 8000.0), 1.0), (Vector2::new(7000.0, 9000.0), 1.0)];
         for _ in 0..40 {
-            l.aim(&own, &clump);
+            l.aim(&own, &clump, 20000.0, &[]);
         }
         assert!(l.r < 20000.0);
         assert!(l.a1 - l.a0 <= SPAN_MAX + 1e-4 && l.a1 - l.a0 > 0.5);
@@ -291,7 +304,7 @@ mod tests {
         l.enemy = Vector2::ZERO;
         l.r = 0.0;
         let own = [Vector2::new(-9000.0, -1000.0), Vector2::new(9000.0, 3000.0), Vector2::new(0.0, -9000.0)];
-        let (a0, a1) = l.span(&own, Some((-1000.0, 1000.0)));
+        let (a0, a1) = l.span(&own, Some((-1000.0, 1000.0)), (FRONT_PAD_M, FRONT_PAD_M));
         let f = Column { a0, a1, ..l.frame() };
         assert!(a1 - a0 > SPAN_MAX && own.iter().all(|p| f.contains(*p)));
     }
@@ -301,10 +314,21 @@ mod tests {
         let mut l = line();
         let own: Vec<Vector2> = (-5..=5).map(|i| Vector2::new(i as f32 * 2000.0, -9000.0)).collect();
         let narrow: Vec<(Vector2, f32)> = (-2..=2).map(|i| (Vector2::new(i as f32 * 1000.0, 9000.0), 1.0)).collect();
-        l.w0 = Some(4000.0);
-        l.aim(&own, &narrow);
+        l.aim(&own, &narrow, 4000.0, &[]);
         let f = l.frame();
         let edge = |a: f32| (f.ray(a, l.r) - l.enemy).dot(l.fwd.rotated(-FRAC_PI_2));
         assert!((edge(l.a0) + 10000.0).abs() < 200.0 && (edge(l.a1) - 10000.0).abs() < 200.0);
+        l.aim(&own, &narrow, 4000.0, &[Vector2::new(-6000.0, 9000.0), Vector2::new(1000.0, 3000.0)]);
+        let f = l.frame();
+        let edge = |a: f32| (f.ray(a, l.r) - l.enemy).dot(l.fwd.rotated(-FRAC_PI_2));
+        assert!((edge(l.a0) + 4000.0).abs() < 200.0 && (edge(l.a1) - 10000.0).abs() < 200.0);
+    }
+
+    #[test]
+    fn lone_enemy_with_two_bots_is_surrounded_at_once() {
+        let mut l = line();
+        let own = [Vector2::new(-3000.0, -9000.0), Vector2::new(3000.0, -9000.0)];
+        l.aim(&own, &[(Vector2::new(0.0, 10000.0), 1.0)], 2000.0, &[]);
+        assert!(l.r < 1.0 && l.a1 - l.a0 > 0.9 * PI);
     }
 }

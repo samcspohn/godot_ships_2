@@ -368,8 +368,6 @@ struct TeamHive {
     alive: usize,
     /// Spot contracts this pass: enemy id -> spotter ship id.
     contracts: HashMap<i64, i64>,
-    /// The battle line and each bot's column of it.
-    line: Option<line::Line>,
     /// Enemy id -> our ships firing on it, each with the HP share per second it takes.
     fire_on: HashMap<i64, Vec<(i64, f32)>>,
 }
@@ -1176,7 +1174,7 @@ impl World {
         let mut seats: Vec<Seat> = self.bots.iter().enumerate()
             .filter(|(_, b)| b.team == team)
             .filter_map(|(i, b)| self.snap.get(b.ship_id).filter(|s| s.alive).map(|s| Seat {
-                idx: i, pos: s.p2(), hp: s.hp_frac, apt: b.apt.level, style: b.style, role: b.role, since: b.role_since,
+                idx: i, pos: s.p2(), hp: s.hp_frac, apt: b.apt.level, role: b.role, since: b.role_since,
             }))
             .collect();
         for w in f.assign(&mut seats, now) {
@@ -1311,43 +1309,47 @@ impl World {
         self.teams.get_mut(&team).unwrap().fire_on = fire_on;
     }
 
+    /// One fan per enemy flank, seating the bots that hold it.
     fn seat_line(&mut self, team: i32, now: f64) {
-        let bounds = self.map.as_ref().map(|m| { let m = m.bind(); (Vector2::new(m.min_x, m.min_z), Vector2::new(m.max_x, m.max_z)) });
-        let ships: Vec<(i64, Vector2)> = self.bots.iter().filter(|b| b.team == team)
-            .filter_map(|b| self.snap.get(b.ship_id).filter(|s| s.alive).map(|s| (s.id, s.p2()))).collect();
+        let Some((lo, hi)) = self.map.as_ref().map(|m| { let m = m.bind(); (Vector2::new(m.min_x, m.min_z), Vector2::new(m.max_x, m.max_z)) }) else { return };
+        let ships: Vec<(i64, Vector2, Option<Role>)> = self.bots.iter().filter(|b| b.team == team)
+            .filter_map(|b| self.snap.get(b.ship_id).filter(|s| s.alive).map(|s| (s.id, s.p2(), b.role))).collect();
         let h = self.teams.get_mut(&team).unwrap();
-        if h.line.is_none() {
-            let (Some(own), Some(enemy), Some((lo, hi))) = (h.enemies.own_spawn, h.enemies.enemy_spawn, bounds) else { return };
-            h.line = Some(line::Line::new(own, enemy, lo, hi));
-        }
-        let l = h.line.as_mut().unwrap();
-        l.seat(&ships);
+        let Some(f) = h.flanks.as_mut() else { return };
         if scan_trace() {
             for b in self.bots.iter().filter(|b| b.team == team) {
-                let (Some(p), Some(c)) = (b.plan, l.column(b.ship_id)) else { continue };
-                let (was, now_in) = (b.column.is_some_and(|o| o.contains(p.station)), c.contains(p.station));
-                if !now_in {
+                let (Some(p), Some((c, _))) = (b.plan, f.column(b.ship_id)) else { continue };
+                if !c.contains(p.station) {
                     godot_print!("sect5 t={:.0} {} posture={:?} cover={} kite={} in_own={} own=({:.3},{:.3}) cur=({:.3},{:.3}) st_ang={:.3}", now, b.name, p.posture,
-                        p.cover, p.kite, was, b.column.map_or(0.0, |o| o.a0.to_degrees()), b.column.map_or(0.0, |o| o.a1.to_degrees()),
-                        c.a0.to_degrees(), c.a1.to_degrees(), c.ang(p.station).to_degrees());
+                        p.cover, p.kite, b.column.is_some_and(|o| o.contains(p.station)), b.column.map_or(0.0, |o| o.a0.to_degrees()),
+                        b.column.map_or(0.0, |o| o.a1.to_degrees()), c.a0.to_degrees(), c.a1.to_degrees(), c.ang(p.station).to_degrees());
                 }
             }
         }
-        if now >= l.next && fan_on() {
+        let fronts: Vec<Vec<(Vector2, f32)>> = f.groups.iter()
+            .map(|g| g.ids.iter().filter_map(|id| h.enemies.track(*id)).map(|t| (t.pos(), t.weight())).collect()).collect();
+        let spacing = f.spacing;
+        for (g, grp) in f.groups.iter_mut().enumerate() {
+            let mine: Vec<(i64, Vector2)> = ships.iter().filter(|s| s.2 == Some(Role::Flank(g))).map(|s| (s.0, s.1)).collect();
+            if grp.line.is_none() {
+                if mine.is_empty() || !grp.live() {
+                    continue;
+                }
+                let own = mine.iter().fold(Vector2::ZERO, |a, s| a + s.1) / mine.len() as f32;
+                grp.line = Some(line::Line::new(own, grp.centre, lo, hi));
+            }
+            let l = grp.line.as_mut().unwrap();
+            l.seat(&mine);
+            if now < l.next || !fan_on() || mine.is_empty() || fronts[g].is_empty() {
+                continue;
+            }
             l.next = now + line::UPDATE_S;
-            let enemies: Vec<(Vector2, f32)> = h.enemies.tracks().map(|t| (t.pos(), t.weight())).collect();
-            l.aim(&ships.iter().map(|s| s.1).collect::<Vec<_>>(), &enemies);
+            let others: Vec<Vector2> = fronts.iter().enumerate().filter(|(k, _)| *k != g).flat_map(|(_, e)| e.iter().map(|x| x.0)).collect();
+            let own: Vec<Vector2> = mine.iter().map(|s| s.1).collect();
+            l.aim(&own, &fronts[g], spacing * (mine.len() as f32 - 1.0), &others);
             if scan_trace() {
-                godot_print!("line5 t={:.0} team={} fwd=({:.2},{:.2}) r={:.0} w={:.0}/{:.0} span=({:.1},{:.1}) n={}", now, team, l.fwd.x, l.fwd.y, l.r, l.w, l.w0.unwrap_or(0.0),
-                    l.a0.to_degrees(), l.a1.to_degrees(), l.ids.len());
-                let right = l.fwd.rotated(-std::f32::consts::FRAC_PI_2);
-                let mine = ships.iter().fold(Vector2::ZERO, |a, s| a + s.1) / ships.len().max(1) as f32;
-                let mut lat: Vec<(i32, f32)> = enemies.iter().map(|e| (((e.0 - l.enemy).dot(right) / 100.0).round() as i32 * 100, e.1)).collect();
-                lat.sort_by_key(|e| e.0);
-                godot_print!("fan5 t={:.0} depth={:.0} our_lat=({:.0},{:.0}) enemies={:?}", now, (l.enemy - mine).dot(l.fwd),
-                    ships.iter().map(|s| (s.1 - l.enemy).dot(right)).fold(f32::INFINITY, f32::min),
-                    ships.iter().map(|s| (s.1 - l.enemy).dot(right)).fold(f32::NEG_INFINITY, f32::max),
-                    lat.iter().map(|e| format!("{}@{:.2}", e.0, e.1)).collect::<Vec<_>>());
+                godot_print!("line5 t={:.0} team={} flank={} fwd=({:.2},{:.2}) r={:.0} w={:.0}/{:.0} span=({:.1},{:.1}) n={} enemies={}", now, team, g, l.fwd.x, l.fwd.y,
+                    l.r, l.w, l.w_us, l.a0.to_degrees(), l.a1.to_degrees(), l.ids.len(), fronts[g].len());
             }
         }
     }
@@ -1504,12 +1506,12 @@ impl World {
             p.next += 1;
             let snap = &self.snap;
             let Some(me) = snap.get(self.bots[i].ship_id).filter(|s| s.alive) else { continue };
-            let line = self.teams[&team].line.as_ref().filter(|_| columns_on(team));
+            let col = self.teams[&team].flanks.as_ref().filter(|_| columns_on(team)).and_then(|f| f.column(me.id));
             let b = &mut self.bots[i];
-            if let Some(l) = line.filter(|l| l.dealt != b.grow_dealt) {
-                (b.sector_grow, b.grow_dealt) = (0.0, l.dealt);
+            if let Some((_, dealt)) = col.filter(|c| c.1 != b.grow_dealt) {
+                (b.sector_grow, b.grow_dealt) = (0.0, dealt);
             }
-            let sector = line.and_then(|l| l.column(me.id)).map(|c| line::Column { margin: c.margin + b.sector_grow, ..c });
+            let sector = col.map(|(c, _)| line::Column { margin: c.margin + b.sector_grow, ..c });
             let (column, prefer) = if soft_sector_on() { (sector.map(|c| c.widened(SOFT_SECTOR_WIDEN)), sector) } else { (sector, None) };
             self.bots[i].column = column;
             let holds = self.holds(i, team, me);
@@ -3354,8 +3356,8 @@ impl BotWorld {
             roles.push(&e.to_variant());
         }
         d.set("roles", &roles);
-        if let Some(l) = &h.line {
-            let mut cols = VarArray::new();
+        let mut cols = VarArray::new();
+        for l in h.flanks.iter().flat_map(|f| f.groups.iter()).filter_map(|g| g.line.as_ref()) {
             for id in &l.ids {
                 let grow = self.w.bots.iter().find(|o| o.ship_id == *id).map_or(0.0, |o| o.sector_grow);
                 let Some(c) = l.column(*id).map(|c| line::Column { margin: c.margin + grow, ..c }) else { continue };
@@ -3369,8 +3371,8 @@ impl BotWorld {
                 e.set("outline", &lines);
                 cols.push(&e.to_variant());
             }
-            d.set("columns", &cols);
         }
+        d.set("columns", &cols);
         d.set("view_delay", delay);
         d
     }
