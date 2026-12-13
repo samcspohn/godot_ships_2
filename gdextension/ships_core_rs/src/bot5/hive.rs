@@ -229,6 +229,8 @@ pub struct Member<'a> {
     pub smoke_run: bool,
     /// Offensive smoke: hold in the cloud at this point, fighting this target.
     pub smoke_fight: Option<(Vector2, i64)>,
+    /// A ram leg runs for our cover plan and has not settled on the rock: hold the plan through going dark.
+    pub ram_commit: bool,
 }
 
 /// The fire on one bot, v4's threat: 1 - exp(-horizon / time to die).
@@ -314,7 +316,9 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         }
         Posture::Disengage
     } else if m.plan.is_some_and(|p| p.posture == Posture::Disengage) {
-        if !me.seen || m.dueling {
+        if m.ram_commit && m.plan.is_some_and(|p| p.cover) {
+            Posture::Disengage
+        } else if !me.seen || m.dueling {
             assign.dis_left = now;
             Posture::Engage
         } else if d.threat > REENGAGE_THREAT {
@@ -513,7 +517,9 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         let arrived = p.posture == Posture::Engage && !rescan && p.station.distance_to(my) < p.hold_radius;
         let moved = p.posture == Posture::Engage && p.anchor.distance_to(anchor) >= ANCHOR_MOVE_M;
         let recheck = moved || p.cover && p.posture == Posture::Disengage;
+        let committed = m.ram_commit && p.cover;
         let fail = if p.posture != posture { Some("posture") }
+            else if committed { None }
             else if p.hunt { Some("hunt_found") }
             else if blocked { Some("blocked") }
             else if p.posture == Posture::Engage && m.column.is_some_and(|c| !c.contains(p.station)) { Some("column") }
@@ -530,8 +536,8 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         }
         let again = fine && !rescan && (now >= p.hold_until || arrived) && posture == Posture::Engage
             && still_good(&p, scan);
-        if fine && ((now < p.hold_until && !arrived) || again) {
-            assign.source = (p.posture == Posture::Engage).then_some(if p.cover { "src_held_cover" } else { "src_held" });
+        if fine && (committed || (now < p.hold_until && !arrived) || again) {
+            assign.source = if committed { Some("src_ram_hold") } else { (p.posture == Posture::Engage).then_some(if p.cover { "src_held_cover" } else { "src_held" }) };
             let mut p = p;
             if again {
                 p.hold_until = now + HOLD_S;

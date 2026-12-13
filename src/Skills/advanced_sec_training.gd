@@ -21,7 +21,7 @@ func _init():
 		# {"stat": "Secondary Spread (static)",   "value": "-10%",                                      "positive": true},
 		# {"stat": "Secondary Range (static)",    "value": "+5%",                                      "positive": true},
 		{"stat": "Secondary Reload (static)",   "value": fmt_mult_pct(RELOAD_MOD),                   "positive": true},
-		{"stat": "Secondary Grouping (max)",    "value": "+%.0f%%" % (max_grouping_bonus * 100),       "positive": true},
+		{"stat": "Secondary Grouping (max)",    "value": "+%.1f" % (max_grouping_bonus),       "positive": true},
 		{"stat": "Secondary Spread (max buildup)", "value": "-%.1f" % (max_spread_bonus),     "positive": true},
 		{"stat": "Buildup Time",                "value": "%.0f s" % accuracy_buildup_time},
 		{"stat": "Time Before Decay",           "value": "%.0f s" % accuracy_decay_time},

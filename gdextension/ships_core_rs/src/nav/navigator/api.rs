@@ -4,6 +4,8 @@ use super::{ShipNavigator, PERF_SPIKE_PHASE_COUNT, TORPEDO_VIRTUAL_CALIBER};
 use crate::nav::threat::ThreatRegistry;
 use crate::nav::types::{clamp_f, throttle_to_speed_fraction, DynamicObstacle};
 
+const BOUNCE_QUIET_S: f32 = 3.0;
+
 impl ShipNavigator {
     /// set_threat_circles from Rust.
     pub(crate) fn set_threat_circles_impl(&mut self, circles: &[(Vector2, f32, f32)]) {
@@ -619,6 +621,11 @@ impl ShipNavigator {
 
     pub(crate) fn set_perf_tracking_enabled_impl(&mut self, enabled: bool) {
         self.perf_tracking_enabled = enabled;
+    }
+
+    /// Grounding inside this is the Bounce plan's touch, not an emergency.
+    pub(crate) fn bouncing(&self) -> bool {
+        self.steer_clock - self.bounce_at < BOUNCE_QUIET_S
     }
 
     // --- Derived scalars ---

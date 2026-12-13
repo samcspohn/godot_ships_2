@@ -30,8 +30,6 @@
 [ext_resource type="Script" uid="uid://kgwonrqfsvxk" path="res://src/Fire/resistance_params.gd" id="22_s8ahg"]
 [ext_resource type="Resource" uid="uid://c38psq1gkcxld" path="res://src/Flood/default_flood.tres" id="23_yp5k5"]
 [ext_resource type="Script" uid="uid://dkqfpprasyxmh" path="res://src/weapon/fire_arc.gd" id="26_uxi1d"]
-[ext_resource type="Script" uid="uid://c85tkqlgxtug4" path="res://src/ship/wake.gd" id="28_ogfke"]
-[ext_resource type="Resource" uid="uid://cypes1be6ipnd" path="res://assets/particles/templates/torpedo_wake_template.tres" id="29_uxi1d"]
 [ext_resource type="Script" uid="uid://cqvqu5qahwwrs" path="res://addons/Godot-Unified-Particle-System/particles/particle_emitter.gd" id="30_1brck"]
 [ext_resource type="Resource" uid="uid://y0b3hgvb71lx" path="res://assets/particles/templates/funnel_exhaust_smoke_template.tres" id="31_vafbj"]
 [ext_resource type="PackedScene" uid="uid://b1v7uh5a6feq1" path="res://assets/turrets/IJN_610mm_5t.tscn" id="34_vafbj"]
@@ -52,8 +50,8 @@ metadata/_custom_type_script = "uid://bmckcfm6ohb58"
 [sub_resource type="Resource" id="Resource_disp_eirte"]
 script = ExtResource("disp_script")
 sigma = 2.2
-h_disp = 125.365
-v_disp = 28.567
+h_disp = 130.0
+v_disp = 40.0
 metadata/_custom_type_script = "uid://bt4mqhp2dxlvn"
 
 [sub_resource type="Resource" id="Resource_e8hl0"]
@@ -61,7 +59,7 @@ script = ExtResource("5_rk6eg")
 speed = 875.0
 drag = 4e-05
 damage = 4100.0
-size = 1.35
+size = 1.8
 caliber = 150.0
 mass = 45.3
 auto_bounce = 1.396
@@ -74,7 +72,7 @@ script = ExtResource("5_rk6eg")
 speed = 875.0
 drag = 4e-05
 damage = 1700.0
-size = 1.35
+size = 1.8
 caliber = 150.0
 mass = 45.3
 fire_buildup = 12.0
@@ -110,7 +108,7 @@ script = ExtResource("5_rk6eg")
 speed = 950.0
 drag = 7.999999999999999e-05
 damage = 1100.0
-size = 0.9
+size = 1.2
 caliber = 88.0
 mass = 10.2
 overmatch = 6
@@ -122,7 +120,7 @@ script = ExtResource("5_rk6eg")
 speed = 950.0
 drag = 8.499999999999995e-05
 damage = 950.0
-size = 0.9
+size = 1.2
 caliber = 88.0
 mass = 9.0
 fire_buildup = 5.0
@@ -305,47 +303,47 @@ transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 25.440266)
 [node name="Flood4" parent="Modules/FloodManager" index="3" unique_id=437283516]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 59.767902)
 
-[node name="Barbette" parent="armor" parent_id_path=PackedInt32Array(2128417062) index="0" unique_id=352883190]
+[node name="Barbette" parent="armor" parent_id_path=PackedInt32Array(496955292) index="0" unique_id=389558730]
 layers = 0
 
-[node name="Barbette_001" parent="armor" parent_id_path=PackedInt32Array(2128417062) index="1" unique_id=91483808]
+[node name="Barbette_001" parent="armor" parent_id_path=PackedInt32Array(496955292) index="1" unique_id=1911828770]
 layers = 0
 
-[node name="Barbette_002" parent="armor" parent_id_path=PackedInt32Array(2128417062) index="2" unique_id=1683438383]
+[node name="Barbette_002" parent="armor" parent_id_path=PackedInt32Array(496955292) index="2" unique_id=1486963703]
 layers = 0
 
-[node name="Barbette_003" parent="armor" parent_id_path=PackedInt32Array(2128417062) index="3" unique_id=1620697486]
+[node name="Barbette_003" parent="armor" parent_id_path=PackedInt32Array(496955292) index="3" unique_id=1809403626]
 layers = 0
 
-[node name="Hull_Bow" parent="armor" parent_id_path=PackedInt32Array(2128417062) index="4" unique_id=1131357693]
+[node name="Hull_Bow" parent="armor" parent_id_path=PackedInt32Array(496955292) index="4" unique_id=140186348]
 layers = 0
 
-[node name="Hull_Casemate" parent="armor" parent_id_path=PackedInt32Array(2128417062) index="5" unique_id=909803038]
+[node name="Hull_Casemate" parent="armor" parent_id_path=PackedInt32Array(496955292) index="5" unique_id=1275922603]
 layers = 0
 
-[node name="Hull_Stern" parent="armor" parent_id_path=PackedInt32Array(2128417062) index="6" unique_id=141835330]
+[node name="Hull_Stern" parent="armor" parent_id_path=PackedInt32Array(496955292) index="6" unique_id=1636013309]
 layers = 0
 
-[node name="Superstructure" parent="armor" parent_id_path=PackedInt32Array(2128417062) index="7" unique_id=1937364803]
+[node name="Superstructure" parent="armor" parent_id_path=PackedInt32Array(496955292) index="7" unique_id=1278693116]
 layers = 0
 
-[node name="GER_105mm_2b" parent="TurretMount_GER_105mm_2b" parent_id_path=PackedInt32Array(1737725011) index="0" unique_id=225269922 instance=ExtResource("6_8hv6v")]
+[node name="GER_105mm_2b" parent="TurretMount_GER_105mm_2b" parent_id_path=PackedInt32Array(938663039) index="0" unique_id=225269922 instance=ExtResource("6_8hv6v")]
 slew_limits_enabled = false
 fire_arcs = Array[ExtResource("26_uxi1d")]([SubResource("Resource_1brck")])
 glb_path = "res://assets/turrets/glb/GER_105mm_2b.glb"
 
-[node name="GER_150mm_2b" parent="TurretMount_GER_150mm_2b" parent_id_path=PackedInt32Array(535443336) index="0" unique_id=1214765959 instance=ExtResource("8_klw4b")]
+[node name="GER_150mm_2b" parent="TurretMount_GER_150mm_2b" parent_id_path=PackedInt32Array(1233197008) index="0" unique_id=1214765959 instance=ExtResource("8_klw4b")]
 slew_min_angle = 3.7524578917878086
 slew_max_angle = 2.530727415391778
 glb_path = "res://assets/turrets/glb/GER_150mm_2b.glb"
 
-[node name="GER_150mm_2b_001" parent="TurretMount_GER_150mm_2b_001" parent_id_path=PackedInt32Array(1750964277) index="0" unique_id=378765201 instance=ExtResource("8_klw4b")]
+[node name="GER_150mm_2b_001" parent="TurretMount_GER_150mm_2b_001" parent_id_path=PackedInt32Array(1931737927) index="0" unique_id=378765201 instance=ExtResource("8_klw4b")]
 _sound = ExtResource("9_3xcad")
 pitch = 1.2
 slew_min_angle = 0.5235987755982988
 slew_max_angle = 5.759586531581287
 
-[node name="GER_150mm_2b_002" parent="TurretMount_GER_150mm_2b_002" parent_id_path=PackedInt32Array(1965888517) index="0" unique_id=498045072 instance=ExtResource("8_klw4b")]
+[node name="GER_150mm_2b_002" parent="TurretMount_GER_150mm_2b_002" parent_id_path=PackedInt32Array(260312213) index="0" unique_id=498045072 instance=ExtResource("8_klw4b")]
 _sound = ExtResource("9_3xcad")
 pitch = 1.2
 slew_min_angle = 0.5235987755982988
@@ -354,47 +352,31 @@ slew_max_angle = 5.759586531581287
 [node name="HullPhysicsCollision" type="CollisionShape3D" parent="." index="15" unique_id=107790398]
 shape = SubResource("ConvexPolygonShape3D_cdljw")
 
-[node name="TrailEmitter2" type="Node3D" parent="." index="16" unique_id=1535173687]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.1, -68.33377)
-visible = false
-script = ExtResource("28_ogfke")
-template = ExtResource("29_uxi1d")
-size_multiplier = 6.0
-speed_scale = 0.3
-auto_start = true
-
-[node name="TrailEmitter3" type="Node3D" parent="." index="17" unique_id=1442747394]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.1, 68.59323)
-visible = false
-script = ExtResource("28_ogfke")
-template = ExtResource("29_uxi1d")
-size_multiplier = 6.0
-speed_scale = 0.3
-auto_start = true
-
-[node name="TrailEmitter4" type="Node3D" parent="." index="18" unique_id=895898044]
+[node name="TrailEmitter4" type="Node3D" parent="." index="16" unique_id=895898044]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 16.09798, -11.056667)
 script = ExtResource("30_1brck")
 template = ExtResource("31_vafbj")
 emit_rate = 0.35
 size_multiplier = 5.0
+speed_scale = 0.6
 auto_start = true
 
-[node name="TrailEmitter5" type="Node3D" parent="." index="19" unique_id=1886161888]
+[node name="TrailEmitter5" type="Node3D" parent="." index="17" unique_id=1886161888]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 15.052383, 19.0136)
 script = ExtResource("30_1brck")
 template = ExtResource("31_vafbj")
 emit_rate = 0.35
 size_multiplier = 5.0
+speed_scale = 0.6
 auto_start = true
 
-[node name="TorpedoLauncher" type="Node3D" parent="." index="20" unique_id=2060858964]
+[node name="TorpedoLauncher" type="Node3D" parent="." index="18" unique_id=2060858964]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 6.956932, 10.381699)
 
 [node name="IJN_610mm_5t" parent="TorpedoLauncher" index="0" unique_id=975967712 instance=ExtResource("34_vafbj")]
 fire_arcs = Array[ExtResource("26_uxi1d")]([SubResource("Resource_o4knw"), SubResource("Resource_omjqf")])
 
-[node name="TorpedoLauncher2" type="Node3D" parent="." index="21" unique_id=1684074672]
+[node name="TorpedoLauncher2" type="Node3D" parent="." index="19" unique_id=1684074672]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 6.956932, -1.6863167)
 
 [node name="IJN_610mm_5t" parent="TorpedoLauncher2" index="0" unique_id=1278087551 instance=ExtResource("34_vafbj")]

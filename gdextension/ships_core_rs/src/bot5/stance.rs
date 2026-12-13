@@ -245,8 +245,11 @@ pub struct Shooter<'a> {
     /// Not seen: a believed position.
     pub dark: bool,
     pub at: Vector2,
+    pub vel: Vector2,
     pub on: bool,
     pub alpha: Box<dyn Fn(f32, f32) -> f32 + 'a>,
+    /// `alpha` unweighted by the share of its aim we draw, per salvo.
+    pub raw: Box<dyn Fn(f32, f32) -> f32 + 'a>,
     /// `alpha` against our section pools for a share of its barrels: damage, and HP drawn from each pool. `first`: its
     /// next salvo, the shell already loaded; later ones its best shell.
     pub salvo: Option<Box<dyn Fn(f32, f32, &[f32; 4], f32, bool) -> (f32, [f32; 4]) + 'a>>,
@@ -534,7 +537,8 @@ mod tests {
     }
 
     fn gun<'a>(at: Vector2, next: f32) -> Shooter<'a> {
-        Shooter { id: 0, hdg: 0.0, dark: false, at, on: true, alpha: Box::new(|_, a| 1000.0 + 9000.0 * a.to_radians().sin()), salvo: None, sec: Box::new(|_| 0.0),
+        Shooter { id: 0, hdg: 0.0, dark: false, at, vel: Vector2::ZERO, on: true, alpha: Box::new(|_, a| 1000.0 + 9000.0 * a.to_radians().sin()),
+            raw: Box::new(|_, _| 0.0), salvo: None, sec: Box::new(|_| 0.0),
             lands: Box::new(|_| true), next, reload: 30.0, torp: None }
     }
 

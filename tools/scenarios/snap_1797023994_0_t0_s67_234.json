@@ -1,0 +1,894 @@
+{
+ "scenario": {
+  "duration_s": 1046.0,
+  "elapsed_s": 154.0,
+  "expect": "From 1797023994_0_t0_s67.replay at 2:34: the recorded match was won by team 0.",
+  "log_dt": 5.0,
+  "source": {
+   "at_s": 154.0,
+   "duration_s": 1205.0,
+   "final": {
+    "alive": [
+     5,
+     1
+    ],
+    "hp": [
+     168677.0,
+     15712.0
+    ],
+    "points": [
+     720,
+     385
+    ]
+   },
+   "replay": "1797023994_0_t0_s67.replay",
+   "winning_team": 0
+  },
+  "sunk": [],
+  "trace": []
+ },
+ "team": {
+  "p00": {
+   "aptitude": 1,
+   "heading_deg": 24.8,
+   "hp": 97200.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 0.0,
+    "pos": [
+     12896.3,
+     -7238.1
+    ],
+    "rot": -2.709,
+    "vel": [
+     14.11,
+     32.32
+    ]
+   },
+   "player_id": "p00",
+   "pos": [
+    12896.3,
+    -7238.1
+   ],
+   "reload": [
+    0.845,
+    0.843,
+    0.835
+   ],
+   "ship": "res://assets/Ships/Yamato/Yamato.tscn",
+   "speed": 35.26,
+   "team": "0",
+   "throttle": 4
+  },
+  "p01": {
+   "aptitude": 1,
+   "heading_deg": -67.6,
+   "hp": 96300.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 3.8,
+    "pos": [
+     -2515.0,
+     -8332.0
+    ],
+    "rot": 1.705,
+    "vel": [
+     -27.07,
+     -3.17
+    ]
+   },
+   "player_id": "p01",
+   "pos": [
+    -2628.3,
+    -8331.2
+   ],
+   "reload": [
+    0.815,
+    0.81,
+    0.807,
+    0.799
+   ],
+   "ship": "res://assets/Ships/Montana/Montana.tscn",
+   "speed": 25.46,
+   "team": "0",
+   "throttle": 4
+  },
+  "p02": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 66.7,
+     "slot": 2,
+     "used": 1
+    }
+   ],
+   "heading_deg": 35.5,
+   "hp": 99587.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 0.0,
+    "pos": [
+     4673.5,
+     -6037.5
+    ],
+    "rot": -2.522,
+    "vel": [
+     1.12,
+     1.96
+    ]
+   },
+   "player_id": "p02",
+   "pos": [
+    4673.5,
+    -6037.5
+   ],
+   "reload": [
+    0.677,
+    0.674,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/H42/H42.tscn",
+   "speed": 2.24,
+   "team": "0",
+   "throttle": -1
+  },
+  "p03": {
+   "aptitude": 1,
+   "heading_deg": -36.7,
+   "hp": 92670.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 26.8,
+    "pos": [
+     -8670.0,
+     -9131.0
+    ],
+    "rot": 1.155,
+    "vel": [
+     -26.7,
+     -15.95
+    ]
+   },
+   "player_id": "p03",
+   "pos": [
+    -9413.6,
+    -9019.3
+   ],
+   "reload": [
+    0.908,
+    0.903,
+    0.9
+   ],
+   "ship": "res://assets/Ships/Yamato/Yamato.tscn",
+   "speed": 33.4,
+   "team": "0",
+   "throttle": 4
+  },
+  "p04": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 30.5,
+     "slot": 2,
+     "used": 1
+    },
+    {
+     "last_s": 30.5,
+     "slot": 3,
+     "used": 1
+    }
+   ],
+   "heading_deg": -163.8,
+   "hp": 43433.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 14.2,
+    "pos": [
+     1625.0,
+     -5461.0
+    ],
+    "rot": 1.157,
+    "vel": [
+     -36.53,
+     -1.74
+    ]
+   },
+   "player_id": "p04",
+   "pos": [
+    1347.7,
+    -5623.3
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "speed": 12.89,
+   "team": "0",
+   "throttle": 4
+  },
+  "p05": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 25.2,
+     "slot": 2,
+     "used": 1
+    },
+    {
+     "last_s": 25.2,
+     "slot": 3,
+     "used": 1
+    }
+   ],
+   "heading_deg": -91.0,
+   "hp": 45267.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 0.0,
+    "pos": [
+     -6786.1,
+     -5690.2
+    ],
+    "rot": 1.553,
+    "vel": [
+     -22.53,
+     5.01
+    ]
+   },
+   "player_id": "p05",
+   "pos": [
+    -6786.1,
+    -5690.2
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "speed": 22.44,
+   "team": "0",
+   "throttle": 4
+  },
+  "p06": {
+   "aptitude": 1,
+   "heading_deg": -106.2,
+   "hp": 48100.0,
+   "identified": false,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 3.8,
+    "pos": [
+     -12070.0,
+     -5793.0
+    ],
+    "rot": 1.458,
+    "vel": [
+     -34.88,
+     8.36
+    ]
+   },
+   "player_id": "p06",
+   "pos": [
+    -12268.7,
+    -5799.9
+   ],
+   "reload": [
+    0.875,
+    0.859,
+    0.811
+   ],
+   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "speed": 28.89,
+   "team": "0",
+   "throttle": 2
+  },
+  "p07": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 30.8,
+     "slot": 2,
+     "used": 1
+    }
+   ],
+   "heading_deg": 137.7,
+   "hp": 22228.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 10.3,
+    "pos": [
+     10509.0,
+     -4992.0
+    ],
+    "rot": -1.707,
+    "vel": [
+     33.3,
+     17.01
+    ]
+   },
+   "player_id": "p07",
+   "pos": [
+    10876.1,
+    -5004.3
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "speed": 33.03,
+   "team": "0",
+   "throttle": 2
+  },
+  "p08": {
+   "aptitude": 1,
+   "heading_deg": 61.7,
+   "hp": 15100.0,
+   "identified": false,
+   "is_bot": true,
+   "player_id": "p08",
+   "pos": [
+    9643.2,
+    -4017.5
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "speed": 54.49,
+   "team": "0",
+   "throttle": 2,
+   "torp_last_s": {
+    "0": 6.3,
+    "1": 6.0,
+    "2": 5.6
+   }
+  },
+  "p09": {
+   "aptitude": 1,
+   "heading_deg": -111.0,
+   "hp": 15100.0,
+   "identified": false,
+   "is_bot": true,
+   "player_id": "p09",
+   "pos": [
+    -6891.5,
+    -2707.1
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "speed": 40.05,
+   "team": "0",
+   "throttle": 4,
+   "torp_last_s": {
+    "0": 47.0,
+    "1": 31.4,
+    "2": 31.0
+   }
+  },
+  "p10": {
+   "aptitude": 1,
+   "heading_deg": -73.0,
+   "hp": 25000.0,
+   "identified": false,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 9.8,
+    "pos": [
+     -12284.0,
+     -5132.0
+    ],
+    "rot": 1.304,
+    "vel": [
+     14.8,
+     5.17
+    ]
+   },
+   "player_id": "p10",
+   "pos": [
+    -12107.5,
+    -5115.8
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "speed": -18.59,
+   "team": "0",
+   "throttle": -1
+  },
+  "p11": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 24.8,
+     "slot": 2,
+     "used": 1
+    }
+   ],
+   "heading_deg": -153.7,
+   "hp": 25000.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 0.0,
+    "pos": [
+     -2074.9,
+     -6469.9
+    ],
+    "rot": 0.459,
+    "vel": [
+     -26.41,
+     -23.64
+    ]
+   },
+   "player_id": "p11",
+   "pos": [
+    -2074.9,
+    -6469.9
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "speed": 32.89,
+   "team": "0",
+   "throttle": 4
+  },
+  "p12": {
+   "aptitude": 1,
+   "heading_deg": 110.4,
+   "hp": 97200.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 0.0,
+    "pos": [
+     -6550.4,
+     8070.9
+    ],
+    "rot": -1.214,
+    "vel": [
+     33.16,
+     -12.48
+    ]
+   },
+   "player_id": "p12",
+   "pos": [
+    -6550.4,
+    8070.9
+   ],
+   "reload": [
+    0.48,
+    0.475,
+    0.485
+   ],
+   "ship": "res://assets/Ships/Yamato/Yamato.tscn",
+   "speed": 35.43,
+   "team": "1",
+   "throttle": 4
+  },
+  "p13": {
+   "aptitude": 1,
+   "heading_deg": 131.9,
+   "hp": 96300.0,
+   "identified": false,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 2.9,
+    "pos": [
+     193.0,
+     7122.0
+    ],
+    "rot": -0.84,
+    "vel": [
+     14.13,
+     -14.19
+    ]
+   },
+   "player_id": "p13",
+   "pos": [
+    235.9,
+    7080.9
+   ],
+   "reload": [
+    0.098,
+    0.095,
+    0.098,
+    0.098
+   ],
+   "ship": "res://assets/Ships/Montana/Montana.tscn",
+   "speed": 20.35,
+   "team": "1",
+   "throttle": 3
+  },
+  "p14": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 59.0,
+     "slot": 2,
+     "used": 1
+    },
+    {
+     "last_s": 13.8,
+     "slot": 0,
+     "used": 1
+    }
+   ],
+   "heading_deg": -177.2,
+   "hp": 98689.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 59.0,
+    "pos": [
+     -5253.0,
+     7690.0
+    ],
+    "rot": 0.36,
+    "vel": [
+     -14.0,
+     -37.46
+    ]
+   },
+   "player_id": "p14",
+   "pos": [
+    -5902.4,
+    5763.4
+   ],
+   "reload": [
+    0.498,
+    0.491,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/H42/H42.tscn",
+   "speed": 36.42,
+   "team": "1",
+   "throttle": 4
+  },
+  "p15": {
+   "aptitude": 1,
+   "heading_deg": 157.0,
+   "hp": 97200.0,
+   "identified": false,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 5.0,
+    "pos": [
+     6486.0,
+     8638.0
+    ],
+    "rot": -0.401,
+    "vel": [
+     4.72,
+     -11.25
+    ]
+   },
+   "player_id": "p15",
+   "pos": [
+    6513.7,
+    8573.5
+   ],
+   "reload": [
+    0.166,
+    0.164,
+    1.0
+   ],
+   "ship": "res://assets/Ships/Yamato/Yamato.tscn",
+   "speed": 15.7,
+   "team": "1",
+   "throttle": 2
+  },
+  "p16": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 26.7,
+     "slot": 3,
+     "used": 1
+    }
+   ],
+   "heading_deg": -155.0,
+   "hp": 48100.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 0.0,
+    "pos": [
+     -2381.2,
+     3802.4
+    ],
+    "rot": 0.436,
+    "vel": [
+     -18.91,
+     -36.69
+    ]
+   },
+   "player_id": "p16",
+   "pos": [
+    -2381.2,
+    3802.4
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "speed": 41.24,
+   "team": "1",
+   "throttle": 4
+  },
+  "p17": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 4.0,
+     "slot": 3,
+     "used": 1
+    }
+   ],
+   "heading_deg": 164.4,
+   "hp": 48100.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 0.0,
+    "pos": [
+     2154.8,
+     4169.0
+    ],
+    "rot": -0.272,
+    "vel": [
+     13.81,
+     -29.26
+    ]
+   },
+   "player_id": "p17",
+   "pos": [
+    2154.8,
+    4169.0
+   ],
+   "reload": [
+    0.896,
+    0.831,
+    1.0
+   ],
+   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "speed": 31.89,
+   "team": "1",
+   "throttle": 4
+  },
+  "p18": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 9.8,
+     "slot": 3,
+     "used": 1
+    }
+   ],
+   "heading_deg": 75.6,
+   "hp": 48100.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 0.0,
+    "pos": [
+     9514.5,
+     4297.5
+    ],
+    "rot": -1.821,
+    "vel": [
+     30.07,
+     0.4
+    ]
+   },
+   "player_id": "p18",
+   "pos": [
+    9514.5,
+    4297.5
+   ],
+   "reload": [
+    1.0,
+    0.972,
+    0.937
+   ],
+   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "speed": 29.23,
+   "team": "1",
+   "throttle": 1
+  },
+  "p19": {
+   "aptitude": 1,
+   "heading_deg": -71.5,
+   "hp": 31000.0,
+   "identified": false,
+   "is_bot": true,
+   "player_id": "p19",
+   "pos": [
+    -9322.7,
+    4299.5
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "speed": 35.02,
+   "team": "1",
+   "throttle": 4
+  },
+  "p20": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 6.1,
+     "slot": 1,
+     "used": 1
+    }
+   ],
+   "heading_deg": 84.8,
+   "hp": 13642.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 3.9,
+    "pos": [
+     -6656.0,
+     2194.0
+    ],
+    "rot": -1.025,
+    "vel": [
+     25.34,
+     -35.75
+    ]
+   },
+   "player_id": "p20",
+   "pos": [
+    -6519.4,
+    2097.3
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "speed": 39.94,
+   "team": "1",
+   "throttle": 4,
+   "torp_last_s": {
+    "0": 19.7,
+    "1": 19.3,
+    "2": 18.8
+   }
+  },
+  "p21": {
+   "aptitude": 1,
+   "heading_deg": 169.3,
+   "hp": 15100.0,
+   "identified": false,
+   "is_bot": true,
+   "player_id": "p21",
+   "pos": [
+    4703.7,
+    1909.7
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "speed": 56.16,
+   "team": "1",
+   "throttle": 2,
+   "torp_last_s": {
+    "0": 36.1,
+    "1": 36.0,
+    "2": 35.9
+   }
+  },
+  "p22": {
+   "aptitude": 1,
+   "heading_deg": -22.7,
+   "hp": 23200.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 0.0,
+    "pos": [
+     9239.6,
+     3743.6
+    ],
+    "rot": 2.745,
+    "vel": [
+     -20.14,
+     35.35
+    ]
+   },
+   "player_id": "p22",
+   "pos": [
+    9239.6,
+    3743.6
+   ],
+   "reload": [
+    0.682,
+    0.682,
+    0.682
+   ],
+   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "speed": 40.39,
+   "team": "1",
+   "throttle": -1
+  },
+  "p23": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 32.5,
+     "slot": 2,
+     "used": 1
+    }
+   ],
+   "heading_deg": -157.9,
+   "hp": 18203.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 0.8,
+    "pos": [
+     -1108.0,
+     3098.0
+    ],
+    "rot": 0.519,
+    "vel": [
+     -25.45,
+     -26.29
+    ]
+   },
+   "player_id": "p23",
+   "pos": [
+    -1128.8,
+    3074.6
+   ],
+   "reload": [
+    0.202,
+    0.185,
+    0.168
+   ],
+   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "speed": 36.4,
+   "team": "1",
+   "throttle": 4
+  }
+ }
+}

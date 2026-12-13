@@ -120,10 +120,10 @@ pub struct Ctx<'a> {
     pub tube_traverse: f32,
     pub tube_ready: Vec<f32>,
     pub shooters: &'a [Shooter<'a>],
-    /// The target's mains on us, unweighted, HP per salvo at (range, degrees off our bow).
-    pub t_raw: Option<&'a dyn Fn(f32, f32) -> f32>,
-    pub t_next: f32,
-    pub t_reload: f32,
+    /// Some enemy sees a point: only there do shooters' mains land.
+    pub seen: &'a dyn Fn(Vector2) -> bool,
+    /// Bystanders may make a track lethal, not only the target.
+    pub all_lethal: bool,
     /// stance_sec jobs: ours on the target first (mode 1), then each enemy's on us (mode 0).
     pub sec_jobs: Vec<f64>,
     pub n_out_jobs: usize,
@@ -303,7 +303,6 @@ fn guns_on(prof: &[f32], off: f32) -> f32 {
     prof[i] * (1.0 - f) + prof[(i + 1).min(prof.len() - 1)] * f
 }
 
-/// Per step, and the secondaries' share of the sum.
 /// Damage taken turning our bow away from the target until the turn is done, under the target's worst reply.
 /// None while a secondary table is unanswered.
 pub fn uturn_taken(c: &Ctx, cache: &mut SecCache, pm: &ProjectileManager) -> Option<f32> {
@@ -311,15 +310,25 @@ pub fn uturn_taken(c: &Ctx, cache: &mut SecCache, pm: &ProjectileManager) -> Opt
     let o = Opt { name: "u-turn", h: away, throttle: 1.0, then: None, after_s: 0.0, track: None };
     let track = sail(c, &o, WINDOW_S, false, &[])?;
     let done = track.iter().position(|q| wrap(q.hdg - away).abs() <= UTURN_DONE).map_or(track.len(), |k| k + 1);
+    worst_taken(c, &track, done, cache, pm)
+}
+
+/// Damage taken over the window holding the stance's heading and gear, under the target's worst reply.
+pub fn lie_taken(c: &Ctx, lie: (f32, f32), cache: &mut SecCache, pm: &ProjectileManager) -> Option<f32> {
+    let track = sail(c, &Opt { name: "lie", h: lie.0, throttle: lie.1, then: None, after_s: 0.0, track: None }, WINDOW_S, false, &[])?;
+    worst_taken(c, &track, track.len(), cache, pm)
+}
+
+fn worst_taken(c: &Ctx, track: &[Pt], steps: usize, cache: &mut SecCache, pm: &ProjectileManager) -> Option<f32> {
     let mut worst = 0.0f32;
     for (_, off) in replies(c) {
-        let foe = foe_sail(c, off, &track);
+        let foe = foe_sail(c, off, track);
         let mut missing = false;
-        let (v, _) = taken(c, &track, &foe, cache, pm, &mut missing);
+        let (v, _) = taken(c, track, &foe, cache, pm, &mut missing);
         if missing {
             return None;
         }
-        worst = worst.max(v.iter().take(done).sum());
+        worst = worst.max(v.iter().take(steps).sum());
     }
     Some(worst)
 }
@@ -343,8 +352,8 @@ fn taken(c: &Ctx, track: &[Pt], foe: &[Pt], cache: &mut SecCache, pm: &Projectil
     let mut pools = c.my_pools;
     for (s, g) in salvos {
         let q = track[at(s)];
-        let (gp, gh) = if g.id == c.t.id { (foe[at(s)].pos, foe[at(s)].hdg) } else { (g.at, g.hdg) };
-        if !(g.lands)(q.pos) {
+        let (gp, gh) = if g.id == c.t.id { (foe[at(s)].pos, foe[at(s)].hdg) } else { (g.at + g.vel * s, g.hdg) };
+        if !(g.lands)(q.pos) || !(c.seen)(q.pos) {
             continue;
         }
         let w = if g.dark { dark_w } else { 1.0 } * (1.0 - AT_SPEED * q.speed.max(0.0) / vmax);
@@ -381,22 +390,22 @@ fn taken(c: &Ctx, track: &[Pt], foe: &[Pt], cache: &mut SecCache, pm: &Projectil
 }
 
 fn lethal(c: &Ctx, track: &[Pt]) -> bool {
-    let Some(raw) = c.t_raw else { return false };
-    if c.t_reload <= 0.0 {
-        return false;
-    }
-    let tp = targets(c, track.len());
-    let mut s = c.t_next.max(0.0);
-    while s < track.len() as f32 * DT {
-        let k = ((s / DT) as usize).min(track.len() - 1);
-        let q = track[k];
-        let a = wrap(bearing(q.pos, tp[k]) - q.hdg).abs().to_degrees();
-        if raw(q.pos.distance_to(tp[k]), a) * LETHAL_SPREAD >= c.hp {
-            return true;
+    let n = track.len();
+    let tp = targets(c, n);
+    c.shooters.iter().filter(|g| g.reload > 0.0 && (c.all_lethal || g.id == c.t.id)).any(|g| {
+        let mut s = g.next.max(0.0);
+        while s < n as f32 * DT {
+            let k = ((s / DT) as usize).min(n - 1);
+            let q = track[k];
+            let gp = if g.id == c.t.id { tp[k] } else { g.at + g.vel * s };
+            let a = wrap(bearing(q.pos, gp) - q.hdg).abs().to_degrees();
+            if (g.lands)(q.pos) && (c.seen)(q.pos) && (g.raw)(q.pos.distance_to(gp), a) * LETHAL_SPREAD >= c.hp {
+                return true;
+            }
+            s += g.reload;
         }
-        s += c.t_reload;
-    }
-    false
+        false
+    })
 }
 
 /// [score, dealt, taken, kill_s, die_s, dealt by secondaries, taken from secondaries, our main volleys]; dealt and taken unweighted.

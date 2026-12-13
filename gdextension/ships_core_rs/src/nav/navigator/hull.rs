@@ -1,6 +1,7 @@
 use godot::prelude::*;
 
-use crate::nav::types::{clamp_f, lerp_f, move_toward_f, normalize_angle, ShipParams};
+use crate::nav::types::{clamp_f, normalize_angle, ShipParams};
+use crate::ship::motion::{control, Helm};
 
 /// Physics tick (project.godot physics_ticks_per_second).
 pub const PHYSICS_DT: f32 = 1.0 / 12.0;
@@ -8,9 +9,10 @@ pub const PHYSICS_DT: f32 = 1.0 / 12.0;
 const WORLD_LINEAR_DAMP: f32 = 0.1;
 /// ShipMovementV4 sets angular_damp 0.5 in REPLACE mode.
 const ANGULAR_DAMP: f32 = 0.5;
-const THRUST_GAIN: f32 = 0.2;
-const BOW_PIVOT_LOW: f32 = 0.9;
-const BOW_PIVOT_HIGH: f32 = 1.0;
+const OUTLINE_STEPS: usize = 9;
+
+/// Land distance at a point (m, negative on land) and its outward unit normal.
+pub type Land<'a> = &'a dyn Fn(Vector2) -> (f32, Vector2);
 
 /// Planar ShipMovementV4 + Godot rigid body step. Velocity is world-frame, so
 /// the hull slides on its old course while it turns.
@@ -34,40 +36,51 @@ impl Hull {
     }
 
     pub fn step(&mut self, p: &ShipParams, cmd_rudder: f32, target_power: f32, dt: f32) {
-        let max = p.max_speed.max(0.1);
-        self.rudder = if p.rudder_response_time > 0.001 {
-            move_toward_f(self.rudder, cmd_rudder, dt / p.rudder_response_time)
-        } else {
-            cmd_rudder
-        };
-        let f = self.fwd();
-        let right = Vector2::new(-f.y, f.x);
-        let cs = clamp_f(self.vel.dot(f), -max, max);
-        let ar = self.rudder.abs();
-        let mut speed_ratio = clamp_f(cs.abs() / max, 0.0, 1.0);
-        let mut drag_mult = 1.0;
-        let mut accel = Vector2::ZERO;
-        if ar > 0.01 && cs.abs() > 1.0 {
-            speed_ratio = clamp_f(cs.abs() / (max * (1.0 - ar * p.turn_speed_loss)), 0.0, 1.0);
-            let radius = p.turning_circle_radius * lerp_f(p.turn_tightening, 1.0, speed_ratio);
-            self.yaw = cs / radius.max(1.0) * -self.rudder;
-            let ds = clamp_f(cs.abs() / max, 0.0, 1.0);
-            let target_lat = self.yaw * p.ship_length * 0.5 * lerp_f(BOW_PIVOT_LOW, BOW_PIVOT_HIGH, ds) * ds;
-            accel += right * ((target_lat - self.vel.dot(right)) / p.rudder_response_time.max(0.01));
-            drag_mult = 1.0 + p.turn_speed_loss * ar * 1.5;
-        }
-        let rudder_loss = if target_power > self.power {
-            1.0 - ar * p.turn_speed_loss
-        } else {
-            1.0 + ar * p.turn_speed_loss * speed_ratio
-        };
-        self.power = move_toward_f(self.power, target_power, dt / p.acceleration_time.max(0.1) * rudder_loss);
-        accel += f * (self.power * max * THRUST_GAIN);
+        self.advance(p, cmd_rudder, target_power, dt, &mut false, None);
+    }
 
-        // Godot body integration: damp, then forces, then position.
-        self.vel *= (1.0 - dt * (WORLD_LINEAR_DAMP + p.linear_drag * drag_mult)).max(0.0);
+    /// The deepest point of the hull box's outline inside land: (from it to the hull centre, land normal).
+    pub fn contact(&self, p: &ShipParams, land: Land) -> Option<(Vector2, Vector2)> {
+        let f = self.fwd();
+        let r = Vector2::new(-f.y, f.x) * (p.ship_beam * 0.5);
+        let mut best: Option<(f32, Vector2, Vector2)> = None;
+        let mut test = |q: Vector2| {
+            let (d, n) = land(q);
+            if -d > best.map_or(0.0, |b| b.0) {
+                best = Some((-d, self.pos - (q - n * d), n));
+            }
+        };
+        for k in 0..OUTLINE_STEPS {
+            let along = self.pos + f * ((k as f32 / (OUTLINE_STEPS - 1) as f32 - 0.5) * p.ship_length);
+            test(along + r);
+            test(along - r);
+        }
+        test(self.pos + f * (p.ship_length * 0.5));
+        test(self.pos - f * (p.ship_length * 0.5));
+        best.map(|b| (b.1, b.2))
+    }
+
+    /// `step` against land: contact stops motion into it, then ShipMotion's grounding (engine cut, drag, push off).
+    pub fn step_land(&mut self, p: &ShipParams, cmd_rudder: f32, target_power: f32, dt: f32, grounded: &mut bool, land: Land) {
+        let hit = self.contact(p, land);
+        if let Some((_, n)) = hit {
+            self.vel -= n * self.vel.dot(n).min(0.0);
+        }
+        self.advance(p, cmd_rudder, target_power, dt, grounded, hit.map(|h| h.0));
+    }
+
+    fn advance(&mut self, p: &ShipParams, cmd_rudder: f32, target_power: f32, dt: f32, grounded: &mut bool, away: Option<Vector2>) {
+        let mut helm = Helm { rudder: self.rudder, power: self.power, grounded: *grounded };
+        let o = control(p, &mut helm, self.fwd(), self.vel, cmd_rudder, target_power, away, dt);
+        (self.rudder, self.power, *grounded) = (helm.rudder, helm.power, helm.grounded);
+        if let Some(w) = o.yaw {
+            self.yaw = w;
+        }
+        // Godot body integration: impulse now, then damp, forces, position.
+        self.vel += o.kick;
+        self.vel *= (1.0 - dt * (WORLD_LINEAR_DAMP + p.linear_drag * o.drag_mult)).max(0.0);
         self.yaw *= (1.0 - dt * ANGULAR_DAMP).max(0.0);
-        self.vel += accel * dt;
+        self.vel += o.accel * dt;
         self.pos += self.vel * dt;
         self.heading = normalize_angle(self.heading + self.yaw * dt);
     }

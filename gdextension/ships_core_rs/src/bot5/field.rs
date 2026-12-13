@@ -80,7 +80,7 @@ pub struct Source {
     pub at: Vector2,
     pub cell: usize,
     pub ahead: bool,
-    range: f32,
+    pub range: f32,
     pub force: f32,
     matrix: Option<Arc<GunMatrix>>,
     pub know: Know,

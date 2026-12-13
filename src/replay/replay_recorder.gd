@@ -78,12 +78,14 @@ func begin_match(ships: Array, map_id: int) -> void:
 	# --- open replay file -------------------------------------------------
 	DirAccess.make_dir_recursive_absolute("user://replays")
 	var ts: int = int(Time.get_unix_time_from_system())
-	var filename: String = "user://replays/%d_%d.replay" % [ts, map_id]
+	var tag: String = CmdArgs.value("--replay-tag", "")
+	var filename: String = "user://replays/%d_%d%s.replay" % [ts, map_id, ("_" + tag) if tag != "" else ""]
 	_file = FileAccess.open(filename, FileAccess.WRITE)
 	if _file == null:
 		push_error("ReplayRecorder: failed to open '%s' (error %d)" % [
 			filename, FileAccess.get_open_error()])
 		return
+	print("ReplayRecorder: writing %s" % filename)
 
 	# --- header -----------------------------------------------------------
 	# Byte layout (must match reader expectations):

@@ -249,6 +249,7 @@ impl ShipNavigator {
             aim: Option<Vector2>,
             /// Seconds the command is held past bow-on before the follower takes over.
             hold: f32,
+            bounce: bool,
         }
 
         // Any torpedo in the obstacle set puts the candidate list into override
@@ -280,11 +281,11 @@ impl ShipNavigator {
                 let r = clamp_f(r, -1.0, 1.0);
                 if candidates
                     .iter()
-                    .any(|c| (c.rudder - r).abs() < 0.05 && c.throttle == t && c.aim == aim && c.hold == hold)
+                    .any(|c| (c.rudder - r).abs() < 0.05 && c.throttle == t && c.aim == aim && c.hold == hold && !c.bounce)
                 {
                     return;
                 }
-                candidates.push(Candidate { rudder: r, throttle: t, aim, hold });
+                candidates.push(Candidate { rudder: r, throttle: t, aim, hold, bounce: false });
             };
 
             for &off in rudder_offsets.iter() {
@@ -337,6 +338,11 @@ impl ShipNavigator {
             }
         }
 
+        if self.allow_bounce && !torpedoes_present && sdf_here < soft_clearance {
+            for r in [1.0, -1.0, 0.6, -0.6] {
+                candidates.push(Candidate { rudder: r, throttle: 4, aim: None, hold: 0.0, bounce: true });
+            }
+        }
         let n_candidates = candidates.len();
         steering_candidates_total = n_candidates as i32;
 
@@ -386,17 +392,35 @@ impl ShipNavigator {
         // Per-candidate scoring loop
         // =========================================================
         for i in 0..n_candidates {
-            let cand_rudder = candidates[i].rudder;
-            let cand_throttle = candidates[i].throttle;
+            let (mut cand_rudder, mut cand_throttle) = (candidates[i].rudder, candidates[i].throttle);
+            let bounce = if candidates[i].bounce {
+                let hold_h = if has_heading_weight { self.target.heading } else { self.state.heading };
+                let want = |q: Vector2| if wp_is_virtual { hold_h } else { let d = wp_target - q; d.x.atan2(d.y) };
+                let mb = self.map.as_ref().map(|m| m.bind());
+                match mb.as_deref().filter(|m| m.is_built()).and_then(|m| self.bounce(m, cand_rudder, cand_throttle, &want)) {
+                    Some(b) => {
+                        (cand_rudder, cand_throttle) = (b.rudder, b.throttle);
+                        Some(b)
+                    }
+                    None => {
+                        steering_terrain_rejects += 1;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
 
             if wp_is_virtual {
                 // ---- At-destination: score by heading alignment time ----
                 // predict_arc_internal gives a free-running arc not tied to a waypoint
                 // arrival condition, avoiding the symmetric-scoring tie that the old
                 // virtual-waypoint approach produced.
-                let arc = match candidates[i].aim {
-                    Some(aim) => self.predict_arc_to_heading(cand_rudder, cand_throttle, aim, sim_lookahead, sim_max_time, false),
-                    None => self.predict_arc_internal(cand_rudder, cand_throttle, sim_lookahead),
+                let bounce_t = bounce.as_ref().map(|b| b.ro.commit_t);
+                let arc = match (bounce, candidates[i].aim) {
+                    (Some(b), _) => b.ro.points,
+                    (None, Some(aim)) => self.predict_arc_to_heading(cand_rudder, cand_throttle, aim, sim_lookahead, sim_max_time, false),
+                    (None, None) => self.predict_arc_internal(cand_rudder, cand_throttle, sim_lookahead),
                 };
                 if arc.len() < 2 {
                     steering_short_arc_rejects += 1;
@@ -414,7 +438,7 @@ impl ShipNavigator {
                 // penalising multi-point turns near the coastline.
                 let mut terrain_blocked = false;
                 let mut soft_min_sdf = f32::INFINITY;
-                if let Some(map) = self.map.as_ref() {
+                if let Some(map) = self.map.as_ref().filter(|_| bounce_t.is_none()) {
                     let mb = map.bind();
                     if mb.is_built() {
                         let mut arc_dist = 0.0f32;
@@ -450,8 +474,8 @@ impl ShipNavigator {
                 } else {
                     hold_h
                 };
-                let mut nav_score = f32::INFINITY;
-                for pt in &arc {
+                let mut nav_score = bounce_t.unwrap_or(f32::INFINITY);
+                for pt in arc.iter().filter(|_| bounce_t.is_none()) {
                     if angle_difference(pt.heading, effective_target_h).abs() < HEADING_ALIGN_THRESH {
                         nav_score = pt.time;
                         break;
@@ -504,10 +528,16 @@ impl ShipNavigator {
                 }
             } else {
                 // ---- Normal: hold the command, then the follower, on the true hull ----
-                let ro = {
-                    let mb = self.map.as_ref().map(|m| m.bind());
-                    let map = mb.as_deref().filter(|m| m.is_built());
-                    self.rollout(map, &route, cand_rudder, cand_throttle, candidates[i].hold, candidates[i].aim, follow_throttle, rollout_limit)
+                let ro = match bounce {
+                    Some(mut b) => {
+                        b.ro.cost = b.ro.commit_t + self.route_left(&b.end, &route, follow_throttle);
+                        b.ro
+                    }
+                    None => {
+                        let mb = self.map.as_ref().map(|m| m.bind());
+                        let map = mb.as_deref().filter(|m| m.is_built());
+                        self.rollout(map, &route, cand_rudder, cand_throttle, candidates[i].hold, candidates[i].aim, follow_throttle, rollout_limit)
+                    }
                 };
                 if ro.points.len() < 2 {
                     steering_short_arc_rejects += 1;
@@ -733,6 +763,9 @@ impl ShipNavigator {
 
         result.rudder = pass_data[best_idx as usize].rudder;
         result.throttle = pass_data[best_idx as usize].throttle;
+        if candidates[pass_data[best_idx as usize].cand].bounce {
+            self.bounce_at = self.steer_clock;
+        }
 
         result.scored = true;
         match pass_data[best_idx as usize].rollout.take() {

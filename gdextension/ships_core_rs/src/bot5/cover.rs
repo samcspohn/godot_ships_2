@@ -29,6 +29,8 @@ const DARK_MARGIN_M: f32 = 500.0;
 const LEAD_SPEED: f32 = 0.75;
 /// Arriving later than this, a target is aimed at where it will be FORECAST_S ahead.
 const LEAD_AHEAD_S: f32 = 30.0;
+/// Route metres a dark station pays with the island behind it (station::Scan::escapes fails).
+pub const DARK_BACKED_M: f32 = 2000.0;
 /// Island-mesh shots per search; past it the matrix answers.
 const MESH_BUDGET: u32 = 256;
 const NEIGHBOURS: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
@@ -62,6 +64,8 @@ pub struct Hit {
     pub targets: u32,
     /// Water-route metres from the search's origin (cover_eval: from us).
     pub route: f32,
+    /// A coast station the ram leg finishes bow-on against the rock.
+    pub ram: bool,
 }
 
 /// Trace: why weighed cells failed [shallow, seen now, seen ahead, no target, clip/exclude], mesh [hit, miss, over budget].
@@ -73,6 +77,11 @@ pub struct CoverDiag {
     pub tries: u32,
     pub refuted: Vec<Vector2>,
     pub quarter: bool,
+    pub ram: bool,
+    /// The cheapest dark cell was passed over for one with an escape route.
+    pub dark_backed: bool,
+    /// A coast hidden only by distance from some enemy's guns was turned down.
+    pub ram_lit: Cell<bool>,
 }
 
 fn bump(c: &Cell<u32>) {
@@ -219,7 +228,7 @@ impl Scan<'_> {
             d.map(|d| bump(&d.why[3]));
             return None;
         }
-        Some(Hit { station: p, deep: false, dark, shielded, targets, route: f32::INFINITY })
+        Some(Hit { station: p, deep: false, dark, shielded, targets, route: f32::INFINITY, ram: false })
     }
 
     /// v4 cover_quarter: the nearest hidden, hull-deep quarter of a safe cell with a target, where the centre has none.
@@ -241,22 +250,38 @@ impl Scan<'_> {
             own = self.vis.water_route(a.from, self.clearance, WINDOW_M);
             &own
         };
-        let mut cells: Vec<(f32, usize)> = route.iter().enumerate().filter(|(_, r)| r.is_finite())
+        let mut cells: Vec<(f32, usize, bool)> = route.iter().enumerate().filter(|(_, r)| r.is_finite())
             .filter_map(|(k, &r)| match self.cover_cost(a, self.vis.centres[k], r) {
-                Some(c) => Some((c, k)),
+                Some(c) => Some((c, k, false)),
                 None => {
                     bump(&d.why[4]);
                     None
                 }
             }).collect();
+        if !a.offense && self.brake > 0.0 {
+            let coast: Vec<_> = cells.iter().filter(|c| self.land_ok(self.vis.centres[c.1])).map(|&(c, k, _)| (c - self.brake, k, true)).collect();
+            cells.extend(coast);
+        }
         cells.sort_by(|x, y| x.0.total_cmp(&y.0));
         d.cells = cells.len();
         let used = Cell::new(0);
-        let (mut edge, mut dark) = (None, None);
-        for &(_, k) in &cells {
+        let (mut edge, mut dark): (Option<Hit>, Option<(f32, Hit)>) = (None, None);
+        let mut first_dark = None;
+        for &(c, k, ram) in &cells {
+            if ram {
+                if let Some(h) = self.ram_hit(a, k, d) {
+                    d.ram = true;
+                    return Some(Hit { route: route[k], ..h });
+                }
+                continue;
+            }
             let whole = self.cover_ok_at(a, k, self.vis.centres[k], Some(d), &used).map(|h| Hit { route: route[k], ..h });
             if let Some(h) = whole.filter(|h| h.dark) {
-                dark = dark.or(Some(h));
+                first_dark = first_dark.or(Some(h.station));
+                let c = if self.dark_backed && !self.escapes(k, h.station) { c + DARK_BACKED_M } else { c };
+                if dark.is_none_or(|(b, _)| c < b) {
+                    dark = Some((c, h));
+                }
                 continue;
             }
             if let Some(h) = whole.filter(|_| self.cover_deep(a, k)) {
@@ -267,7 +292,42 @@ impl Scan<'_> {
             }
         }
         d.quarter = edge.is_some_and(|h| self.vis.cell_of(h.station).is_some_and(|k| self.vis.centres[k] != h.station));
-        edge.or(dark)
+        d.dark_backed = edge.is_none() && dark.is_some_and(|(_, h)| Some(h.station) != first_dark);
+        edge.or(dark.map(|(_, h)| h))
+    }
+
+    fn land_ok(&self, c: Vector2) -> bool {
+        let d = (self.land)(c);
+        d > 0.0 && d <= super::ram::NEAR_M
+    }
+
+    fn land_grad(&self, p: Vector2) -> (f32, Vector2) {
+        let (dx, dz, land) = (Vector2::new(TUCK_STEP_M, 0.0), Vector2::new(0.0, TUCK_STEP_M), self.land);
+        (land(p), Vector2::new(land(p + dx) - land(p - dx), land(p + dz) - land(p - dz)).normalized_or_zero())
+    }
+
+    /// Outside every sensor; within concealment (shadow: or the source's gun range) the island mesh blocks its sight.
+    fn ram_hidden(&self, p: Vector2, shadow: bool) -> bool {
+        let Some(isl) = self.island else { return false };
+        self.field.sources.iter().all(|s| {
+            let r = s.at.distance_to(p);
+            let far = if shadow { self.conceal.max(s.range) } else { self.conceal };
+            (s.force <= 0.0 || r > s.force + super::snapshot::SENSOR_MARGIN_M) && (r > far || !isl.los(s.at, p))
+        })
+    }
+
+    /// Cell k's coast as a ram station: the navigable tuck off the rock, it and the bow-on rest pose in the rock's shadow.
+    fn ram_hit(&self, a: &CoverArgs, k: usize, d: &CoverDiag) -> Option<Hit> {
+        let r = super::ram::point(self.vis.centres[k], self.length, &|q| self.land_grad(q))?;
+        let n = (r.rest - r.coast).normalized_or_zero();
+        let st = r.coast + n * (self.clearance + TUCK_MARGIN_M);
+        let ok = (self.nav_ok)(st) && self.in_column(st) && self.in_clip(a, st) && !a.exclude.iter().any(|(x, rr)| x.distance_to(st) < *rr)
+            && self.ram_hidden(r.rest, false) && self.ram_hidden(st, false);
+        if ok && !(self.ram_hidden(r.rest, true) && self.ram_hidden(st, true)) {
+            d.ram_lit.set(true);
+            return None;
+        }
+        ok.then_some(Hit { station: st, deep: true, dark: false, shielded: false, targets: 0, route: f32::INFINITY, ram: true })
     }
 
     fn tuck(&self, a: &CoverArgs, mut p: Vector2) -> Vector2 {
@@ -340,6 +400,6 @@ impl Scan<'_> {
             return Err(why);
         }
         let targets = if why == "no_target" { 0 } else { self.lead(k, p, None, &used) };
-        Ok((Hit { station: p, deep: false, dark: false, shielded: false, targets, route }, shot, Some(why)))
+        Ok((Hit { station: p, deep: false, dark: false, shielded: false, targets, route, ram: false }, shot, Some(why)))
     }
 }

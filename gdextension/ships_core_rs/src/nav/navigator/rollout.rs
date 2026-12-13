@@ -2,12 +2,23 @@ use godot::prelude::*;
 use std::f32::consts::PI;
 
 use super::arc::SIM_DT;
-use super::hull::rudder_to_heading;
+use super::hull::{rudder_to_heading, Hull};
 use super::ShipNavigator;
 use crate::nav::map::NavigationMap;
 use crate::nav::types::{angle_difference, normalize_angle, throttle_to_speed_fraction, ArcPoint};
 
 const FOLLOW_DT: f32 = 0.5;
+const BOUNCE_S: f32 = 120.0;
+const BOUNCE_DT: f32 = 0.25;
+const ALIGN_RAD: f32 = 0.087;
+
+/// A plan that runs onto land and backs off it; `rudder`/`throttle` is its order now.
+pub(crate) struct Bounce {
+    pub ro: Rollout,
+    pub rudder: f32,
+    pub throttle: i32,
+    pub end: Hull,
+}
 
 pub(crate) struct Rollout {
     pub points: Vec<ArcPoint>,
@@ -99,16 +110,76 @@ impl ShipNavigator {
         out.veto_t = out.commit_t.min(horizon) + p.rudder_response_time.max(8.0);
 
         if out.cost.is_infinite() {
-            let cruise = (follow_power.abs() * p.max_speed).max(1.0);
-            let mut remaining = h.pos.distance_to(route[k]);
-            for w in route[k..].windows(2) {
-                remaining += w[0].distance_to(w[1]);
-            }
-            let turn = angle_difference(h.heading, goal(h.pos, route[k])).abs() * p.turning_circle_radius / cruise;
-            let way_on = if astern { -h.speed() } else { h.speed() };
-            let spin_up = (cruise - way_on).max(0.0) / p.max_speed.max(0.1) * p.acceleration_time * 0.5;
-            out.cost = t + remaining / cruise + turn + spin_up;
+            out.cost = t + self.route_left(&h, &route[k..], follow_throttle);
         }
         out
+    }
+
+    /// Seconds from `h` to sail `route` at `follow_throttle`.
+    pub(crate) fn route_left(&self, h: &Hull, route: &[Vector2], follow_throttle: i32) -> f32 {
+        let p = &self.params;
+        let astern = follow_throttle < 0;
+        let Some(&first) = route.first() else { return 0.0 };
+        let cruise = (throttle_to_speed_fraction(follow_throttle).abs() * p.max_speed).max(1.0);
+        let mut remaining = h.pos.distance_to(first);
+        for w in route.windows(2) {
+            remaining += w[0].distance_to(w[1]);
+        }
+        let d = first - h.pos;
+        let goal = if astern { normalize_angle(d.x.atan2(d.y) + PI) } else { d.x.atan2(d.y) };
+        let turn = angle_difference(h.heading, goal).abs() * p.turning_circle_radius / cruise;
+        let way_on = if astern { -h.speed() } else { h.speed() };
+        let spin_up = (cruise - way_on).max(0.0) / p.max_speed.max(0.1) * p.acceleration_time * 0.5;
+        remaining / cruise + turn + spin_up
+    }
+
+    /// Ahead at (rudder, throttle) until the bow touches land, then astern with the bow swinging onto `want`, a hull length
+    /// off the touch before going ahead again; ends when the bow is on `want` (commit_t). None unless land is touched first,
+    /// or when the stern touches.
+    pub(crate) fn bounce(&self, map: &NavigationMap, rudder: f32, throttle: i32, want: &dyn Fn(Vector2) -> f32) -> Option<Bounce> {
+        let p = &self.params;
+        let land = |q: Vector2| (map.get_distance_impl(q.x, q.y), map.get_gradient_impl(q.x, q.y));
+        let emit = self.get_ship_clearance();
+        let mut h = self.hull_now();
+        let mut ro = Rollout { points: vec![ArcPoint::new(h.pos, h.heading, h.speed(), 0.0)], hit_t: f32::INFINITY, veto_t: 0.0,
+            min_sdf: f32::INFINITY, cost: f32::INFINITY, commit_t: f32::INFINITY };
+        let (mut g, mut t, mut touched, mut back) = (self.grounded, 0.0f32, false, None::<Vector2>);
+        let (mut cmd, mut travelled, mut next_emit) = (None, 0.0f32, emit);
+        while t < BOUNCE_S {
+            let w = want(h.pos);
+            let into = h.contact(p, &land).map(|(_, n)| h.fwd().dot(n));
+            if back.is_some() && into.is_some_and(|x| x >= 0.0) {
+                return None;
+            }
+            if into.is_none() && angle_difference(h.heading, w).abs() < ALIGN_RAD {
+                if !touched {
+                    return None;
+                }
+                ro.commit_t = t;
+                break;
+            }
+            if into.is_some_and(|x| x < 0.0) {
+                touched = true;
+                back = back.or(Some(h.pos));
+            }
+            back = back.filter(|s| h.pos.distance_to(*s) < p.ship_length);
+            let (r, th) = if back.is_some() { (rudder_to_heading(&h, p, w, true), -1) } else { (rudder, throttle) };
+            cmd.get_or_insert((r, th));
+            let at = h.pos;
+            h.step_land(p, r, throttle_to_speed_fraction(th), BOUNCE_DT, &mut g, &land);
+            t += BOUNCE_DT;
+            ro.min_sdf = ro.min_sdf.min(land(h.pos).0);
+            travelled += h.pos.distance_to(at);
+            if travelled >= next_emit {
+                ro.points.push(ArcPoint::new(h.pos, h.heading, h.speed(), t));
+                next_emit += emit;
+            }
+        }
+        if ro.commit_t.is_infinite() {
+            return None;
+        }
+        ro.points.push(ArcPoint::new(h.pos, h.heading, h.speed(), t));
+        let (rudder, throttle) = cmd?;
+        Some(Bounce { ro, rudder, throttle, end: h })
     }
 }

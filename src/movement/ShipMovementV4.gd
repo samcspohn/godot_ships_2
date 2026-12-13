@@ -46,20 +46,8 @@ var is_grounded: bool = false
 var grounded_position: Variant = null
 var grounded_island: Node3D = null
 
-var turning_drag_multiplier: float = 1.0
-var grounded_drag_multiplier: float = 1.0
 const BASE_DRAG: float = 0.1
-# Location of the rotational pivot point, expressed as a fraction of (ship_length/2)
-# forward of the COM. The pivot is the body-frame point with zero lateral velocity.
-#   k < 1 : pivot sits inside the hull, between COM and bow tip. The bow itself is
-#           forward of the pivot, so it sweeps INWARD into the turn (carving prow).
-#   k = 1 : pivot exactly at the bow tip; bow is laterally stationary.
-#   k > 1 : pivot detaches AHEAD of the bow. The whole hull is now "behind" the
-#           pivot, so the bow swings OUTWARD with the rest of the ship — the
-#           classic drift/slide feel, with more lateral motion the larger k gets.
-# Lerps from LOW at standstill (tight carving turn) to HIGH at top speed (outward drift).
-const BOW_PIVOT_FRACTION_LOW: float = 0.95
-const BOW_PIVOT_FRACTION_HIGH: float = 1.0
+# Helm, engine, turn and land-contact physics: ShipMotion (ships_core_rs src/ship/motion.rs), shared with the navigator.
 
 # Vertical waterline spring — keeps the hull bound to y = 0 while allowing
 # ~1m of vertical play (heave/bob). Critically-damped-ish so the ship
@@ -157,40 +145,21 @@ func _detect_ship_dimensions() -> void:
 func get_contacts() -> Array[Dictionary]:
 	return ship.last_contacts if ship else []
 
-# Check for land collision using get_colliding_bodies()
-func _check_land_collision() -> void:
-	# var colliding_bodies = ship.get_colliding_bodies()
-	var colliding_bodies = get_contacts()
+# Land contact for ShipMotion: the planar push direction while touching land.
+var _land_away: Vector2 = Vector2.ZERO
 
-	# Check each colliding body to see if we're touching land
-	var touching_land := false
-	for dict in colliding_bodies:
+func _check_land_collision() -> bool:
+	for dict in get_contacts():
 		var body = dict["collider"]
-		# print(body.name)
-		# if body.has:
-			# Check if this is land (collision layer 1)
 		if body.collision_layer & 1:
-			touching_land = true
-			var impulse = (ship.position - dict["point"])
-			impulse.y = 0
-			impulse = ship.mass * 3.0 * impulse.normalized()
-			ship.apply_central_impulse(impulse)
+			var away: Vector3 = ship.position - dict["point"]
+			_land_away = Vector2(away.x, away.z)
 			grounded_position = dict["point"]
 			grounded_island = dict["collider"]
-			break
-
-	# Update grounded state
-	if touching_land and not is_grounded:
-		is_grounded = true
-		# ship.linear_damp = 3.0
-		grounded_drag_multiplier = 50.0
-		engine_power = 0.0  # Immediately cut engine power
-	elif not touching_land and is_grounded:
-		is_grounded = false
-		# ship.linear_damp = 0.3
-		grounded_drag_multiplier = 1.0
-		grounded_position = null
-		grounded_island = null
+			return true
+	grounded_position = null
+	grounded_island = null
+	return false
 
 func _calculate_hull_aabb_from_meshes(root: Node) -> AABB:
 	var result: Dictionary = {"aabb": AABB(), "found": false}
@@ -233,108 +202,33 @@ func _physics_process(delta: float) -> void:
 		return
 	# ship.angular_damp = 0.3
 
-	# Check for land collision
-	_check_land_collision()
-
-	# # Apply anisotropic hull drag (lateral drag much higher than forward drag)
-	# _apply_hull_drag(delta)
-	# Convert max speed from knots to m/s (live, reflects current dynamic_mod)
+	var touching := _check_land_collision()
 	max_speed = _p().max_speed_knots * 0.514444 * SHIP_SPEED_MODIFIER
 
-	# # Buoyancy (vertical)
-	# if ship.global_position.y < ship_draft:
-	# 	var submerged_ratio = clamp(ship_draft - ship.global_position.y, 0.0, ship_draft * 2.0) / ship_draft
-	# 	ship.apply_central_force(Vector3.UP * ship.mass * -ship.get_gravity() * submerged_ratio)
-
-	# Self-righting buoyancy (roll and pitch stability)
 	_apply_righting_moment(delta)
-
-	# Vertical waterline spring (heave)
 	_apply_waterline_spring(delta)
-
-	# Thrust
-	var target_power = throttle_settings[throttle_level + 1]
-
-	# # Refresh derived top speed each tick so mods take effect.
-	# max_speed = _p().max_speed_knots * 0.514444 * SHIP_SPEED_MODIFIER
-
-	# Rudder
-	rudder_input = move_toward(rudder_input, target_rudder, delta / _p().rudder_response_time)
-
 
 	var forward = -ship.global_transform.basis.z.normalized()
 	var current_speed: float = clamp(ship.linear_velocity.dot(forward), -max_speed, max_speed)
-
 	var right = ship.global_transform.basis.x
-	var up = ship.global_transform.basis.y
-	var flat_right = forward.cross(Vector3.UP)
-
-
-
-	# Don't apply thrust if grounded
-	if is_grounded:
-		print("Grounded")
-		engine_power = move_toward(engine_power, 0.0, delta * 0.5)
-		# Still allow some movement to "unstick" if player reverses
-		# if throttle_level == -1:  # Reverse
-		# 	var reverse_force = forward * -0.1 * max_speed * ship.mass
-		# 	ship.apply_central_force(reverse_force)
-		# return
-
-	var turn_thrust_ratio = 1.0
-	var speed_ratio: float = clampf(abs(current_speed) / max_speed, 0.0, 1.0)
-	if abs(rudder_input) > 0.01 and abs(current_speed) > 1.0:
-		# Tighten radius at low speed — rudder has more leverage relative to forward momentum
-		var max_speed_ratio: float = max_speed * (1.0 - abs(rudder_input) * _p().turn_speed_loss)
-		speed_ratio = clampf(abs(current_speed) / max_speed_ratio, 0.0, 1.0)
-		var radius_scale: float = lerpf(_p().slow_speed_turn_tightening, 1.0, speed_ratio)
-		var effective_radius: float = _p().turning_circle_radius * radius_scale
-
-		# Turn rate follows rudder directly — rudder_input is already the smooth signal
-		# (via rudder_response_time); no secondary omega lag.
-		var desired_omega: float = (current_speed / effective_radius) * -rudder_input
-
-		# Directly assign yaw rate — zero lag between rudder position and turn rate.
+	var p := _p()
+	var out: PackedFloat32Array = ShipMotion.step(
+		PackedFloat32Array([max_speed, p.turning_circle_radius, p.rudder_response_time, p.acceleration_time,
+			p.turn_speed_loss, p.slow_speed_turn_tightening, ship_length, BASE_DRAG]),
+		Vector3(rudder_input, engine_power, 1.0 if is_grounded else 0.0),
+		Vector2(forward.x, forward.z), Vector2(ship.linear_velocity.x, ship.linear_velocity.z),
+		target_rudder, throttle_settings[throttle_level + 1], touching, _land_away, delta)
+	rudder_input = out[0]
+	engine_power = out[1]
+	is_grounded = out[2] > 0.5
+	if out[3] > 0.5:
 		var av: Vector3 = ship.angular_velocity
-		av.y = desired_omega
+		av.y = out[4]
 		ship.angular_velocity = av
-
-		# Pivot the ship around its bow tip *without* overwriting linear_velocity
-		# (which would clobber the physics solver's contact response).
-		#
-		# Kinematic identity for a rigid body where the bow tip has zero lateral
-		# velocity in body space:
-		#   v_bow_lat = v_COM_lat + (ω × r_bow)·flat_right = 0
-		#   r_bow = forward · (L/2)
-		#   ω × r_bow = (0,ω,0) × forward·(L/2) = ω·(L/2)·flat_right
-		# ⇒ target v_COM_lat = ω · (L/2)  (along flat_right)
-		#
-		# We then drive the actual COM lateral velocity toward that target via a
-		# central force F = m · Δv / τ. Because the force is mass-normalised, the
-		# pivot behaviour is the same for every ship regardless of mass, drag, or
-		# size — drag now only has to be tuned for forward-speed feel.
-		#
-		# drift_scale ramps the effect with forward speed so low-speed turning is
-		# almost pure rotation about the COM (hull side-resistance dominates),
-		# while at cruise the kinematic pivot fully engages.
-		var drift_scale: float = clampf(abs(current_speed) / max_speed, 0.0, 1.0)
-		var bow_pivot_fraction: float = lerpf(BOW_PIVOT_FRACTION_LOW, BOW_PIVOT_FRACTION_HIGH, drift_scale)
-		var target_lat_vel: float = desired_omega * (ship_length * 0.5) * bow_pivot_fraction * drift_scale
-		var current_lat_vel: float = ship.linear_velocity.dot(flat_right)
-		var lat_vel_error: float = target_lat_vel - current_lat_vel
-		# Close the gap roughly within one rudder_response_time for a coherent feel.
-		var pivot_force: Vector3 = flat_right * (lat_vel_error * ship.mass / _p().rudder_response_time)
-		ship.apply_central_force(pivot_force)
-
-		turning_drag_multiplier = 1.0 + _p().turn_speed_loss * abs(rudder_input) * 1.5
-	else:
-		turning_drag_multiplier = 1.0
-	var rudder_loss := (1.0 - absf(rudder_input) * _p().turn_speed_loss if target_power > engine_power else 1.0 + absf(rudder_input) * _p().turn_speed_loss * speed_ratio)
-	engine_power = move_toward(engine_power, target_power, delta / _p().acceleration_time * rudder_loss)
-	ship.linear_damp = BASE_DRAG * grounded_drag_multiplier * turning_drag_multiplier
-
-	# Apply forward thrust
-	ship.apply_force(forward * engine_power * max_speed * ship.mass * turn_thrust_ratio * 0.2, -forward.normalized() * ship_length * 0.4)
+	ship.linear_damp = BASE_DRAG * out[7]
+	ship.apply_central_force(Vector3(out[5], 0.0, out[6]) * ship.mass)
+	if touching:
+		ship.apply_central_impulse(Vector3(out[8], 0.0, out[9]) * ship.mass)
 
 	# Apply turn-induced roll
 	_apply_turn_roll(delta, current_speed, right)

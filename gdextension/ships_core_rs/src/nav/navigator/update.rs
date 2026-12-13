@@ -28,7 +28,7 @@ impl ShipNavigator {
 
         // Transition to EMERGENCY if grounded or SDF indicates on land,
         // but NOT if the ship is already at the destination within tolerance.
-        if self.nav_state != NavState::Emergency {
+        if self.nav_state != NavState::Emergency && !self.bouncing() {
             let dist_to_dest_check = self.state.position.distance_to(self.target.position);
             let arrived_radius_check = self.target.hold_radius.max(self.params.ship_beam * 2.0);
             let at_destination = dist_to_dest_check < arrived_radius_check;

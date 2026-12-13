@@ -304,6 +304,71 @@ impl VisibilityGrid {
         dist
     }
 
+    /// water_route from every cell in `seeds` at once: metres to the nearest one.
+    pub(crate) fn water_route_multi(&self, seeds: impl Iterator<Item = usize>, clearance: f32, max_m: f32) -> Vec<f32> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let mut dist = vec![f32::INFINITY; self.centres.len()];
+        let mut heap = BinaryHeap::new();
+        for k in seeds {
+            dist[k] = 0.0;
+            heap.push(Reverse((0u32, k)));
+        }
+        while let Some(Reverse((bits, k))) = heap.pop() {
+            let d = f32::from_bits(bits);
+            if d > dist[k] {
+                continue;
+            }
+            let (ix, iz) = self.grid_of(self.centres[k]);
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                let Some(n) = self.water(ix + dx, iz + dz) else { continue };
+                if self.sdf_c[n] < clearance {
+                    continue;
+                }
+                let nd = d + self.cell * if dx != 0 && dz != 0 { std::f32::consts::SQRT_2 } else { 1.0 };
+                if nd < dist[n] && nd <= max_m {
+                    dist[n] = nd;
+                    heap.push(Reverse((nd.to_bits(), n)));
+                }
+            }
+        }
+        dist
+    }
+
+    /// water_route, and `h(cell, heading)` summed over the metres of that route, each step at its far end.
+    pub(crate) fn water_route_acc(&self, from: Vector2, clearance: f32, max_m: f32, h: &dyn Fn(usize, f32) -> f32) -> (Vec<f32>, Vec<f32>) {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let n = self.centres.len();
+        let (mut dist, mut acc) = (vec![f32::INFINITY; n], vec![0.0f32; n]);
+        let (ox, oz) = self.grid_of(from);
+        let Some(start) = self.water(ox, oz) else { return (dist, acc) };
+        dist[start] = 0.0;
+        let mut heap = BinaryHeap::new();
+        heap.push(Reverse((0u32, start)));
+        while let Some(Reverse((bits, k))) = heap.pop() {
+            let d = f32::from_bits(bits);
+            if d > dist[k] {
+                continue;
+            }
+            let (ix, iz) = self.grid_of(self.centres[k]);
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                let Some(m) = self.water(ix + dx, iz + dz) else { continue };
+                if self.sdf_c[m] < clearance {
+                    continue;
+                }
+                let step = self.cell * if dx != 0 && dz != 0 { std::f32::consts::SQRT_2 } else { 1.0 };
+                let nd = d + step;
+                if nd < dist[m] && nd <= max_m {
+                    dist[m] = nd;
+                    acc[m] = acc[k] + step * h(m, (dx as f32).atan2(dz as f32));
+                    heap.push(Reverse((nd.to_bits(), m)));
+                }
+            }
+        }
+        (dist, acc)
+    }
+
     /// water_route with each step weighed by the mean of `w` at its ends (v4 route_field), out to `max_m` straight from `from`.
     pub(crate) fn water_route_by(&self, from: Vector2, clearance: f32, max_m: f32, w: &dyn Fn(usize) -> f32) -> Vec<f32> {
         use std::cmp::Reverse;

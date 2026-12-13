@@ -15,7 +15,13 @@ use super::snapshot::{rot_y, ShipState};
 const CURVE_RETRY_S: f64 = 5.0;
 /// A station is scored over the sail there plus this long held.
 const DWELL_S: f32 = 120.0;
+const LIVE_FLOOR: f32 = 0.05;
 pub const SOFT_SECTOR_W: f32 = 0.25;
+const PREFER_CAP: f32 = 2.0;
+const SPACE_M: f32 = 2000.0;
+const SPACE_W: f32 = 0.25;
+/// Water route over straight-line metres the route search allows for.
+const ROUTE_DETOUR: f32 = 1.5;
 /// Targets after the best count this much each: a station with options outlasts one with a single target.
 const OPTION_W: [f32; 3] = [0.5, 0.25, 0.125];
 /// Enemies in gun range a station needs, fewer only when fewer are in view.
@@ -62,6 +68,10 @@ const OPEN_FLANK_W: f32 = 0.05;
 const OPEN_FLANK_RAD: f32 = std::f32::consts::FRAC_PI_4;
 /// Curves are resampled on this range step, so a lookup is an index.
 const LUT_M: f32 = 100.0;
+/// An attack station needs, within this many seconds at full speed, water the rock hides from every enemy or a clear run
+/// straight away from the guns on it.
+const ESCAPE_S: f32 = 60.0;
+const ESCAPE_FAN: [f32; 5] = [0.0, 0.35, -0.35, 0.7, -0.7];
 /// Curve rebuilds per hive pass while the point-table worker is still filling tables.
 pub const REBUILDS_PER_PASS: usize = 4;
 
@@ -409,6 +419,11 @@ const CROSSFIRE_MIN_SHARE: f32 = 0.1;
 /// would be its nearest target (less what a tankier lit ally there would take), else at its aggro; grown by HARM_FOCUS
 /// per shooter past the first and by HARM_CROSSFIRE as their arc widens past CROSSFIRE_FREE.
 pub fn harm_at(threats: &[Threat], seen: bool, k: usize, p: Vector2) -> f32 {
+    harm_by(threats, seen, k, p, None)
+}
+
+/// harm_at sailing `heading`: each shooter's fire at the angle we show it, not averaged over every angle.
+pub fn harm_by(threats: &[Threat], seen: bool, k: usize, p: Vector2, heading: Option<f32>) -> f32 {
     if !seen {
         return 0.0;
     }
@@ -423,6 +438,7 @@ pub fn harm_at(threats: &[Threat], seen: bool, k: usize, p: Vector2) -> f32 {
         if dps <= 0.0 {
             continue;
         }
+        let shown = heading.map_or(1.0, |h| t.fire.at(d, wrap((t.at.x - p.x).atan2(t.at.y - p.y) - h).abs().to_degrees()) * t.weight / dps);
         let h = if let Some(v) = t.focus {
             if t.fire.mean_at(d) > v { dps } else { t.aggro * dps }
         } else if d < t.front {
@@ -431,7 +447,7 @@ pub fn harm_at(threats: &[Threat], seen: bool, k: usize, p: Vector2) -> f32 {
         } else {
             t.aggro * dps
         };
-        harm += h;
+        harm += shown * h;
         shooters += h / dps;
         if h > 0.0 {
             b.push(((t.at.x - p.x).atan2(t.at.y - p.y), h));
@@ -518,12 +534,23 @@ pub struct Scan<'a> {
     pub route: std::cell::OnceCell<Vec<f32>>,
     pub moved: std::cell::OnceCell<Vec<f32>>,
     pub window: std::cell::OnceCell<f32>,
+    /// [firing, dark]: water route metres from us, and harm summed over its metres.
+    pub transit: [std::cell::OnceCell<(Vec<f32>, Vec<f32>)>; 2],
+    /// Water-route metres to the nearest cell the rock hides from every enemy, INF past the escape run.
+    pub shadow: std::cell::OnceCell<Vec<f32>>,
+    pub no_escape: std::cell::Cell<bool>,
+    pub escape: bool,
+    /// Defense: dark water with no escape route pays cover::DARK_BACKED_M.
+    pub dark_backed: bool,
     /// Why a fighting scan found nothing, for telemetry.
     pub why: std::cell::RefCell<Vec<&'static str>>,
     pub my: Vector2,
     pub speed: f32,
     pub conceal: f32,
     pub clearance: f32,
+    pub length: f32,
+    /// Defense cover: coast stations finished by a ram win by this many route metres; 0 offers none.
+    pub brake: f32,
     pub turn_radius: f32,
     pub risk: f32,
     pub reach: f32,
@@ -672,6 +699,12 @@ impl Scan<'_> {
         }
         let (at, walked) = self.uncross(k, full)?;
         let (k, p) = (at, self.vis.centres[at]);
+        if self.escape && !self.escapes(k, p) {
+            if !self.no_escape.replace(true) {
+                self.why.borrow_mut().push("station_no_escape");
+            }
+            return None;
+        }
         let spread = self.spread(p, req.anchor);
         let mut best: Option<Eval> = None;
         for dark in [false, true] {
@@ -858,6 +891,38 @@ impl Scan<'_> {
         t.at.distance_to(p) <= t.range && t.row.is_none_or(|r| r[k / 64].load(Relaxed) >> (k % 64) & 1 != 0)
     }
 
+    pub(super) fn escapes(&self, k: usize, p: Vector2) -> bool {
+        let on: Vec<Vector2> = self.threats[0].iter().filter(|t| self.reaches(t, k, p)).map(|t| t.at).collect();
+        if on.is_empty() || self.shadow_route().get(k).is_some_and(|d| d.is_finite()) {
+            return true;
+        }
+        let away: Vector2 = on.iter().map(|&a| (p - a).normalized_or_zero()).sum();
+        if away.length() < 1e-3 {
+            return false;
+        }
+        let (run, h) = (self.speed * ESCAPE_S, away.x.atan2(away.y));
+        let n = (run / self.vis.cell).ceil().max(1.0) as usize;
+        ESCAPE_FAN.iter().any(|&o| {
+            let f = Vector2::new((h + o).sin(), (h + o).cos());
+            (1..=n).all(|i| (self.land)(p + f * (i as f32 * self.vis.cell).min(run)) >= self.clearance)
+        })
+    }
+
+    fn shadow_route(&self) -> &[f32] {
+        self.shadow.get_or_init(|| {
+            let (run, v) = (self.speed * ESCAPE_S, self.vis);
+            let far = self.route_max() + run;
+            let hid = |k: usize| {
+                let q = v.centres[k];
+                q.distance_to(self.my) <= far && v.sdf_c[k] >= self.clearance && self.field.sources.iter().all(|s| {
+                    let r = s.at.distance_to(q);
+                    (s.force <= 0.0 || r > s.force + super::snapshot::SENSOR_MARGIN_M) && (r > self.conceal.max(s.range) || !v.visible_idx(s.cell, k))
+                })
+            };
+            v.water_route_multi((0..v.centres.len()).filter(|&k| hid(k)), self.clearance, run)
+        })
+    }
+
     fn crossfire(&self, m: usize, k: usize, p: Vector2, dark: bool) -> f32 {
         if !has(&self.seen[m][dark as usize], k) {
             return 0.0;
@@ -974,6 +1039,44 @@ impl Scan<'_> {
         })
     }
 
+    /// SHIPS_BOT5_SCAN_TRACE: each threat at p as class:km:dps:aggro, `!` its shells don't land there, `?` its row unbuilt.
+    pub fn explain(&self, p: Vector2, dark: bool) -> String {
+        let Some(k) = self.vis.cell_of(p) else { return String::from("land") };
+        let seen = has(&self.seen[0][dark as usize], k);
+        let path = self.path_x(k, dark).map_or(f32::NAN, |x| x);
+        let parts: Vec<String> = self.threats[0].iter().filter(|t| t.at.distance_to(p) <= t.range).map(|t| {
+            let d = t.at.distance_to(p);
+            let lands = t.row.is_none_or(|r| r[k / 64].load(Relaxed) >> (k % 64) & 1 != 0);
+            format!("{}{:?}:{:.1}:{:.0}:{:.2}{}", if lands { "" } else { "!" }, t.fire.ship.class, d / 1000.0, t.fire.mean_at(d) * t.weight,
+                t.aggro, if t.row.is_none() { "?" } else { "" })
+        }).collect();
+        let max_m = self.route_max();
+        let (dist, seen_m) = self.vis.water_route_acc(self.my, self.clearance, max_m, &|j, _| has(&self.seen[0][dark as usize], j) as u8 as f32);
+        let (_, open) = self.vis.water_route_acc(self.my, self.clearance, max_m,
+            &|j, hdg| harm_by(&self.threats[0], true, j, self.vis.centres[j], Some(hdg)) * self.k_in / self.my_hp);
+        let d = dist[k];
+        format!("seen={} harm={:.3} path={:.3} lost={:.2} route_m={:.0} max_m={:.0} route_seen={:.2} path_if_seen={:.3} risk={:.2} [{}]", seen,
+            harm_at(&self.threats[0], seen, k, p) * self.k_in / self.my_hp, path, self.risk * path * d / self.speed.max(1.0) / 60.0, d, max_m, seen_m[k] / d, open[k] / d, self.risk, parts.join(" "))
+    }
+
+    /// Mean HP share per minute along the water route to cell k, seen as `dark` sees.
+    fn path_x(&self, k: usize, dark: bool) -> Option<f32> {
+        let (dist, acc) = self.transit[dark as usize].get_or_init(|| {
+            let h = |j: usize, hdg: f32| harm_by(&self.threats[0], has(&self.seen[0][dark as usize], j), j, self.vis.centres[j], Some(hdg)) * self.k_in / self.my_hp;
+            self.vis.water_route_acc(self.my, self.clearance, self.route_max(), &h)
+        });
+        let x = dist.get(k).copied().filter(|d| d.is_finite() && *d > 0.0).map(|d| acc[k] / d);
+        if x.is_none() && k != self.vis.cell_of(self.my).unwrap_or(usize::MAX) {
+            self.why.borrow_mut().push("route_unpriced");
+        }
+        x
+    }
+
+    /// Far enough to route to every candidate: they lie within the window of our column's entry.
+    fn route_max(&self) -> f32 {
+        ROUTE_DETOUR * (self.window() + self.entry().distance_to(self.my))
+    }
+
     fn move_cost(&self, req: &Req, k: usize, p: Vector2) -> f32 {
         let Some((from, held)) = req.moved_from else { return 0.0 };
         let m = self.moved(from).get(k).copied().filter(|c| c.is_finite()).unwrap_or(from.distance_to(p) * ROUTE_W[0]);
@@ -981,12 +1084,17 @@ impl Scan<'_> {
     }
 
     fn rank(&self, req: &Req, cells: &[(usize, u8)], here: f32, need: usize, d: &mut Diag) -> Vec<Cand> {
-        let score = |k: usize, p: Vector2, net: f32, sail: bool| {
+        let score = |k: usize, p: Vector2, e: &Eval, sail: bool| {
+            let net = e.net;
             let m = if sail { self.vis.sail_route(self.my, p) } else { None };
             let t = m.unwrap_or_else(|| self.my.distance_to(p)) / self.speed.max(1.0) * self.cone_ratio(req, p).unwrap_or(1.0);
-            // The sail there earns about the mean of where we are and where we go.
-            let s = (t * 0.5 * (here + net) + DWELL_S * net) / (t + DWELL_S) - self.move_cost(req, k, p);
-            (s - self.prefer.map_or(0.0, |c| SOFT_SECTOR_W * c.off_mid(p) * s.abs()), t)
+            let lost = super::route_price_on().then(|| self.path_x(k, e.dark)).flatten().map_or(0.0, |x| self.risk * x * t / 60.0);
+            let live = (1.0 - lost).clamp(0.0, 1.0);
+            let s = (t * 0.5 * (here + net) + DWELL_S * net) / (t + DWELL_S);
+            // A sunk ship earns nothing; a losing station only gets worse.
+            let s = if s >= 0.0 { s * live } else { s / live.max(LIVE_FLOOR) } - self.move_cost(req, k, p);
+            let crowd = self.taken.iter().filter(|_| !req.escape).map(|q| (SPACE_M - q.distance_to(p)) / (SPACE_M - MATE_SEP_M)).fold(0.0f32, f32::max).clamp(0.0, 1.0);
+            (s - (self.prefer.map_or(0.0, |c| SOFT_SECTOR_W * c.off_mid(p).min(PREFER_CAP)) + SPACE_W * crowd) * s.abs(), t)
         };
         let mut quick: Vec<Cand> = Vec::with_capacity(cells.len());
         for &(k, kind) in cells {
@@ -997,7 +1105,7 @@ impl Scan<'_> {
             if quick.iter().any(|c| c.k == k) {
                 continue;
             }
-            let (s, t) = score(k, p, e.net, false);
+            let (s, t) = score(k, p, &e, false);
             quick.push(Cand { k, p, e, score: s, transit_s: t });
         }
         let keep = req.keep.and_then(|q| self.vis.cell_of(q));
@@ -1012,7 +1120,7 @@ impl Scan<'_> {
             if out.iter().any(|o| o.k == k) {
                 continue;
             }
-            let (s, t) = score(k, p, e.net, true);
+            let (s, t) = score(k, p, &e, true);
             out.push(Cand { k, p, e, score: s, transit_s: t });
         }
         out
@@ -1111,9 +1219,8 @@ impl Scan<'_> {
             return (!needs || exact(q)).then(|| found(&Cand { k, p: q, e, score: e.net, transit_s: 0.0 }, needs, e.net < 0.0, 1));
         }
         let mut d = Diag::default();
-        let here = v.cell_of(self.my).and_then(|k| self.eval(k, req, 1, true)).map_or_else(
-            || -self.risk * v.cell_of(self.my).map_or(0.0, |k| harm_at(&self.threats[0], has(&self.seen[0][0], k), k, self.my)) * self.k_in / self.my_hp,
-            |e| e.net);
+        let here_x = v.cell_of(self.my).map_or(0.0, |k| harm_at(&self.threats[0], has(&self.seen[0][0], k), k, self.my)) * self.k_in / self.my_hp;
+        let here = v.cell_of(self.my).and_then(|k| self.eval(k, req, 1, true)).map_or(-self.risk * here_x, |e| e.net);
         let lattice = || -> Vec<(usize, u8)> { self.feats.lattice.iter().map(|&k| (k as usize, 2u8)).filter(|&(k, _)| self.usable(k, req)).collect() };
         let needs = [MIN_IN_RANGE.min(self.foes.len()), 1];
         let mut cands = Vec::new();

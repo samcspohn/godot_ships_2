@@ -21,14 +21,18 @@ const SHIP_DATA = {
 	"res://assets/Ships/H44/H44.2.tscn": {"class": SHIP_CLASS_BB, "tier": 11},
 	"res://assets/Ships/H42/H42.tscn": {"class": SHIP_CLASS_BB, "tier": 10},
 	"res://assets/Ships/SP1/SP1.tscn": {"class": SHIP_CLASS_DD, "tier": 10},
+	"res://assets/Ships/SP1_t11.tscn": {"class": SHIP_CLASS_DD, "tier": 11},
 	"res://assets/Ships/Yamato/Yamato.tscn": {"class": SHIP_CLASS_BB, "tier": 10},
 	"res://assets/Ships/Montana/Montana.tscn": {"class": SHIP_CLASS_BB, "tier": 10},
 	"res://assets/Ships/Vermont/Montana_t11.tscn": {"class": SHIP_CLASS_BB, "tier": 11},
 	"res://assets/Ships/DesMoines/DesMoines.tscn": {"class": SHIP_CLASS_CA, "tier": 10},
 	"res://assets/Ships/Shimakaze/Shimakaze.tscn": {"class": SHIP_CLASS_DD, "tier": 10},
 	"res://assets/Ships/GrafZeppelin/GrafZeppelin.tscn": {"class": SHIP_CLASS_CV, "tier": 10},
-	"res://assets/Ships/MLK-16-130/MLK-16-130.tscn": {"class": SHIP_CLASS_CA, "tier": 10}
+	"res://assets/Ships/MLK-16-130/MLK-16-130.tscn": {"class": SHIP_CLASS_CA, "tier": 10},
+	"res://assets/Ships/Bigensk.tscn": {"class": SHIP_CLASS_CA, "tier": 11}
 }
+
+var _ship_data_cache: Dictionary = {}
 
 # Available ships by class for bot team generation
 const SHIPS_BY_CLASS = {
@@ -350,11 +354,39 @@ func _deal_bot_aptitudes(count: int) -> Array:
 		dealt.append(lv)
 	return dealt
 
+func _get_ship_data(ship_path: String) -> Dictionary:
+	if SHIP_DATA.has(ship_path):
+		return SHIP_DATA[ship_path]
+	if _ship_data_cache.has(ship_path):
+		return _ship_data_cache[ship_path]
+	var ship_class: int = SHIP_CLASS_CA
+	var tier: int = 10
+	var found_class := false
+	var found_tier := false
+	if ResourceLoader.exists(ship_path):
+		var scene: PackedScene = load(ship_path) as PackedScene
+		while scene != null and (not found_class or not found_tier):
+			var state := scene.get_state()
+			if state.get_node_count() == 0:
+				break
+			for i in state.get_node_property_count(0):
+				var prop_name := state.get_node_property_name(0, i)
+				if not found_class and prop_name == &"ship_class":
+					ship_class = int(state.get_node_property_value(0, i))
+					found_class = true
+				elif not found_tier and prop_name == &"tier":
+					tier = int(state.get_node_property_value(0, i))
+					found_tier = true
+			scene = state.get_node_instance(0)
+	var data := {"class": ship_class, "tier": tier}
+	_ship_data_cache[ship_path] = data
+	return data
+
 func create_balanced_single_player_teams(player_name: String, player_ship: String) -> Dictionary:
 	var team = {}
 
 	# Determine player's ship class
-	var player_ship_data = SHIP_DATA.get(player_ship, {"class": SHIP_CLASS_CA, "tier": 10})
+	var player_ship_data = _get_ship_data(player_ship)
 	var player_ship_class = player_ship_data["class"]
 
 	# # Define team composition: 10 ships per team
@@ -485,13 +517,13 @@ func create_balanced_single_player_teams(player_name: String, player_ship: Strin
 	# 	})
 	# 	bot_cv_count = 1
 
-	var class_index = (player_ship_class + 1) % classes.size()
+	var class_index = (classes.find(player_ship_class) + 1) % classes.size()
 	# the carrier takes one of the team's slots rather than adding to them
 	for i in range(NUM_SHIPS_PER_TEAM - 1 - bot_cv_count):
 		var ship_class = classes[class_index]
 		var ship_path = SHIPS_BY_CLASS[ship_class][randi() % SHIPS_BY_CLASS[ship_class].size()]  # Just take a random ship of that class
 		# var is_player = (ship_class == player_ship_class)
-		spawn_classes[class_index].append({
+		spawn_classes[ship_class].append({
 			"class": ship_class,
 			"ship": ship_path,
 			"is_player": false
@@ -582,7 +614,7 @@ func _log_team_composition(team: Dictionary) -> void:
 
 	for key in team:
 		var ship_path = team[key]["ship"]
-		var ship_data = SHIP_DATA.get(ship_path, {"tier": 10, "class": SHIP_CLASS_CA})
+		var ship_data = _get_ship_data(ship_path)
 		var tier = ship_data["tier"]
 		var ship_class = ship_data["class"]
 

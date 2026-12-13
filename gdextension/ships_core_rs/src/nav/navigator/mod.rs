@@ -273,6 +273,10 @@ pub struct ShipNavigator {
     /// least one candidate arc, i.e. navigation was hard-overridden; stance's
     /// throttle cap stands down so it cannot spoil the dodge.
     pub(crate) torpedo_override_active: bool,
+    /// Steering may plan onto land and back off it (Bounce).
+    pub(crate) allow_bounce: bool,
+    /// steer_clock when a Bounce plan was last chosen.
+    pub(crate) bounce_at: f32,
 
 
 
@@ -391,6 +395,8 @@ impl IRefCounted for ShipNavigator {
             steer_clock: 0.0,
             engine_commit_timer: 0.0,
             torpedo_override_active: false,
+            allow_bounce: false,
+            bounce_at: f32::NEG_INFINITY,
             threat_registry: None,
             threat_team: -1,
             threat_radius: 0.0,
