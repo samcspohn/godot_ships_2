@@ -93,6 +93,7 @@ const LAND_SLOW: f32 = 0.3;
 const ARC_PROBE_M: f32 = 20000.0;
 const STATION_JUMP_M: f32 = 1000.0;
 const OSC_FLIPS: u32 = 10;
+const QEXIT_WATCH_S: f64 = 10.0;
 const OSC_WINDOW_S: f64 = 2.0;
 const BOT_INPUT_STRIDE: usize = 26;
 const SMOKE_MARGIN: f32 = 1.5;
@@ -375,6 +376,7 @@ struct Bot {
     /// Navigator throttle sign, first and last flip of the current forward/reverse run, flips in it.
     osc: (i32, f64, f64, u32),
     emerg: Option<(f64, Vector2, &'static str)>,
+    qexit: Option<(f64, f32)>,
     ram: Option<RamLeg>,
     kite_fired: bool,
     veto_at: f64,
@@ -1132,6 +1134,7 @@ impl World {
             fired_on_until: f64::NEG_INFINITY,
             osc: (0, 0.0, f64::NEG_INFINITY, 0),
             emerg: None,
+            qexit: None,
             ram: None,
             kite_fired: false,
             veto_at: f64::NEG_INFINITY,
@@ -2587,10 +2590,21 @@ impl World {
                     }
                     st.why = "stance_astern_land";
                 }
-                None => st.why = if against { "stance_boxed" } else { "stance_land_none" },
+                None => {
+                    st.active = false;
+                    if scan_trace() {
+                        let back = my - f * me.length.max(run_m * 0.5);
+                        godot_print!("yield5 t={:.0} {} at=({:.0},{:.0}) hdg={:.0} v={:.1} sdf={:.0} bow={:.0} stern={:.0} limit={:.0} against={} station={:?}",
+                            now, b.name, my.x, my.y, hdg.to_degrees(), speed, sdf_here, sdf(my + f * me.length.max(run_m * 0.5)), sdf(back), limit, against,
+                            b.plan.map(|p| (p.station.x as i32, p.station.y as i32, p.hold_radius as i32)));
+                    }
+                }
             }
         }
-        let (duel, dtel) = self.duel_for(i, now, &me, &p, &st, &shooters, hull0, &sdf, clearance);
+        let (duel, mut dtel) = self.duel_for(i, now, &me, &p, &st, &shooters, hull0, &sdf, clearance);
+        if !st.active {
+            dtel.push("stance_land_yield");
+        }
         drop(map);
         if stance_trace() {
             godot_print!("stance5 {} m={} t={:.0} {} ast={} near={} trained={:?} beam={:?} kite={} hdg={:.0} want={:.0} route={:.0} v={:.1} turn_loss={:.3} in={:.4} out={:.4}",
@@ -2870,8 +2884,12 @@ impl World {
         let h = Hull { pos: me.p2(), vel: Vector2::new(me.vel.x, me.vel.z), heading: me.heading(), yaw: me.yaw_rate,
             rudder: b.inputs.rudder, power: b.inputs.engine_power };
         let hit_at = b.ram.filter(|o| o.ram.coast.distance_to(r.coast) <= ram::hit_tol()).and_then(|o| o.hit_at);
-        let level = if hit_at.is_some() || ram::pressed(&h, &b.hull, r.coast, &land) { ram::HOLD_LEVEL }
-            else { ram::level(h, &b.hull, b.inputs.grounded, r.coast, &land).ok_or("ram_end_no_run")?.0 };
+        let touch = |q: Vector2| {
+            let d = m.get_distance_impl(q.x, q.y);
+            (d, if d < 0.0 { m.get_gradient_impl(q.x, q.y) } else { Vector2::ZERO })
+        };
+        let level = if hit_at.is_some() || ram::pressed(&h, &b.hull, r.coast, &touch) { ram::HOLD_LEVEL }
+            else { ram::level(h, &b.hull, b.inputs.grounded, r.coast, &touch).ok_or("ram_end_no_run")?.0 };
         let poke = hit_at.filter(|_| ram_extra("SHIPS_BOT5_RAM_POKE")).and_then(|_| Self::poke_point(b, me, &r, &land, en, isl));
         Ok(RamLeg { ram: r, level, at: now, serial: p.serial, hit_at, poke })
     }
@@ -2983,22 +3001,56 @@ impl World {
                 if b.osc.3 >= OSC_FLIPS {
                     nav.nav_state = NavState::Emergency;
                     nav.emergency_initialized = false;
+                    nav.emergency_touch = false;
                     b.osc = (0, 0.0, f64::NEG_INFINITY, 0);
                     self.tel.count("osc_emergency");
+                    if b.qexit.take().is_some_and(|(t, _)| now - t < QEXIT_WATCH_S) {
+                        self.tel.count("qexit_reenter_osc");
+                    }
                     b.emerg = Some((now, me.p2(), "osc"));
                 }
             }
-            if scan_trace() {
-                let on = nav.nav_state == NavState::Emergency;
-                match (on, b.emerg) {
-                    (true, None) => b.emerg = Some((now, me.p2(), if b.inputs.grounded { "grounded" } else { "land" })),
-                    (false, Some((t0, p0, why))) => {
-                        godot_print!("emerg5 t={:.0} {} why={} dur={:.1} from=({:.0},{:.0}) to=({:.0},{:.0}) station={:?}", t0, b.name, why, now - t0,
-                            p0.x, p0.y, me.p2().x, me.p2().y, b.plan.map(|p| (p.station.x as i32, p.station.y as i32)));
-                        b.emerg = None;
+            let on = nav.nav_state == NavState::Emergency;
+            match (on, b.emerg) {
+                (true, None) => {
+                    let why = if b.ram.is_some() { "ram" } else if b.inputs.grounded { "grounded" } else { "land" };
+                    self.tel.count(match why { "ram" => "emerg_enter_ram", "grounded" => "emerg_enter_grounded", _ => "emerg_enter_land" });
+                    if b.qexit.take().is_some_and(|(t, _)| now - t < QEXIT_WATCH_S) {
+                        self.tel.count(if why == "grounded" { "qexit_reenter_grounded" } else { "qexit_reenter_land" });
                     }
-                    _ => {}
+                    b.emerg = Some((now, me.p2(), why));
                 }
+                (true, Some((t0, _, why))) => {
+                    self.tel.count(match why {
+                        "osc" => "emerg_ticks_osc", "ram" => "emerg_ticks_ram", "grounded" => "emerg_ticks_grounded", _ => "emerg_ticks_land" });
+                    if scan_trace() {
+                        let m = self.map.as_ref().map(|m| m.bind());
+                        let sd = |q: Vector2| m.as_ref().map_or(f32::INFINITY, |m| m.get_distance_impl(q.x, q.y));
+                        let (p2, f) = (me.p2(), Vector2::new(me.heading().sin(), me.heading().cos()));
+                        let g = m.as_ref().map_or(Vector2::ZERO, |m| m.get_gradient_impl(p2.x, p2.y));
+                        godot_print!("etick5 t={:.1} {} why={} el={:.1} at=({:.0},{:.0}) hdg={:.0} v={:.1} gr={} sdf={:.0} bow={:.0} stern={:.0} fwd_dot_n={:.2} out=({:.2},{})",
+                            now, b.name, why, now - t0, p2.x, p2.y, me.heading().to_degrees(), me.speed(), b.inputs.grounded, sd(p2),
+                            sd(p2 + f * me.length * 0.5), sd(p2 - f * me.length * 0.5), f.dot(g.normalized_or_zero()), nav.out_rudder, nav.out_throttle);
+                    }
+                }
+                (false, Some((t0, p0, why))) => {
+                    let quick = std::mem::take(&mut nav.quick_exited);
+                    if scan_trace() {
+                        godot_print!("emerg5 t={:.0} {} why={} dur={:.1} quick={} from=({:.0},{:.0}) to=({:.0},{:.0}) station={:?}", t0, b.name, why, now - t0,
+                            quick, p0.x, p0.y, me.p2().x, me.p2().y, b.plan.map(|p| (p.station.x as i32, p.station.y as i32)));
+                    }
+                    b.emerg = None;
+                    if quick {
+                        self.tel.count("qexit");
+                        b.qexit = Some((now, self.map.as_ref().map_or(0.0, |m| m.bind().get_distance_impl(me.p2().x, me.p2().y))));
+                    }
+                }
+                (false, None) => if let Some((_, d0)) = b.qexit.filter(|(t, _)| now - t >= QEXIT_WATCH_S) {
+                    let gain = self.map.as_ref().map_or(0.0, |m| m.bind().get_distance_impl(me.p2().x, me.p2().y)) - d0;
+                    self.tel.count(if gain < 10.0 { "qexit_gain10_lt10" } else if gain < 50.0 { "qexit_gain10_10_50" }
+                        else if gain < 150.0 { "qexit_gain10_50_150" } else { "qexit_gain10_150p" });
+                    b.qexit = None;
+                },
             }
         }
         if let Some(p) = b.plan {

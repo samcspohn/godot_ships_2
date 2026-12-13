@@ -49,6 +49,7 @@ impl ShipNavigator {
             if enter_emergency && !at_destination {
                 self.nav_state = NavState::Emergency;
                 self.emergency_initialized = false;
+                self.emergency_touch = true;
             }
         }
 
@@ -613,6 +614,14 @@ impl ShipNavigator {
                 self.emergency_initialized = false;
                 return;
             }
+        }
+
+        // Bounce steering plans from a touching start, so off the rock is enough.
+        if self.allow_bounce && self.emergency_touch && !self.grounded && sdf_here > 0.0 {
+            self.nav_state = NavState::Normal;
+            self.quick_exited = true;
+            self.emergency_initialized = false;
+            return;
         }
 
         // --- Exit condition: no longer grounded AND arc toward next waypoint is clear ---

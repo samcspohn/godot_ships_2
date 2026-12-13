@@ -11,6 +11,8 @@ const FOLLOW_DT: f32 = 0.5;
 const BOUNCE_S: f32 = 120.0;
 const BOUNCE_DT: f32 = 0.25;
 const ALIGN_RAD: f32 = 0.087;
+/// |bow · land normal| at or above this is a bow-on touch; below it the hull meets the shore side-on and sticks.
+const END_HIT: f32 = 0.6;
 
 /// A plan that runs onto land and backs off it; `rudder`/`throttle` is its order now.
 pub(crate) struct Bounce {
@@ -57,7 +59,9 @@ impl ShipNavigator {
         // Lateral slip relaxes over rudder_response_time; a coarser step overshoots it.
         let follow_dt = FOLLOW_DT.min(0.5 * p.rudder_response_time).max(SIM_DT);
 
+        let sdf_at = |q: Vector2| map.map_or(f32::INFINITY, |m| m.get_distance_impl(q.x, q.y));
         let mut h = self.hull_now();
+        let mut start_touch = h.touches(p, sdf_at(h.pos), &sdf_at);
         let mut out = Rollout { points: vec![ArcPoint::new(h.pos, h.heading, h.speed(), 0.0)], hit_t: f32::INFINITY, veto_t: 0.0, min_sdf: f32::INFINITY, cost: f32::INFINITY, commit_t: horizon };
         let (mut t, mut k, mut aligned_at, mut holding) = (0.0f32, 0usize, f32::INFINITY, extra_hold >= 0.0);
         if !holding {
@@ -95,9 +99,11 @@ impl ShipNavigator {
             t += dt;
             travelled += h.pos.distance_to(prev);
 
-            let sdf = map.map_or(f32::INFINITY, |m| m.get_distance_impl(h.pos.x, h.pos.y));
+            let sdf = sdf_at(h.pos);
             out.min_sdf = out.min_sdf.min(sdf);
-            if sdf < limit && out.hit_t.is_infinite() {
+            let touch = h.touches(p, sdf, &sdf_at);
+            start_touch &= touch;
+            if (sdf < limit || touch && !start_touch) && out.hit_t.is_infinite() {
                 out.hit_t = t;
             }
             if travelled >= next_emit {
@@ -135,10 +141,14 @@ impl ShipNavigator {
 
     /// Ahead at (rudder, throttle) until the bow touches land, then astern with the bow swinging onto `want`, a hull length
     /// off the touch before going ahead again; ends when the bow is on `want` (commit_t). None unless land is touched first,
-    /// or when the stern touches.
+    /// or when a touch is side-on or by the stern.
     pub(crate) fn bounce(&self, map: &NavigationMap, rudder: f32, throttle: i32, want: &dyn Fn(Vector2) -> f32) -> Option<Bounce> {
         let p = &self.params;
-        let land = |q: Vector2| (map.get_distance_impl(q.x, q.y), map.get_gradient_impl(q.x, q.y));
+        // Hull::contact reads the normal only where the hull is in land.
+        let land = |q: Vector2| {
+            let d = map.get_distance_impl(q.x, q.y);
+            (d, if d < 0.0 { map.get_gradient_impl(q.x, q.y) } else { Vector2::ZERO })
+        };
         let emit = self.get_ship_clearance();
         let mut h = self.hull_now();
         let mut ro = Rollout { points: vec![ArcPoint::new(h.pos, h.heading, h.speed(), 0.0)], hit_t: f32::INFINITY, veto_t: 0.0,
@@ -147,8 +157,9 @@ impl ShipNavigator {
         let (mut cmd, mut travelled, mut next_emit) = (None, 0.0f32, emit);
         while t < BOUNCE_S {
             let w = want(h.pos);
-            let into = h.contact(p, &land).map(|(_, n)| h.fwd().dot(n));
-            if back.is_some() && into.is_some_and(|x| x >= 0.0) {
+            let hit = h.contact(p, &land);
+            let into = hit.map(|(_, n)| h.fwd().dot(n));
+            if into.is_some_and(|x| if back.is_some() { x >= 0.0 } else { x > -END_HIT }) {
                 return None;
             }
             if into.is_none() && angle_difference(h.heading, w).abs() < ALIGN_RAD {
@@ -166,9 +177,9 @@ impl ShipNavigator {
             let (r, th) = if back.is_some() { (rudder_to_heading(&h, p, w, true), -1) } else { (rudder, throttle) };
             cmd.get_or_insert((r, th));
             let at = h.pos;
-            h.step_land(p, r, throttle_to_speed_fraction(th), BOUNCE_DT, &mut g, &land);
+            h.step_hit(p, r, throttle_to_speed_fraction(th), BOUNCE_DT, &mut g, hit);
             t += BOUNCE_DT;
-            ro.min_sdf = ro.min_sdf.min(land(h.pos).0);
+            ro.min_sdf = ro.min_sdf.min(map.get_distance_impl(h.pos.x, h.pos.y));
             travelled += h.pos.distance_to(at);
             if travelled >= next_emit {
                 ro.points.push(ArcPoint::new(h.pos, h.heading, h.speed(), t));

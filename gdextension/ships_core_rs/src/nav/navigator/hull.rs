@@ -10,6 +10,12 @@ const WORLD_LINEAR_DAMP: f32 = 0.1;
 /// ShipMovementV4 sets angular_damp 0.5 in REPLACE mode.
 const ANGULAR_DAMP: f32 = 0.5;
 const OUTLINE_STEPS: usize = 9;
+const CONTACT_SLACK: f32 = 1.5;
+
+// Interpolated SDF is not exactly 1-Lipschitz, hence the slack over the outline's half diagonal.
+fn touch_reach(p: &ShipParams) -> f32 {
+    CONTACT_SLACK * 0.5 * p.ship_length.hypot(p.ship_beam)
+}
 
 /// Land distance at a point (m, negative on land) and its outward unit normal.
 pub type Land<'a> = &'a dyn Fn(Vector2) -> (f32, Vector2);
@@ -41,28 +47,44 @@ impl Hull {
 
     /// The deepest point of the hull box's outline inside land: (from it to the hull centre, land normal).
     pub fn contact(&self, p: &ShipParams, land: Land) -> Option<(Vector2, Vector2)> {
-        let f = self.fwd();
-        let r = Vector2::new(-f.y, f.x) * (p.ship_beam * 0.5);
+        if land(self.pos).0 > touch_reach(p) {
+            return None;
+        }
         let mut best: Option<(f32, Vector2, Vector2)> = None;
-        let mut test = |q: Vector2| {
+        for q in self.outline(p) {
             let (d, n) = land(q);
             if -d > best.map_or(0.0, |b| b.0) {
                 best = Some((-d, self.pos - (q - n * d), n));
             }
-        };
-        for k in 0..OUTLINE_STEPS {
-            let along = self.pos + f * ((k as f32 / (OUTLINE_STEPS - 1) as f32 - 0.5) * p.ship_length);
-            test(along + r);
-            test(along - r);
         }
-        test(self.pos + f * (p.ship_length * 0.5));
-        test(self.pos - f * (p.ship_length * 0.5));
         best.map(|b| (b.1, b.2))
+    }
+
+    /// Any of the hull box's outline in land; `centre_sdf` is the land distance at `pos`.
+    pub fn touches(&self, p: &ShipParams, centre_sdf: f32, sdf: &dyn Fn(Vector2) -> f32) -> bool {
+        centre_sdf <= touch_reach(p) && self.outline(p).any(|q| sdf(q) < 0.0)
+    }
+
+    fn outline(&self, p: &ShipParams) -> impl Iterator<Item = Vector2> {
+        let (pos, f) = (self.pos, self.fwd());
+        let r = Vector2::new(-f.y, f.x) * (p.ship_beam * 0.5);
+        let len = p.ship_length;
+        (0..OUTLINE_STEPS)
+            .flat_map(move |k| {
+                let along = pos + f * ((k as f32 / (OUTLINE_STEPS - 1) as f32 - 0.5) * len);
+                [along + r, along - r]
+            })
+            .chain([pos + f * (len * 0.5), pos - f * (len * 0.5)])
     }
 
     /// `step` against land: contact stops motion into it, then ShipMotion's grounding (engine cut, drag, push off).
     pub fn step_land(&mut self, p: &ShipParams, cmd_rudder: f32, target_power: f32, dt: f32, grounded: &mut bool, land: Land) {
         let hit = self.contact(p, land);
+        self.step_hit(p, cmd_rudder, target_power, dt, grounded, hit);
+    }
+
+    /// `step_land` with `contact` already taken.
+    pub fn step_hit(&mut self, p: &ShipParams, cmd_rudder: f32, target_power: f32, dt: f32, grounded: &mut bool, hit: Option<(Vector2, Vector2)>) {
         if let Some((_, n)) = hit {
             self.vel -= n * self.vel.dot(n).min(0.0);
         }

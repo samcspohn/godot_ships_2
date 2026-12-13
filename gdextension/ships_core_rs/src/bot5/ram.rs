@@ -46,11 +46,12 @@ pub fn level(h0: Hull, p: &ShipParams, grounded: bool, coast: Vector2, land: Lan
     LEVELS.iter().find_map(|&lv| {
         let (mut h, mut g, mut t) = (h0, grounded, 0.0);
         while t < MAX_S {
-            if let Some((back, _)) = h.contact(p, land) {
+            let hit = h.contact(p, land);
+            if let Some((back, _)) = hit {
                 return ((h.pos - back).distance_to(coast) <= hit_tol()).then_some((lv, t));
             }
             let to = coast - h.pos;
-            h.step_land(p, rudder_to_heading(&h, p, to.x.atan2(to.y), false), lv as f32 / 4.0, PHYSICS_DT, &mut g, land);
+            h.step_hit(p, rudder_to_heading(&h, p, to.x.atan2(to.y), false), lv as f32 / 4.0, PHYSICS_DT, &mut g, hit);
             t += PHYSICS_DT;
         }
         None

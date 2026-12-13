@@ -277,6 +277,9 @@ pub struct ShipNavigator {
     pub(crate) allow_bounce: bool,
     /// steer_clock when a Bounce plan was last chosen.
     pub(crate) bounce_at: f32,
+    /// The emergency began on land contact (not forced by the behaviour layer).
+    pub(crate) emergency_touch: bool,
+    pub(crate) quick_exited: bool,
 
 
 
@@ -397,6 +400,8 @@ impl IRefCounted for ShipNavigator {
             torpedo_override_active: false,
             allow_bounce: false,
             bounce_at: f32::NEG_INFINITY,
+            emergency_touch: false,
+            quick_exited: false,
             threat_registry: None,
             threat_team: -1,
             threat_radius: 0.0,

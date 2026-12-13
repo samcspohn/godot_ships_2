@@ -1,7 +1,7 @@
 use godot::prelude::*;
 use std::f64::consts::PI;
 
-use super::hull::rudder_to_heading;
+use super::hull::{rudder_to_heading, Hull};
 use super::{
     ShipNavigator, SteerCache, SteeringChoice, ThreatEval, DODGE_COMMITMENT_BIAS, DODGE_COMMITMENT_DURATION,
     PARKED_SPEED_THRESHOLD, SOFT_TERRAIN_PENALTY, TORPEDO_VIRTUAL_CALIBER,
@@ -443,14 +443,22 @@ impl ShipNavigator {
                     if mb.is_built() {
                         let mut arc_dist = 0.0f32;
                         let mut prev = arc[0].position;
+                        let sdf_at = |q: Vector2| mb.get_distance_impl(q.x, q.y);
+                        let touches = |pt: &ArcPoint, d: f32| {
+                            Hull { pos: pt.position, vel: Vector2::ZERO, heading: pt.heading, yaw: 0.0, rudder: 0.0, power: 0.0 }
+                                .touches(&self.params, d, &sdf_at)
+                        };
+                        let mut start_touch = touches(&arc[0], sdf_here);
                         for pt in &arc {
                             arc_dist += pt.position.distance_to(prev);
                             prev = pt.position;
                             if arc_dist > lookahead {
                                 break; // beyond immediate re-eval horizon
                             }
-                            let sdf = mb.get_distance_impl(pt.position.x, pt.position.y);
-                            if sdf < hard_clearance {
+                            let sdf = sdf_at(pt.position);
+                            let touch = touches(pt, sdf);
+                            start_touch &= touch;
+                            if sdf < hard_clearance || touch && !start_touch {
                                 terrain_blocked = true;
                                 break;
                             }
