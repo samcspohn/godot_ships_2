@@ -63,9 +63,8 @@ damage = 4050.0
 size = 1.8
 caliber = 150.0
 mass = 42.0
-penetration_modifier = 0.9
-auto_bounce = 1.2217
-ricochet_angle = 0.8727
+auto_bounce = 1.396
+ricochet_angle = 1.047
 overmatch = 10
 arming_threshold = 25
 
@@ -229,14 +228,14 @@ script = ExtResource("29_bqmxc")
 min_angle = 3.926865720496003
 max_angle = 5.620851799423848
 
-[node name="ship" unique_id=1941698590 instance=ExtResource("1_nccp1")]
+[node name="ship4" unique_id=1941698590 instance=ExtResource("1_nccp1")]
 collision_layer = 4
 collision_mask = 5
 mass = 9100000.0
 contact_monitor = true
 max_contacts_reported = 4
-ship_name = "Jotun"
-short_name = "Jotun"
+ship_name = "Jötunn"
+short_name = "Jötunn"
 ship_class = 2
 tier = 11
 ship_model_glb_path = "uid://cqjxs5mimokrl"

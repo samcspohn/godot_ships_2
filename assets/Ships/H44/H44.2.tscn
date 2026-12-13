@@ -87,7 +87,6 @@ damage = 4050.0
 size = 1.8
 caliber = 150.0
 mass = 42.0
-penetration_modifier = 0.9
 auto_bounce = 1.2217
 ricochet_angle = 0.8727
 overmatch = 10
