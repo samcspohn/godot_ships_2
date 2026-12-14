@@ -135,6 +135,8 @@ pub struct Ctx<'a> {
     pub my_pools: [f32; 4],
     pub sdf: &'a dyn Fn(Vector2) -> f32,
     pub clearance: f32,
+    /// The navigator's heading-goal test at a pose (pos, heading, astern).
+    pub run_clear: &'a dyn Fn(Vector2, f32, bool) -> bool,
 }
 
 pub struct Priced {
@@ -187,6 +189,9 @@ fn sail(c: &Ctx, o: &Opt, horizon: f32, cut: bool, tpos: &[Vector2]) -> Option<V
             return None;
         }
         out.push(Pt { pos: h.pos, hdg: h.heading, speed: h.speed() });
+    }
+    if cut && !(c.run_clear)(h.pos, h.heading, pw < 0.0) {
+        return None;
     }
     Some(out)
 }

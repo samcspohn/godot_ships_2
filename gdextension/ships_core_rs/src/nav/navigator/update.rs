@@ -28,7 +28,7 @@ impl ShipNavigator {
 
         // Transition to EMERGENCY if grounded or SDF indicates on land,
         // but NOT if the ship is already at the destination within tolerance.
-        if self.nav_state != NavState::Emergency && !self.bouncing() {
+        if self.nav_state != NavState::Emergency && !self.ramming() {
             let dist_to_dest_check = self.state.position.distance_to(self.target.position);
             let arrived_radius_check = self.target.hold_radius.max(self.params.ship_beam * 2.0);
             let at_destination = dist_to_dest_check < arrived_radius_check;
@@ -395,6 +395,7 @@ impl ShipNavigator {
     // EMERGENCY state — grounded or critical collision
     // ========================================================================
     pub(crate) fn update_emergency(&mut self, _delta: f32) {
+        self.emergency_mode = "escape";
         let map_missing_or_unbuilt = match self.map.as_ref() {
             None => true,
             Some(m) => !m.bind().is_built(),
@@ -616,12 +617,37 @@ impl ShipNavigator {
             }
         }
 
-        // Bounce steering plans from a touching start, so off the rock is enough.
-        if self.allow_bounce && self.emergency_touch && !self.grounded && sdf_here > 0.0 {
+        // Steering plans from a touching start, so off the rock is enough.
+        if self.allow_ram && self.emergency_touch && !self.grounded && sdf_here > 0.0 {
             self.nav_state = NavState::Normal;
             self.quick_exited = true;
             self.emergency_initialized = false;
             return;
+        }
+
+        // The escape below turns to resume a far route; a near waypoint astern is reached by backing to it.
+        let fwd = Vector2::new(self.state.heading.sin(), self.state.heading.cos());
+        if self.allow_ram && to_dest_len < self.params.turning_circle_radius * 3.0 && to_dest.dot(fwd) < 0.0 {
+            if let Some((r, arc)) = self.astern_to_route() {
+                self.winning_arc = arc;
+                self.emergency_mode = "astern_wp";
+                self.set_steering_output(r, -1, true);
+                return;
+            }
+        }
+        // In land, the way out is the way in: straight off whichever end went deeper.
+        if self.allow_ram && (self.grounded || sdf_here <= 0.0) {
+            let half = fwd * (self.params.ship_length * 0.5);
+            let (bow, stern) = {
+                let m = self.map.as_ref().unwrap().bind();
+                let at = |q: Vector2| m.hull_ground(self.draft, q.x, q.y);
+                (at(self.state.position + half), at(self.state.position - half))
+            };
+            if bow.min(stern) < 0.0 {
+                self.emergency_mode = "backout";
+                self.set_steering_output(0.0, if bow <= stern { -1 } else { 4 }, true);
+                return;
+            }
         }
 
         // --- Exit condition: no longer grounded AND arc toward next waypoint is clear ---

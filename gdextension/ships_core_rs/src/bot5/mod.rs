@@ -86,6 +86,9 @@ const TORP_SLACK_S: f32 = 30.0;
 /// Gear vetoes re-priced this often per bot.
 const VETO_EVERY_S: f64 = 1.0;
 const LAND_TRIES: usize = 4;
+/// After a land yield the route owns the helm this long, and while it backs up to YIELD_MAX_S.
+const YIELD_MIN_S: f64 = 8.0;
+const YIELD_MAX_S: f64 = 30.0;
 const LAND_GAP_BINS: usize = 2;
 /// Faster, the navigator brakes and turns itself.
 const LAND_SLOW: f32 = 0.3;
@@ -94,6 +97,7 @@ const ARC_PROBE_M: f32 = 20000.0;
 const STATION_JUMP_M: f32 = 1000.0;
 const OSC_FLIPS: u32 = 10;
 const QEXIT_WATCH_S: f64 = 10.0;
+const BLK_TRACE_S: f64 = 1.0;
 const OSC_WINDOW_S: f64 = 2.0;
 const BOT_INPUT_STRIDE: usize = 26;
 const SMOKE_MARGIN: f32 = 1.5;
@@ -377,6 +381,10 @@ struct Bot {
     osc: (i32, f64, f64, u32),
     emerg: Option<(f64, Vector2, &'static str)>,
     qexit: Option<(f64, f32)>,
+    osc_log: Vec<(f64, i32, &'static str, f32, f32, f32)>,
+    yield_at: f64,
+    yield_land: bool,
+    blk_at: f64,
     ram: Option<RamLeg>,
     kite_fired: bool,
     veto_at: f64,
@@ -962,12 +970,37 @@ fn ram_on(team: i32) -> bool {
     *all && !off.contains(&team)
 }
 
-/// SHIPS_BOT5_BOUNCE=0 / SHIPS_BOT5_BOUNCE_OFF=<teams> (A/B): no navigator plans that run onto land and back off it.
+/// SHIPS_BOT5_BOUNCE=0 / SHIPS_BOT5_BOUNCE_OFF=<teams> (A/B): no navigator plans through end-on touches of land.
 fn bounce_on(team: i32) -> bool {
     static ON: std::sync::OnceLock<(bool, Vec<i32>)> = std::sync::OnceLock::new();
     let (all, off) = ON.get_or_init(|| (env_on("SHIPS_BOT5_BOUNCE"), std::env::var("SHIPS_BOT5_BOUNCE_OFF").unwrap_or_default()
         .split(',').filter_map(|t| t.trim().parse().ok()).collect()));
     *all && !off.contains(&team)
+}
+
+/// SHIPS_BOT5_NAV_TRACE=<bot slots>: print those bots' steering searches.
+fn nav_trace(slot: usize) -> bool {
+    static ON: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| std::env::var("SHIPS_BOT5_NAV_TRACE").unwrap_or_default().split(',').filter_map(|t| t.trim().parse().ok()).collect()).contains(&slot)
+}
+
+/// SHIPS_BOT5_FRONT=0 (A/B): stations may lie past the nearest enemy that reaches them.
+fn front_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on("SHIPS_BOT5_FRONT"))
+}
+
+/// SHIPS_BOT5_SHELL_ATTR=0 (A/B): every enemy shell landing near us counts as fired at us, not only those landing nearest us.
+fn shell_attr_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on("SHIPS_BOT5_SHELL_ATTR"))
+}
+
+/// SHIPS_BOT5_SEARCH_OFF=<teams> (A/B): the navigator steers by the old candidate list only.
+fn search_on(team: i32) -> bool {
+    static OFF: std::sync::OnceLock<Vec<i32>> = std::sync::OnceLock::new();
+    !OFF.get_or_init(|| std::env::var("SHIPS_BOT5_SEARCH_OFF").unwrap_or_default()
+        .split(',').filter_map(|t| t.trim().parse().ok()).collect()).contains(&team)
 }
 
 /// Off by default (A/B): SHIPS_BOT5_RAM_COMMIT holds the plan through a ram leg, SHIPS_BOT5_RAM_COAST prices coast
@@ -1040,6 +1073,10 @@ impl World {
                 n.ship_source = Some(r.bind().ships.clone());
                 n.own_ship_id = ship_id;
                 n.own_team = team;
+            }
+            n.draft = g("draft");
+            if let Some(m) = self.map.as_mut() {
+                m.bind_mut().ensure_ground(n.draft);
             }
             n.bot_id = self.bots.len() as i32;
             hull = n.params;
@@ -1135,6 +1172,10 @@ impl World {
             osc: (0, 0.0, f64::NEG_INFINITY, 0),
             emerg: None,
             qexit: None,
+            osc_log: Vec::new(),
+            yield_at: f64::NEG_INFINITY,
+            yield_land: false,
+            blk_at: f64::NEG_INFINITY,
             ram: None,
             kite_fired: false,
             veto_at: f64::NEG_INFINITY,
@@ -1863,7 +1904,8 @@ impl World {
                     land: &land, aims, route: Default::default(), moved: Default::default(), window: Default::default(), transit: Default::default(), shadow: Default::default(), no_escape: Default::default(), escape: escape_on(bot.team), dark_backed: dark_backed_on(bot.team), why: Default::default(), my: me.p2(),
                     speed: me.max_speed, conceal: me.conceal, clearance, length: me.length, brake: if ram_on(bot.team) && ram_extra("SHIPS_BOT5_RAM_COAST") && me.class != HullClass::Dd { ram::brake_m(&bot.hull) } else { 0.0 }, turn_radius: me.turn_radius, risk: bot.risk(), reach: me.gun_range, my_hp,
                     k_in, mates: allies.iter().filter(|a| a.0.distance_to(req.anchor) <= a.1).map(|a| a.0).collect(),
-                    taken: allies.iter().filter_map(|a| a.2).collect(), front: None, column, prefer, dark_ok: me.class == HullClass::Dd,
+                    taken: allies.iter().filter_map(|a| a.2).collect(),
+                    front: column.filter(|_| front_on()).map(|c| (c.centre, -c.back.rotated(0.5 * (c.a0 + c.a1)))), column, prefer, dark_ok: me.class == HullClass::Dd,
                     needs_los: me.class == HullClass::Dd && !me.torp_boat(), allies: None };
                 let aim = req.aim.unwrap_or(req.anchor);
                 let f = if let Some(a) = &req.hide {
@@ -2243,6 +2285,11 @@ impl World {
         }
         let (mut st, vetoed, duel, dtel) = self.stance_for(i, now);
         for k in dtel {
+            if k == "stance_land_yield" {
+                let b = &mut self.bots[i];
+                b.yield_land &= now - b.yield_at <= 3.0;
+                b.yield_at = now;
+            }
             self.tel.count(k);
         }
         self.bots[i].duel = duel;
@@ -2495,7 +2542,11 @@ impl World {
         let run_m = b.hull.turning_circle_radius;
         let near = sdf_here < run_m * 1.5 + clearance;
         let limit = land_limit(clearance, sdf_here);
-        let clear = |x: f32| !near || stance::turn_clear(&b.hull, hull0, x, run_m, limit, &sdf);
+        let nav = b.nav.bind();
+        let clear = |x: f32| !near || nav.heading_reachable(hull0, x);
+        if near && now - b.yield_at < YIELD_MAX_S && (now - b.yield_at < YIELD_MIN_S || b.cmd.throttle < 0) {
+            return (Stance::default(), None, None, vec!["stance_yield_hold"]);
+        }
         let behind = stance::wrap(route - hdg).abs() > FRAC_PI_2;
         let back_c = stance::wrap(route + PI);
         let esc = holding.then(|| self.hold_escapes(i, &me, &vis, h, &threats, &sdf, limit));
@@ -2637,8 +2688,15 @@ impl World {
             }
             return (None, vec!["duel_not_under_fire"]);
         }
+        let nav = b.nav.bind();
+        let run_clear = |q: Vector2, hd: f32, astern: bool| nav.heading_run_clear(q, hd, astern);
+        let mut dropped = None;
         if let Some(prev) = b.duel.filter(|x| x.target == t.id && now < x.until) {
-            return (Some(prev), Vec::new());
+            let hd = if prev.throttle == 0.0 { me.heading() } else { prev.h };
+            if prev.name == "lie" || run_clear(my, hd, prev.throttle < 0.0) {
+                return (Some(prev), Vec::new());
+            }
+            dropped = Some("duel_land_drop");
         }
         let (Some(pm), Some(sec)) = (&self.pm, &self.sec) else { return (None, vec!["duel_no_tables"]) };
         let Some(t_hull) = self.kin.get(&t.id) else { return (None, vec!["duel_kin_missing"]) };
@@ -2678,7 +2736,7 @@ impl World {
             tubes, tube_traverse: b.tube_traverse, tube_ready, shooters, seen: &seen, all_lethal: duel_all_on(),
             sec_jobs: jobs, n_out_jobs: n_out, field: reach.as_deref(), team: b.team,
             hp: me.hp_frac * me.hp_max, t_pools: self.live.get(&t.id).map_or([f32::INFINITY; 4], |l| l.pools),
-            my_pools: self.live.get(&me.id).map_or([f32::INFINITY; 4], |l| l.pools), sdf, clearance,
+            my_pools: self.live.get(&me.id).map_or([f32::INFINITY; 4], |l| l.pools), sdf, clearance, run_clear: &run_clear,
         };
         let lie_thr = if !lie.active { 1.0 } else if lie.astern { -1.0 } else if lie.holding { stance::HOLD_POWER } else { 1.0 };
         let lie_h = if lie.active { lie.heading } else { me.heading() };
@@ -2705,13 +2763,13 @@ impl World {
         let res = duel::choose(&c, (lie_h, lie_thr), force, now, &mut cache.bind_mut(), &pm.bind(), duel_trace());
         match res {
             Ok((x, _)) => {
-                let mut tel = vec![duel::counter(x.name)];
+                let mut tel: Vec<&'static str> = dropped.into_iter().chain([duel::counter(x.name)]).collect();
                 if x.wins {
                     tel.push("duel_wins");
                 }
                 (Some(x), tel)
             }
-            Err(e) => (None, vec![e]),
+            Err(e) => (None, dropped.into_iter().chain([e]).collect()),
         }
     }
 
@@ -2861,7 +2919,8 @@ impl World {
             return Err("ram_end_duel");
         }
         let m = self.map.as_ref().ok_or("ram_end_map")?.bind();
-        let land = |q: Vector2| (m.get_distance_impl(q.x, q.y), m.get_gradient_impl(q.x, q.y));
+        let draft = b.nav.bind().draft;
+        let land = |q: Vector2| (m.hull_ground(draft, q.x, q.y), m.ground_gradient(q.x, q.y));
         let r = ram::point(p.station, me.length, &land).ok_or("ram_end_far_land")?;
         if r.coast.distance_to(me.p2()) > ram::RANGE_M || r.rest.distance_to(p.station) > p.hold_radius {
             return Err("ram_end_range");
@@ -2884,10 +2943,7 @@ impl World {
         let h = Hull { pos: me.p2(), vel: Vector2::new(me.vel.x, me.vel.z), heading: me.heading(), yaw: me.yaw_rate,
             rudder: b.inputs.rudder, power: b.inputs.engine_power };
         let hit_at = b.ram.filter(|o| o.ram.coast.distance_to(r.coast) <= ram::hit_tol()).and_then(|o| o.hit_at);
-        let touch = |q: Vector2| {
-            let d = m.get_distance_impl(q.x, q.y);
-            (d, if d < 0.0 { m.get_gradient_impl(q.x, q.y) } else { Vector2::ZERO })
-        };
+        let touch = |q: Vector2| m.hull_land(draft, q.x, q.y);
         let level = if hit_at.is_some() || ram::pressed(&h, &b.hull, r.coast, &touch) { ram::HOLD_LEVEL }
             else { ram::level(h, &b.hull, b.inputs.grounded, r.coast, &touch).ok_or("ram_end_no_run")?.0 };
         let poke = hit_at.filter(|_| ram_extra("SHIPS_BOT5_RAM_POKE")).and_then(|_| Self::poke_point(b, me, &r, &land, en, isl));
@@ -2971,10 +3027,69 @@ impl World {
         };
         let slot = i as i64;
         let mut nav = b.nav.bind_mut();
-        nav.allow_bounce = bounce_on(b.team);
-        let bouncing = nav.bouncing();
+        nav.allow_ram = bounce_on(b.team);
+        nav.search_off = !search_on(b.team);
+        nav.trace = nav_trace(i);
+        let bouncing = nav.ramming();
         if bouncing {
-            self.tel.count(if b.inputs.grounded { "nav_bounce_touch_frames" } else { "nav_bounce_frames" });
+            self.tel.count(if b.inputs.grounded { "nav_ram_touch_frames" } else { "nav_ram_frames" });
+        }
+        match nav.steer_why {
+            "blocked" => self.tel.count("nav_steer_blocked"),
+            "open" => self.tel.count("nav_steer_open"),
+            "search" => self.tel.count("nav_steer_search"),
+            "follow" => self.tel.count("nav_steer_follow"),
+            "scored" => self.tel.count("nav_steer_scored"),
+            "least_bad" => self.tel.count("nav_steer_least_bad"),
+            _ => {}
+        }
+        if !matches!(nav.steer_why, "cached" | "safe" | "ships" | "other" | "") {
+            match nav.steer_goal {
+                "route" => self.tel.count("nav_goal_route"),
+                "heading" => self.tel.count("nav_goal_heading"),
+                "stop" => self.tel.count("nav_goal_stop"),
+                "torp" => self.tel.count("nav_goal_torp"),
+                "heading_old" => self.tel.count("nav_goal_heading_old"),
+                "stop_old" => self.tel.count("nav_goal_stop_old"),
+                "route_old" => self.tel.count("nav_goal_route_old"),
+                _ => {}
+            }
+        }
+        if scan_trace() && matches!(nav.steer_why, "blocked" | "least_bad" | "open") && now - b.blk_at >= BLK_TRACE_S {
+            b.blk_at = now;
+            let m = self.map.as_ref().map(|m| m.bind());
+            let (p2, f) = (me.p2(), Vector2::new(me.heading().sin(), me.heading().cos()));
+            let sd = |q: Vector2| m.as_ref().map_or(f32::INFINITY, |m| m.get_distance_impl(q.x, q.y));
+            let gd = |q: Vector2| m.as_ref().map_or(f32::INFINITY, |m| m.hull_ground(nav.draft, q.x, q.y));
+            let half = f * me.length * 0.5;
+            godot_print!("blk5 t={:.1} {} why={} at=({:.0},{:.0}) hdg={:.0} v={:.1} gr={} sdf={:.0} g={:.0}/{:.0}/{:.0} rej_side={} ram_plans={} out=({:.2},{}) station_d={:.0} stance={} nav={:?}",
+                now, b.name, nav.steer_why, p2.x, p2.y, me.heading().to_degrees(), me.speed(), b.inputs.grounded, sd(p2), gd(p2), gd(p2 + half), gd(p2 - half),
+                nav.steer_rejects.0, nav.steer_rejects.1, nav.out_rudder, nav.out_throttle,
+                b.plan.map_or(-1.0, |p| p.station.distance_to(p2)), if b.stance.active { b.stance.why } else { "-" }, nav.nav_state);
+        }
+        if !b.yield_land && now - b.yield_at < QEXIT_WATCH_S {
+            let f = Vector2::new(me.heading().sin(), me.heading().cos());
+            let bow = me.p2() + f * me.length * 0.5;
+            if self.map.as_ref().is_some_and(|m| m.bind().hull_ground(nav.draft, bow.x, bow.y) < 0.0) {
+                b.yield_land = true;
+                self.tel.count(if bouncing { "yield_bow_land_bounce" } else { "yield_bow_land_nobounce" });
+                if scan_trace() {
+                    godot_print!("yland5 t={:.1} {} since={:.1} bouncing={} why={} costs={:.0}/{:.0} out=({:.2},{}) v={:.1} gr={} nav={:?}", now, b.name, now - b.yield_at,
+                        bouncing, nav.steer_why, nav.steer_costs.0, nav.steer_costs.1, nav.out_rudder, nav.out_throttle, me.speed(), b.inputs.grounded, nav.nav_state);
+                }
+            }
+        }
+        if !b.yield_land && now - b.yield_at < QEXIT_WATCH_S {
+            let f = Vector2::new(me.heading().sin(), me.heading().cos());
+            let bow = me.p2() + f * me.length * 0.5;
+            if self.map.as_ref().is_some_and(|m| m.bind().get_distance_impl(bow.x, bow.y) < 0.0) {
+                b.yield_land = true;
+                self.tel.count(if bouncing { "yield_bow_land_bounce" } else { "yield_bow_land_nobounce" });
+                if scan_trace() {
+                    godot_print!("yland5 t={:.1} {} since={:.1} bouncing={} why={} costs={:.0}/{:.0} out=({:.2},{}) v={:.1} gr={} nav={:?}", now, b.name, now - b.yield_at,
+                        bouncing, nav.steer_why, nav.steer_costs.0, nav.steer_costs.1, nav.out_rudder, nav.out_throttle, me.speed(), b.inputs.grounded, nav.nav_state);
+                }
+            }
         }
         if frame % NAV_STATE_EVERY == slot % NAV_STATE_EVERY {
             nav.clear_obstacles_impl();
@@ -2993,12 +3108,29 @@ impl World {
             let sign = nav.out_throttle.signum();
             if !away || bouncing || nav.nav_state == NavState::Emergency {
                 b.osc = (0, 0.0, f64::NEG_INFINITY, 0);
+                b.osc_log.clear();
             } else if sign != 0 {
                 let (last, since, flip, n) = b.osc;
                 b.osc = if last == 0 || sign == last { (sign, since, flip, n) }
                     else if now - since <= OSC_WINDOW_S { (sign, since, now, n + 1) }
                     else { (sign, now, now, 1) };
+                if scan_trace() && last != 0 && sign != last {
+                    if b.osc.3 == 1 {
+                        b.osc_log.clear();
+                    }
+                    b.osc_log.push((now, sign, nav.steer_why, nav.steer_costs.0, nav.steer_costs.1, me.speed()));
+                }
                 if b.osc.3 >= OSC_FLIPS {
+                    if scan_trace() {
+                        let m = self.map.as_ref().map(|m| m.bind());
+                        let sd = |q: Vector2| m.as_ref().map_or(f32::INFINITY, |m| m.get_distance_impl(q.x, q.y));
+                        let (p2, f) = (me.p2(), Vector2::new(me.heading().sin(), me.heading().cos()));
+                        let g = m.as_ref().map_or(Vector2::ZERO, |m| m.get_gradient_impl(p2.x, p2.y));
+                        let flips: Vec<String> = b.osc_log.iter().map(|(t, sg, w, a, z, v)| format!("{:.1}:{}{}:{:.0}/{:.0}:v{:.1}", t, if *sg > 0 { "+" } else { "-" }, w, a, z, v)).collect();
+                        godot_print!("osc5 t={:.1} {} at=({:.0},{:.0}) hdg={:.0} v={:.1} gr={} sdf={:.0} bow={:.0} stern={:.0} fwd_dot_n={:.2} station_d={:.0} flips=[{}]",
+                            now, b.name, p2.x, p2.y, me.heading().to_degrees(), me.speed(), b.inputs.grounded, sd(p2), sd(p2 + f * me.length * 0.5), sd(p2 - f * me.length * 0.5),
+                            f.dot(g.normalized_or_zero()), b.plan.map_or(-1.0, |p| p.station.distance_to(p2)), flips.join(" "));
+                    }
                     nav.nav_state = NavState::Emergency;
                     nav.emergency_initialized = false;
                     nav.emergency_touch = false;
@@ -3023,14 +3155,17 @@ impl World {
                 (true, Some((t0, _, why))) => {
                     self.tel.count(match why {
                         "osc" => "emerg_ticks_osc", "ram" => "emerg_ticks_ram", "grounded" => "emerg_ticks_grounded", _ => "emerg_ticks_land" });
+                    self.tel.count(match nav.emergency_mode { "astern_wp" => "emerg_ticks_astern_wp", "backout" => "emerg_ticks_backout", _ => "emerg_ticks_escape" });
                     if scan_trace() {
                         let m = self.map.as_ref().map(|m| m.bind());
                         let sd = |q: Vector2| m.as_ref().map_or(f32::INFINITY, |m| m.get_distance_impl(q.x, q.y));
                         let (p2, f) = (me.p2(), Vector2::new(me.heading().sin(), me.heading().cos()));
                         let g = m.as_ref().map_or(Vector2::ZERO, |m| m.get_gradient_impl(p2.x, p2.y));
-                        godot_print!("etick5 t={:.1} {} why={} el={:.1} at=({:.0},{:.0}) hdg={:.0} v={:.1} gr={} sdf={:.0} bow={:.0} stern={:.0} fwd_dot_n={:.2} out=({:.2},{})",
+                        let gd = |q: Vector2| m.as_ref().map_or(f32::INFINITY, |m| m.hull_ground(nav.draft, q.x, q.y));
+                        godot_print!("etick5 t={:.1} {} why={} el={:.1} at=({:.0},{:.0}) hdg={:.0} v={:.1} gr={} sdf={:.0} bow={:.0} stern={:.0} g={:.0}/{:.0}/{:.0} fwd_dot_n={:.2} out=({:.2},{})",
                             now, b.name, why, now - t0, p2.x, p2.y, me.heading().to_degrees(), me.speed(), b.inputs.grounded, sd(p2),
-                            sd(p2 + f * me.length * 0.5), sd(p2 - f * me.length * 0.5), f.dot(g.normalized_or_zero()), nav.out_rudder, nav.out_throttle);
+                            sd(p2 + f * me.length * 0.5), sd(p2 - f * me.length * 0.5), gd(p2), gd(p2 + f * me.length * 0.5), gd(p2 - f * me.length * 0.5),
+                            f.dot(g.normalized_or_zero()), nav.out_rudder, nav.out_throttle);
                     }
                 }
                 (false, Some((t0, p0, why))) => {
@@ -3150,15 +3285,22 @@ impl World {
         let Some(me) = self.snap.get(b.ship_id).copied().filter(|s| s.alive) else { return };
         let Some(en) = self.teams.get(&b.team).map(|h| &h.enemies) else { return };
         let shells = pm.bind().shells_near(me.p2(), dodge::QUERY_M, b.team);
-        if let Some(t) = shells.iter().map(|(_, tr)| *tr).reduce(f32::max) {
+        let at = |s: &ShipState, tr: f32| s.p2() + Vector2::new(s.vel.x, s.vel.z) * tr;
+        let ours = |e: &crate::projectile::manager::ShellLandingEntry, tr: f32| {
+            let land = Vector2::new(e.landing_x, e.landing_z);
+            let d = land.distance_to(at(&me, tr));
+            !shell_attr_on() || !self.snap.allies_of(me.team).any(|a| a.id != me.id && land.distance_to(at(a, tr)) < d)
+        };
+        let aimed: Vec<_> = shells.iter().filter(|(e, tr)| ours(e, *tr)).collect();
+        if let Some(t) = aimed.iter().map(|(_, tr)| *tr).reduce(f32::max) {
             b.fired_on_until = b.fired_on_until.max(now + t as f64);
         }
-        for (e, tr) in &shells {
+        for (e, tr) in &aimed {
             if let Some(src) = shell_source(en, e).filter(|_| !e.secondary) {
                 b.reads.note(src.id, now + *tr as f64, e.is_he);
             }
         }
-        if let Some((e, _)) = shells.iter().max_by(|a, b| a.0.caliber.total_cmp(&b.0.caliber)) {
+        if let Some((e, _)) = aimed.iter().max_by(|a, b| a.0.caliber.total_cmp(&b.0.caliber)) {
             let from = (-e.landing_vx).atan2(-e.landing_vz);
             self.tel.angling(&b.name, e.is_he, stance::wrap(from - me.heading()).abs().to_degrees());
         }

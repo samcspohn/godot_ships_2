@@ -17,6 +17,7 @@ mod arc;
 pub(crate) mod hull;
 mod path;
 mod rollout;
+mod search;
 mod ships_avoid;
 mod steering;
 mod update;
@@ -35,6 +36,10 @@ pub const DODGE_COMMITMENT_BIAS: f32 = 150.0;
 
 
 pub const SOFT_TERRAIN_PENALTY: f32 = 15.0;
+pub(crate) fn ram_cost_s() -> f32 {
+    static C: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("SHIPS_RAM_COST").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0))
+}
 
 /// Preferred stand-off on top of hull clearance. The corridor is searched at
 /// the hull's true minimum — padding the *search* does not buy margin, it
@@ -85,6 +90,8 @@ pub(crate) struct SteerCache {
     pub choice: SteeringChoice,
     pub at: f32,
     pub commit_t: f32,
+    /// The plan's first end-on touch; it is searched again there.
+    pub ram_t: f32,
     pub aim: Option<Vector2>,
     pub follow_throttle: i32,
     pub desired_throttle: i32,
@@ -273,13 +280,30 @@ pub struct ShipNavigator {
     /// least one candidate arc, i.e. navigation was hard-overridden; stance's
     /// throttle cap stands down so it cannot spoil the dodge.
     pub(crate) torpedo_override_active: bool,
-    /// Steering may plan onto land and back off it (Bounce).
-    pub(crate) allow_bounce: bool,
-    /// steer_clock when a Bounce plan was last chosen.
-    pub(crate) bounce_at: f32,
+    /// Steering may plan through end-on touches of land.
+    pub(crate) allow_ram: bool,
+    pub(crate) rest: Option<Box<search::RestTable>>,
+    pub(crate) last_move: Option<(search::Move, f32)>,
+    pub steer_goal: &'static str,
+    /// Lab A/B: false sends stance headings and at-target stops to the candidate list.
+    pub(crate) search_heading: bool,
+    /// Match A/B: every goal goes to the candidate list.
+    pub search_off: bool,
+    pub trace: bool,
+    /// steer_clock when a plan touching land end-on was last chosen.
+    pub(crate) ram_at: f32,
     /// The emergency began on land contact (not forced by the behaviour layer).
     pub(crate) emergency_touch: bool,
     pub(crate) quick_exited: bool,
+    /// Which emergency driver steered this tick: escape / astern_wp / backout.
+    pub(crate) emergency_mode: &'static str,
+    /// Last steering pass: plans stopped by a side-on touch, plans driving through end-on touches.
+    pub(crate) steer_rejects: (u16, u16),
+    /// Keel depth (m) hull contact is tested at; 0 tests plain land.
+    pub(crate) draft: f32,
+    /// Last steering pass: which path decided, and the best ahead / astern costs it scored.
+    pub(crate) steer_why: &'static str,
+    pub(crate) steer_costs: (f32, f32),
 
 
 
@@ -398,10 +422,21 @@ impl IRefCounted for ShipNavigator {
             steer_clock: 0.0,
             engine_commit_timer: 0.0,
             torpedo_override_active: false,
-            allow_bounce: false,
-            bounce_at: f32::NEG_INFINITY,
+            allow_ram: false,
+            rest: None,
+            last_move: None,
+            steer_goal: "",
+            search_heading: true,
+            search_off: false,
+            trace: false,
+            ram_at: f32::NEG_INFINITY,
             emergency_touch: false,
             quick_exited: false,
+            emergency_mode: "escape",
+            steer_rejects: (0, 0),
+            draft: 0.0,
+            steer_why: "none",
+            steer_costs: (f32::INFINITY, f32::INFINITY),
             threat_registry: None,
             threat_team: -1,
             threat_radius: 0.0,
@@ -489,6 +524,43 @@ impl ShipNavigator {
     #[func]
     fn set_grounded(&mut self, grounded: bool) {
         self.grounded = grounded;
+    }
+
+    #[func]
+    fn set_allow_ram(&mut self, on: bool) {
+        self.allow_ram = on;
+    }
+
+    /// Closed loop: this navigator steers its own hull model against its map for `seconds` from the fed state.
+    /// Per tick: x, z, heading, speed, grounded, rudder, throttle, bouncing, emergency.
+    #[func]
+    fn drive_check(&mut self, seconds: f32, trace: bool) -> PackedFloat32Array {
+        let mut out = Vec::new();
+        let Some(map) = self.map.clone() else { return PackedFloat32Array::new() };
+        let mut h = self.hull_now();
+        let mut grounded = self.grounded;
+        let dt = hull::PHYSICS_DT;
+        let mut t = 0.0;
+        while t < seconds {
+            let power = throttle_to_speed_fraction(self.out_throttle);
+            {
+                let m = map.bind();
+                h.step_land(&self.params, self.out_rudder, power, dt, &mut grounded, &|q: Vector2| m.hull_land(self.draft, q.x, q.y));
+            }
+            self.grounded = grounded;
+            self.state = ShipState { position: h.pos, velocity: h.vel, heading: h.heading, angular_velocity_y: h.yaw,
+                current_rudder: h.rudder, current_speed: h.speed(), engine_power: h.power };
+            self.update(dt);
+            t += dt;
+            if trace && !matches!(self.steer_why, "cached" | "safe") {
+                let wp = self.current_path.waypoints.get(self.current_wp_index.max(0) as usize).copied().unwrap_or(self.target.position);
+                godot_print!("  t={t:5.1} why={} side/ram={:?} wp=({:.0},{:.0}) out=({:.2},{}) costs=({:.0},{:.0})", self.steer_why, self.steer_rejects,
+                    wp.x, wp.y, self.out_rudder, self.out_throttle, self.steer_costs.0, self.steer_costs.1);
+            }
+            out.extend_from_slice(&[h.pos.x, h.pos.y, h.heading, h.speed(), grounded as u8 as f32, self.out_rudder,
+                self.out_throttle as f32, self.ramming() as u8 as f32, (self.nav_state == NavState::Emergency) as u8 as f32]);
+        }
+        PackedFloat32Array::from(&out[..])
     }
 
     #[func]
@@ -650,6 +722,11 @@ impl ShipNavigator {
             engine_power,
             delta,
         );
+    }
+
+    #[func]
+    fn set_search_heading(&mut self, on: bool) {
+        self.search_heading = on;
     }
 
     #[func]

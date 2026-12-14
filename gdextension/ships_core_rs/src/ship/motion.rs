@@ -44,7 +44,8 @@ pub fn control(p: &ShipParams, h: &mut Helm, fwd: Vector2, vel: Vector2, cmd_rud
     h.rudder = if p.rudder_response_time > 0.001 { move_toward_f(h.rudder, cmd_rudder, dt / p.rudder_response_time) } else { cmd_rudder };
     let right = Vector2::new(-fwd.y, fwd.x);
     let cs = clamp_f(vel.dot(fwd), -max, max);
-    if h.grounded {
+    // Thrust that drives off the land builds at the normal rate.
+    if h.grounded && !away.is_some_and(|a| fwd.dot(a) * target_power > 0.0) {
         h.power = move_toward_f(h.power, 0.0, dt * GROUND_BLEED);
     }
     let ar = h.rudder.abs();

@@ -2,6 +2,8 @@ use godot::prelude::*;
 use std::f64::consts::PI;
 
 use super::hull::{rudder_to_heading, Hull};
+use super::rollout::sense_rudder;
+use super::search::{Goal, SearchCtx};
 use super::{
     ShipNavigator, SteerCache, SteeringChoice, ThreatEval, DODGE_COMMITMENT_BIAS, DODGE_COMMITMENT_DURATION,
     PARKED_SPEED_THRESHOLD, SOFT_TERRAIN_PENALTY, TORPEDO_VIRTUAL_CALIBER,
@@ -15,18 +17,18 @@ const STEER_REUSE_DRIFT_RAD: f32 = 0.05;
 const STEER_REUSE_TARGET_M: f32 = 25.0;
 
 /// Seconds added to a reverse arc the behaviour forbade: still a way out when every ahead arc is blocked.
-const FORBID_REVERSE_PENALTY_S: f32 = 120.0;
+pub(crate) const FORBID_REVERSE_PENALTY_S: f32 = 120.0;
 /// Charged for reversing the engine order, so near-equal plans do not alternate ahead and astern.
-const THROTTLE_FLIP_PENALTY_S: f32 = 4.0;
+pub(crate) const THROTTLE_FLIP_PENALTY_S: f32 = 4.0;
 /// Inside the commitment window only running aground everywhere else reverses the engines.
-const ENGINE_COMMIT_PENALTY_S: f32 = 120.0;
+pub(crate) const ENGINE_COMMIT_PENALTY_S: f32 = 120.0;
 const REVERSE_EXTRA_HOLD_S: f32 = 8.0;
 /// Hold value meaning: no held command, the follower steers from the start.
 const FOLLOW_NOW: f32 = -1.0;
-/// Charged for putting the rudder over the other way: with the goal astern both sides score alike.
-const RUDDER_FLIP_PENALTY_S: f32 = 3.0;
-/// A brush with land late in a rollout, after the ship would have replanned.
-const LATE_HIT_PENALTY_S: f32 = 30.0;
+/// Candidate list only: it lacks the search's first-command output and commitment, so near-equal ram candidates flip.
+const RAM_TIER_S: f32 = 1000.0;
+/// Floor of the charge for putting the rudder over the other way (its travel time): with the goal astern both sides score alike.
+pub(crate) const RUDDER_FLIP_PENALTY_S: f32 = 3.0;
 
 impl ShipNavigator {
     /// Torpedo hits along an arc; shells are stance's business.
@@ -202,11 +204,13 @@ impl ShipNavigator {
                 inputs.end_t = arc.last().map_or(0.0, |p| p.time);
                 self.winning_arc = arc;
                 self.winning_arc_inputs = inputs;
+                self.steer_why = "ships";
                 return choice;
             }
         }
 
         if terrain_safe && !torpedo_near {
+            self.steer_why = "safe";
             let fast_path_lookahead = self.params.turning_circle_radius * 1.5;
             self.set_winning_arc(
                 self.predict_arc_internal(desired_rudder, desired_throttle, fast_path_lookahead), desired_rudder, desired_throttle);
@@ -249,7 +253,6 @@ impl ShipNavigator {
             aim: Option<Vector2>,
             /// Seconds the command is held past bow-on before the follower takes over.
             hold: f32,
-            bounce: bool,
         }
 
         // Any torpedo in the obstacle set puts the candidate list into override
@@ -257,8 +260,12 @@ impl ShipNavigator {
         // real test needs the simulated arcs, which do not exist yet.
         let torpedoes_present = self.obstacles.values().any(|o| o.is_torpedo());
 
+        self.steer_why = "other";
+        self.steer_costs = (f32::INFINITY, f32::INFINITY);
+        self.steer_rejects = (0, 0);
         if let Some(c) = cache.filter(|c| !torpedoes_present && !wp_is_virtual && self.plan_still_holds(c, desired_throttle, wp_target)) {
             let mut choice = c.choice;
+            choice.rudder = sense_rudder(self.state.current_speed, choice.throttle, choice.rudder);
             if self.steer_clock - c.at >= c.commit_t {
                 let bow_at = c.aim.unwrap_or(wp_target);
                 let d = bow_at - self.state.position;
@@ -268,6 +275,7 @@ impl ShipNavigator {
                 choice.throttle = c.follow_throttle;
             }
             self.steer_cache = Some(c);
+            self.steer_why = "cached";
             self.perf_last_steering_candidates_simulated = 0;
             return choice;
         }
@@ -281,11 +289,11 @@ impl ShipNavigator {
                 let r = clamp_f(r, -1.0, 1.0);
                 if candidates
                     .iter()
-                    .any(|c| (c.rudder - r).abs() < 0.05 && c.throttle == t && c.aim == aim && c.hold == hold && !c.bounce)
+                    .any(|c| (c.rudder - r).abs() < 0.05 && c.throttle == t && c.aim == aim && c.hold == hold)
                 {
                     return;
                 }
-                candidates.push(Candidate { rudder: r, throttle: t, aim, hold, bounce: false });
+                candidates.push(Candidate { rudder: r, throttle: t, aim, hold });
             };
 
             for &off in rudder_offsets.iter() {
@@ -338,11 +346,6 @@ impl ShipNavigator {
             }
         }
 
-        if self.allow_bounce && !torpedoes_present && sdf_here < soft_clearance {
-            for r in [1.0, -1.0, 0.6, -0.6] {
-                candidates.push(Candidate { rudder: r, throttle: 4, aim: None, hold: 0.0, bounce: true });
-            }
-        }
         let n_candidates = candidates.len();
         steering_candidates_total = n_candidates as i32;
 
@@ -358,8 +361,30 @@ impl ShipNavigator {
             vec![self.target.position]
         };
         let follow_throttle = if desired_throttle == 0 { 1 } else { desired_throttle };
-        // Starting inside clearance, only getting closer counts.
-        let rollout_limit = hard_clearance.min(sdf_here - 10.0);
+        let goal = if torpedoes_present || self.search_off {
+            None
+        } else if self.target.heading_weight > 0.5 {
+            self.search_heading.then_some(Goal::Heading(self.target.heading))
+        } else if wp_is_virtual && desired_throttle == 0 {
+            self.search_heading.then_some(Goal::Stop)
+        } else {
+            Some(Goal::Route)
+        };
+        self.steer_goal = match (goal, torpedoes_present) {
+            (_, true) => "torp",
+            (Some(Goal::Heading(_)), _) => "heading",
+            (Some(Goal::Stop), _) => "stop",
+            (Some(Goal::Route), _) => "route",
+            (None, _) if self.target.heading_weight > 0.5 => "heading_old",
+            (None, _) if self.search_off && !(wp_is_virtual && desired_throttle == 0) => "route_old",
+            (None, _) => "stop_old",
+        };
+        if let Some(goal) = goal {
+            let c = SearchCtx { goal, route: &route, ahead_throttle: follow_throttle.max(1), order: desired_throttle, soft_clearance, hard_clearance, sdf_here };
+            if let Some(choice) = self.steer_by_search(&c, desired_rudder, desired_throttle, wp_target) {
+                return choice;
+            }
+        }
         let mut blocked: Option<(usize, f32, f32, Vec<ArcPoint>)> = None;
 
         // --- Heading-weight mode (normal path only) ---
@@ -381,7 +406,7 @@ impl ShipNavigator {
             nav_score: f32,
             threats: ThreatEval,
             any_obs_collision: bool,
-            rollout: Option<(Vec<ArcPoint>, f32)>,
+            rollout: Option<(Vec<ArcPoint>, f32, f32)>,
             cand: usize,
         }
         const MAX_PASS_ENTRIES: usize = 48;
@@ -392,35 +417,15 @@ impl ShipNavigator {
         // Per-candidate scoring loop
         // =========================================================
         for i in 0..n_candidates {
-            let (mut cand_rudder, mut cand_throttle) = (candidates[i].rudder, candidates[i].throttle);
-            let bounce = if candidates[i].bounce {
-                let hold_h = if has_heading_weight { self.target.heading } else { self.state.heading };
-                let want = |q: Vector2| if wp_is_virtual { hold_h } else { let d = wp_target - q; d.x.atan2(d.y) };
-                let mb = self.map.as_ref().map(|m| m.bind());
-                match mb.as_deref().filter(|m| m.is_built()).and_then(|m| self.bounce(m, cand_rudder, cand_throttle, &want)) {
-                    Some(b) => {
-                        (cand_rudder, cand_throttle) = (b.rudder, b.throttle);
-                        Some(b)
-                    }
-                    None => {
-                        steering_terrain_rejects += 1;
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
-
+            let (cand_rudder, cand_throttle) = (candidates[i].rudder, candidates[i].throttle);
             if wp_is_virtual {
                 // ---- At-destination: score by heading alignment time ----
                 // predict_arc_internal gives a free-running arc not tied to a waypoint
                 // arrival condition, avoiding the symmetric-scoring tie that the old
                 // virtual-waypoint approach produced.
-                let bounce_t = bounce.as_ref().map(|b| b.ro.commit_t);
-                let arc = match (bounce, candidates[i].aim) {
-                    (Some(b), _) => b.ro.points,
-                    (None, Some(aim)) => self.predict_arc_to_heading(cand_rudder, cand_throttle, aim, sim_lookahead, sim_max_time, false),
-                    (None, None) => self.predict_arc_internal(cand_rudder, cand_throttle, sim_lookahead),
+                let arc = match candidates[i].aim {
+                    Some(aim) => self.predict_arc_to_heading(cand_rudder, cand_throttle, aim, sim_lookahead, sim_max_time, false),
+                    None => self.predict_arc_internal(cand_rudder, cand_throttle, sim_lookahead),
                 };
                 if arc.len() < 2 {
                     steering_short_arc_rejects += 1;
@@ -438,17 +443,18 @@ impl ShipNavigator {
                 // penalising multi-point turns near the coastline.
                 let mut terrain_blocked = false;
                 let mut soft_min_sdf = f32::INFINITY;
-                if let Some(map) = self.map.as_ref().filter(|_| bounce_t.is_none()) {
+                if let Some(map) = self.map.as_ref() {
                     let mb = map.bind();
                     if mb.is_built() {
                         let mut arc_dist = 0.0f32;
                         let mut prev = arc[0].position;
                         let sdf_at = |q: Vector2| mb.get_distance_impl(q.x, q.y);
-                        let touches = |pt: &ArcPoint, d: f32| {
+                        let ground_at = |q: Vector2| mb.hull_ground(self.draft, q.x, q.y);
+                        let touches = |pt: &ArcPoint| {
                             Hull { pos: pt.position, vel: Vector2::ZERO, heading: pt.heading, yaw: 0.0, rudder: 0.0, power: 0.0 }
-                                .touches(&self.params, d, &sdf_at)
+                                .touches(&self.params, ground_at(pt.position), &ground_at)
                         };
-                        let mut start_touch = touches(&arc[0], sdf_here);
+                        let mut start_touch = touches(&arc[0]);
                         for pt in &arc {
                             arc_dist += pt.position.distance_to(prev);
                             prev = pt.position;
@@ -456,7 +462,7 @@ impl ShipNavigator {
                                 break; // beyond immediate re-eval horizon
                             }
                             let sdf = sdf_at(pt.position);
-                            let touch = touches(pt, sdf);
+                            let touch = touches(pt);
                             start_touch &= touch;
                             if sdf < hard_clearance || touch && !start_touch {
                                 terrain_blocked = true;
@@ -482,8 +488,8 @@ impl ShipNavigator {
                 } else {
                     hold_h
                 };
-                let mut nav_score = bounce_t.unwrap_or(f32::INFINITY);
-                for pt in arc.iter().filter(|_| bounce_t.is_none()) {
+                let mut nav_score = f32::INFINITY;
+                for pt in arc.iter() {
                     if angle_difference(pt.heading, effective_target_h).abs() < HEADING_ALIGN_THRESH {
                         nav_score = pt.time;
                         break;
@@ -536,16 +542,10 @@ impl ShipNavigator {
                 }
             } else {
                 // ---- Normal: hold the command, then the follower, on the true hull ----
-                let ro = match bounce {
-                    Some(mut b) => {
-                        b.ro.cost = b.ro.commit_t + self.route_left(&b.end, &route, follow_throttle);
-                        b.ro
-                    }
-                    None => {
-                        let mb = self.map.as_ref().map(|m| m.bind());
-                        let map = mb.as_deref().filter(|m| m.is_built());
-                        self.rollout(map, &route, cand_rudder, cand_throttle, candidates[i].hold, candidates[i].aim, follow_throttle, rollout_limit)
-                    }
+                let ro = {
+                    let mb = self.map.as_ref().map(|m| m.bind());
+                    let map = mb.as_deref().filter(|m| m.is_built());
+                    self.rollout(map, &route, cand_rudder, cand_throttle, candidates[i].hold, candidates[i].aim, follow_throttle)
                 };
                 if ro.points.len() < 2 {
                     steering_short_arc_rejects += 1;
@@ -553,8 +553,9 @@ impl ShipNavigator {
                 }
                 steering_candidates_simulated += 1;
                 steering_arc_points_simulated += ro.points.len() as i32;
-                if ro.hit_t <= ro.veto_t {
+                if ro.hit_t.is_finite() {
                     steering_terrain_rejects += 1;
+                    self.steer_rejects.0 += 1;
                     if blocked.as_ref().is_none_or(|b| ro.hit_t > b.1 || (ro.hit_t == b.1 && ro.min_sdf > b.2)) {
                         blocked = Some((i, ro.hit_t, ro.min_sdf, ro.points));
                     }
@@ -562,8 +563,9 @@ impl ShipNavigator {
                 }
                 let arc = &ro.points;
                 let mut nav_score = ro.cost;
-                if ro.hit_t.is_finite() {
-                    nav_score += LATE_HIT_PENALTY_S;
+                if ro.rams > 0 {
+                    nav_score += RAM_TIER_S;
+                    self.steer_rejects.1 += 1;
                 }
 
                 if has_heading_weight {
@@ -627,12 +629,12 @@ impl ShipNavigator {
                         nav_score,
                         threats,
                         any_obs_collision: obs_col,
-                        rollout: Some((ro.points, ro.commit_t)),
+                        rollout: Some((ro.points, ro.commit_t, if ro.touch0 { 0.0 } else { ro.ram_t })),
                         cand: i,
                     });
                 }
             }
-        } // end candidate loop
+        }
 
         // =========================================================
         // Terrain-blocked fallback
@@ -642,7 +644,8 @@ impl ShipNavigator {
         if pass_data.is_empty() && blocked.is_some() {
             // Every plan meets land; take the one that meets it last.
             let (i, _, _, points) = blocked.unwrap();
-            result.rudder = candidates[i].rudder;
+            self.steer_why = "blocked";
+            result.rudder = sense_rudder(self.state.current_speed, candidates[i].throttle, candidates[i].rudder);
             result.throttle = candidates[i].throttle;
             result.collision_imminent = true;
             result.scored = true;
@@ -657,6 +660,7 @@ impl ShipNavigator {
             return result;
         }
         if pass_data.is_empty() {
+            self.steer_why = "least_bad";
             let mut least_bad_sdf = f32::NEG_INFINITY;
             for i in 0..n_candidates {
                 let arc = self.predict_arc_internal(candidates[i].rudder, candidates[i].throttle, lookahead);
@@ -704,13 +708,14 @@ impl ShipNavigator {
         // into do not arm it.
         let mut nav_best_idx: usize = 0;
         let mut best_nav = f32::INFINITY;
+        let turning = sense_rudder(self.state.current_speed, self.out_throttle, self.out_rudder);
         for i in 0..pass_data.len() {
             if pass_data[i].any_obs_collision {
                 any_collision = true;
             }
             let mut score = pass_data[i].nav_score;
-            if self.out_rudder.abs() > 0.3 && pass_data[i].rudder * self.out_rudder < -0.09 {
-                score += RUDDER_FLIP_PENALTY_S;
+            if turning.abs() > 0.1 && pass_data[i].rudder * turning < -0.01 {
+                score += RUDDER_FLIP_PENALTY_S.max(2.0 * self.params.rudder_response_time);
             }
             if score < best_nav {
                 best_nav = score;
@@ -718,6 +723,11 @@ impl ShipNavigator {
             }
         }
 
+        self.steer_why = "scored";
+        for p in &pass_data {
+            let c = if p.throttle < 0 { &mut self.steer_costs.1 } else { &mut self.steer_costs.0 };
+            *c = c.min(p.nav_score);
+        }
         let nav_best_hit = pass_data[nav_best_idx].threats.torpedo_score > 0.0;
 
         // Latch through the commitment window.  Mid-dodge, the nav arc goes clean
@@ -769,23 +779,25 @@ impl ShipNavigator {
             }
         }
 
-        result.rudder = pass_data[best_idx as usize].rudder;
+        let sense = pass_data[best_idx as usize].rudder;
         result.throttle = pass_data[best_idx as usize].throttle;
-        if candidates[pass_data[best_idx as usize].cand].bounce {
-            self.bounce_at = self.steer_clock;
-        }
+        result.rudder = if pass_data[best_idx as usize].rollout.is_some() { sense_rudder(self.state.current_speed, result.throttle, sense) } else { sense };
 
         result.scored = true;
         match pass_data[best_idx as usize].rollout.take() {
-            Some((points, commit_t)) => {
+            Some((points, commit_t, ram_t)) => {
+                if ram_t.is_finite() {
+                    self.ram_at = self.steer_clock;
+                }
                 self.winning_arc_inputs = self.arc_inputs(result.rudder, result.throttle, commit_t);
                 self.winning_arc = points;
                 if !torpedoes_present && !torpedoes_threaten {
                     let ci = pass_data[best_idx as usize].cand;
                     self.steer_cache = Some(SteerCache {
-                        choice: SteeringChoice { collision_imminent: any_collision || result.rudder != desired_rudder || result.throttle != desired_throttle, ..result },
+                        choice: SteeringChoice { rudder: sense, collision_imminent: any_collision || result.rudder != desired_rudder || result.throttle != desired_throttle, ..result },
                         at: self.steer_clock,
                         commit_t,
+                        ram_t,
                         aim: candidates[ci].aim,
                         follow_throttle,
                         desired_throttle,
@@ -830,10 +842,82 @@ impl ShipNavigator {
         result
     }
 
+    fn steer_by_search(&mut self, c: &SearchCtx, desired_rudder: f32, desired_throttle: i32, wp: Vector2) -> Option<SteeringChoice> {
+        let map = self.map.clone()?;
+        if self.allow_ram {
+            self.ensure_rest_table();
+        }
+        let plan = {
+            let mb = map.bind();
+            if !mb.is_built() {
+                return None;
+            }
+            self.search_steering(&mb, c)
+        };
+        let Some(plan) = plan else {
+            self.steer_why = "follow";
+            let arc = self.predict_arc_internal(desired_rudder, desired_throttle, self.get_lookahead_distance());
+            self.set_winning_arc(arc, desired_rudder, desired_throttle);
+            self.perf_last_steering_candidates_simulated = 0;
+            return Some(SteeringChoice { rudder: desired_rudder, throttle: desired_throttle, collision_imminent: false, scored: false });
+        };
+        let (rudder, order, forced) = plan.first.unwrap_or((0.0, 0, false));
+        let hold = plan.mv.sense != 0 && !forced && plan.commit_t > 0.0;
+        if self.trace {
+            godot_print!("nav5 t={:.1} goal={:?} want_thr={} pos=({:.0},{:.0}) hdg={:.0} v={:.1} sdf={:.0} -> {} mv={:?} out=({:.2},{},{}) cost={:.0} commit={:.1} ram_t={:.1}",
+                self.steer_clock, c.goal, desired_throttle, self.state.position.x, self.state.position.y, self.state.heading.to_degrees(), self.state.velocity.length(),
+                c.sdf_here, plan.why, plan.mv, rudder, order, forced, plan.cost, plan.commit_t, plan.ram_t);
+        }
+        self.steer_why = plan.why;
+        self.last_move = Some((plan.mv, self.steer_clock));
+        self.steer_rejects = (plan.dropped, plan.ram_paths);
+        self.steer_costs = if plan.mv.astern { (f32::INFINITY, plan.cost) } else { (plan.cost, f32::INFINITY) };
+        if plan.ram_t.is_finite() {
+            self.ram_at = self.steer_clock;
+        }
+        self.perf_last_steering_candidates_total = plan.segments;
+        self.perf_last_steering_candidates_simulated = plan.segments;
+        self.perf_last_steering_terrain_rejects = plan.dropped as i32;
+        self.perf_last_steering_short_arc_rejects = 0;
+        self.perf_last_steering_arc_points_simulated = plan.points.len() as i32;
+        let choice = SteeringChoice { rudder, throttle: order, collision_imminent: hold || order != desired_throttle, scored: true };
+        self.winning_arc_inputs = self.arc_inputs(rudder, order, plan.commit_t);
+        self.winning_arc = plan.points;
+        let aim = match c.goal {
+            Goal::Stop => {
+                self.steer_cache = None;
+                return Some(choice);
+            }
+            Goal::Route => None,
+            Goal::Heading(b) => {
+                let b = if plan.follow_astern { b + PI as f32 } else { b };
+                Some(self.state.position + Vector2::new(b.sin(), b.cos()) * 20000.0)
+            }
+        };
+        let t = &self.target;
+        self.steer_cache = Some(SteerCache {
+            choice: SteeringChoice { rudder: if hold { plan.mv.sense as f32 } else { rudder }, ..choice },
+            at: self.steer_clock,
+            commit_t: if hold { plan.commit_t } else { 0.0 },
+            ram_t: plan.ram_t,
+            aim,
+            follow_throttle: plan.follow_order,
+            desired_throttle,
+            wp,
+            target: t.position,
+            target_heading: t.heading,
+            hold_radius: t.hold_radius,
+            heading_weight: t.heading_weight,
+            prefer_reverse: t.prefer_reverse,
+            forbid_reverse: t.forbid_reverse,
+        });
+        Some(choice)
+    }
+
     fn plan_still_holds(&self, c: &SteerCache, desired_throttle: i32, wp: Vector2) -> bool {
         let t = &self.target;
         let elapsed = self.steer_clock - c.at;
-        if elapsed >= STEER_REUSE_MAX_S
+        if elapsed >= STEER_REUSE_MAX_S.min(c.ram_t)
             || desired_throttle != c.desired_throttle
             || wp.distance_to(c.wp) > STEER_REUSE_TARGET_M
             || t.position.distance_to(c.target) > STEER_REUSE_TARGET_M

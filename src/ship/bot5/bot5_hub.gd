@@ -240,6 +240,7 @@ func _register(ship: Ship, cfg: Dictionary) -> void:
 		reverse_speed_ratio = kp.reverse_speed_ratio,
 		length = mv.ship_length,
 		beam = mv.ship_beam,
+		draft = mv.ship_draft,
 		turn_speed_loss = kp.turn_speed_loss,
 		linear_drag = mv.BASE_DRAG,
 		turn_tightening = kp.slow_speed_turn_tightening,

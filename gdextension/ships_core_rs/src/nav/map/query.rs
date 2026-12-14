@@ -114,6 +114,43 @@ impl NavigationMap {
         self.sample_bilinear(gx, gz)
     }
 
+    fn in_grid(&self, x: f32, z: f32) -> Option<(f32, f32)> {
+        let (gx, gz) = self.world_to_grid(x, z);
+        (gx >= 0.0 && gz >= 0.0 && gx < self.grid_width as f32 && gz < self.grid_height as f32).then_some((gx, gz))
+    }
+
+    /// Distance to the deepest registered keel's touch line; plain land distance without one.
+    pub(crate) fn ground_distance(&self, x: f32, z: f32) -> f32 {
+        match self.in_grid(x, z).filter(|_| !self.ground_grid.is_empty()) {
+            Some((gx, gz)) => self.sample_grid_bilinear(&self.ground_grid, gx, gz),
+            None => self.get_distance_impl(x, z),
+        }
+    }
+
+    /// Negative where a keel of `draft` m touches; inside the deepest keel's band but clear of this one, 0.
+    pub(crate) fn hull_ground(&self, draft: f32, x: f32, z: f32) -> f32 {
+        let d = self.ground_distance(x, z);
+        if d >= 0.0 || draft <= 0.0 || self.ground_grid.is_empty() {
+            return d;
+        }
+        match self.in_grid(x, z) {
+            Some((gx, gz)) if self.sample_grid_bilinear(&self.floor_grid, gx, gz) <= -draft => 0.0,
+            _ => d,
+        }
+    }
+
+    /// `hull_ground` with the outward normal where it touches.
+    pub(crate) fn hull_land(&self, draft: f32, x: f32, z: f32) -> (f32, Vector2) {
+        let d = self.hull_ground(draft, x, z);
+        (d, if d < 0.0 { self.ground_gradient(x, z) } else { Vector2::ZERO })
+    }
+
+    pub(crate) fn ground_gradient(&self, x: f32, z: f32) -> Vector2 {
+        let h = self.cell_size * 0.5;
+        Vector2::new(self.ground_distance(x + h, z) - self.ground_distance(x - h, z),
+            self.ground_distance(x, z + h) - self.ground_distance(x, z - h)).normalized_or_zero()
+    }
+
     pub(crate) fn get_gradient_impl(&self, x: f32, z: f32) -> Vector2 {
         if !self.built {
             return Vector2::new(0.0, 0.0);

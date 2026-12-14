@@ -37,6 +37,11 @@ pub struct NavigationMap {
     /// coarse island mesh as its tallest vertex everywhere; this is what a
     /// shell-arc model should be tested against.
     pub(crate) height_mid_grid: Vec<f32>,
+    /// Collider surface height at each cell centre, underwater slopes included; FLOOR_DEEP where no collider.
+    pub(crate) floor_grid: Vec<f32>,
+    /// Signed distance to where the deepest registered keel (`ground_draft`) touches the floor.
+    pub(crate) ground_grid: Vec<f32>,
+    pub(crate) ground_draft: f32,
     /// World-space island collider triangles reaching above the waterline, for EdgeTrees.
     pub(crate) collider_tris: Vec<[Vector3; 3]>,
     /// Tallest cell in `height_grid`; bounds the shadow march.
@@ -74,6 +79,9 @@ impl IRefCounted for NavigationMap {
             height_grid: Vec::new(),
             shadow_height_grid: Vec::new(),
             height_mid_grid: Vec::new(),
+            floor_grid: Vec::new(),
+            ground_grid: Vec::new(),
+            ground_draft: 0.0,
             collider_tris: Vec::new(),
             max_terrain_height: 0.0,
             grid_width: 0,

@@ -6,6 +6,9 @@ use godot::classes::{
 
 use super::NavigationMap;
 
+/// Below any keel; also keeps bilinear floor samples sane next to open sea.
+pub(crate) const FLOOR_DEEP: f32 = -50.0;
+
 impl NavigationMap {
     pub(crate) fn build_from_collision_shapes_impl(&mut self, island_bodies: Array<Gd<Node3D>>) {
         // Calculate grid dimensions
@@ -31,6 +34,9 @@ impl NavigationMap {
         let mut height_grid = vec![0.0f32; total_usize];
         let mut height_mid = vec![0.0f32; total_usize];
         let mut tris: Vec<[Vector3; 3]> = Vec::new();
+        self.floor_grid = vec![FLOOR_DEEP; total_usize];
+        self.ground_grid.clear();
+        self.ground_draft = 0.0;
 
         let island_count = island_bodies.len();
         godot_print!("[NavigationMap] Processing {} island bodies...", island_count);
@@ -68,6 +74,7 @@ impl NavigationMap {
                                 tris.push([v0, v1, v2]);
                             }
                             self.rasterize_triangle(v0, v1, v2, &mut land_mask, &mut height_grid, &mut height_mid);
+                            self.rasterize_floor(v0, v1, v2);
                         }
                         godot_print!(
                             "[NavigationMap]     ConcavePolygon: {} tris, {} above waterline",
@@ -93,6 +100,7 @@ impl NavigationMap {
                                 let v2 = shape_transform * points[p + 1];
                                 tris.push([v0, v1, v2]);
                                 self.rasterize_triangle(v0, v1, v2, &mut land_mask, &mut height_grid, &mut height_mid);
+                                self.rasterize_floor(v0, v1, v2);
                             }
                         }
                         shapes_processed += 1;
@@ -193,6 +201,11 @@ impl NavigationMap {
         for (m, &h) in height_mid.iter_mut().zip(height_grid.iter()) {
             if *m <= 0.0 {
                 *m = h;
+            }
+        }
+        for (f, &h) in self.floor_grid.iter_mut().zip(height_grid.iter()) {
+            if h > 0.0 {
+                *f = f.max(h);
             }
         }
         self.height_mid_grid = height_mid;
@@ -401,6 +414,36 @@ impl NavigationMap {
             self.islands.len(),
             self.region_count
         );
+    }
+
+    /// Max collider height at each cell centre the triangle covers, or at its point nearest a centre within the cell.
+    fn rasterize_floor(&mut self, v0: Vector3, v1: Vector3, v2: Vector3) {
+        let g = [self.world_to_grid(v0.x, v0.z), self.world_to_grid(v1.x, v1.z), self.world_to_grid(v2.x, v2.z)];
+        let area = (g[1].0 - g[0].0) * (g[2].1 - g[0].1) - (g[1].1 - g[0].1) * (g[2].0 - g[0].0);
+        if area.abs() < 1.0e-4 {
+            return;
+        }
+        let lo_x = (g.iter().map(|p| p.0).fold(f32::INFINITY, f32::min) - 0.5).floor().max(0.0) as i32;
+        let hi_x = ((g.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max) + 0.5).ceil() as i32).min(self.grid_width - 1);
+        let lo_z = (g.iter().map(|p| p.1).fold(f32::INFINITY, f32::min) - 0.5).floor().max(0.0) as i32;
+        let hi_z = ((g.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max) + 0.5).ceil() as i32).min(self.grid_height - 1);
+        let ys = [v0.y, v1.y, v2.y];
+        for iz in lo_z..=hi_z {
+            for ix in lo_x..=hi_x {
+                let (px, pz) = (ix as f32 + 0.5, iz as f32 + 0.5);
+                let bary = |a: usize, b: usize| ((g[b].0 - g[a].0) * (pz - g[a].1) - (g[b].1 - g[a].1) * (px - g[a].0)) / area;
+                let w = [bary(1, 2), bary(2, 0), bary(0, 1)].map(|x| x.max(0.0));
+                let sum = w[0] + w[1] + w[2];
+                let w = w.map(|x| x / sum.max(1.0e-6));
+                let (qx, qz) = (w[0] * g[0].0 + w[1] * g[1].0 + w[2] * g[2].0, w[0] * g[0].1 + w[1] * g[1].1 + w[2] * g[2].1);
+                if (qx - px).abs() > 0.5 || (qz - pz).abs() > 0.5 {
+                    continue;
+                }
+                let y = w[0] * ys[0] + w[1] * ys[1] + w[2] * ys[2];
+                let i = (iz * self.grid_width + ix) as usize;
+                self.floor_grid[i] = self.floor_grid[i].max(y);
+            }
+        }
     }
 
     pub(crate) fn rasterize_triangle(
