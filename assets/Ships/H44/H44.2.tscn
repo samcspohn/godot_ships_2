@@ -261,60 +261,60 @@ transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 50.371582)
 [node name="Flood4" parent="Modules/FloodManager" index="3" unique_id=437283516]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 114.84939)
 
-[node name="500mmBarbette" parent="armor" parent_id_path=PackedInt32Array(947710615) index="0" unique_id=1101294386]
+[node name="500mmBarbette" parent="armor" parent_id_path=PackedInt32Array(1221471812) index="0" unique_id=138796510]
 layers = 0
 
-[node name="500mmBarbette_001" parent="armor" parent_id_path=PackedInt32Array(947710615) index="1" unique_id=1713444562]
+[node name="500mmBarbette_001" parent="armor" parent_id_path=PackedInt32Array(1221471812) index="1" unique_id=2101788414]
 layers = 0
 
-[node name="500mmBarbette_002" parent="armor" parent_id_path=PackedInt32Array(947710615) index="2" unique_id=1021896739]
+[node name="500mmBarbette_002" parent="armor" parent_id_path=PackedInt32Array(1221471812) index="2" unique_id=1351502211]
 layers = 0
 
-[node name="500mmBarbette_003" parent="armor" parent_id_path=PackedInt32Array(947710615) index="3" unique_id=1372611308]
+[node name="500mmBarbette_003" parent="armor" parent_id_path=PackedInt32Array(1221471812) index="3" unique_id=577667087]
 layers = 0
 
-[node name="Hull_Bow" parent="armor" parent_id_path=PackedInt32Array(947710615) index="4" unique_id=642496314]
+[node name="Hull_Bow" parent="armor" parent_id_path=PackedInt32Array(1221471812) index="4" unique_id=137990650]
 layers = 0
 
-[node name="Hull_CaseMate" parent="armor" parent_id_path=PackedInt32Array(947710615) index="5" unique_id=677008877]
+[node name="Hull_CaseMate" parent="armor" parent_id_path=PackedInt32Array(1221471812) index="5" unique_id=1293738156]
 layers = 0
 
-[node name="Hull_Citadel" parent="armor" parent_id_path=PackedInt32Array(947710615) index="6" unique_id=495081108]
+[node name="Hull_Citadel" parent="armor" parent_id_path=PackedInt32Array(1221471812) index="6" unique_id=102297098]
 layers = 0
 
-[node name="Hull_Stern" parent="armor" parent_id_path=PackedInt32Array(947710615) index="7" unique_id=597819139]
+[node name="Hull_Stern" parent="armor" parent_id_path=PackedInt32Array(1221471812) index="7" unique_id=684497658]
 layers = 0
 
-[node name="Superstructure" parent="armor" parent_id_path=PackedInt32Array(947710615) index="8" unique_id=255931470]
+[node name="Superstructure" parent="armor" parent_id_path=PackedInt32Array(1221471812) index="8" unique_id=1804519017]
 layers = 0
 
-[node name="GER_150mm_2b_gerat60_001" parent="TurretMount_GER_150mm_2b_gerat60_001" parent_id_path=PackedInt32Array(616866826) index="0" unique_id=400212711 instance=ExtResource("5_wrhyv")]
+[node name="GER_150mm_2b_gerat60_001" parent="TurretMount_GER_150mm_2b_gerat60_001" parent_id_path=PackedInt32Array(308016408) index="0" unique_id=400212711 instance=ExtResource("5_wrhyv")]
 slew_max_angle = 2.626235392597469
 
-[node name="GER_150mm_2b_gerat60_002" parent="TurretMount_GER_150mm_2b_gerat60_002" parent_id_path=PackedInt32Array(54900479) index="0" unique_id=431021323 instance=ExtResource("5_wrhyv")]
+[node name="GER_150mm_2b_gerat60_002" parent="TurretMount_GER_150mm_2b_gerat60_002" parent_id_path=PackedInt32Array(661014021) index="0" unique_id=431021323 instance=ExtResource("5_wrhyv")]
 slew_min_angle = 3.417154741899628
 
-[node name="GER_150mm_2b_gerat60_003" parent="TurretMount_GER_150mm_2b_gerat60_003" parent_id_path=PackedInt32Array(1421832215) index="0" unique_id=1033084673 instance=ExtResource("5_wrhyv")]
+[node name="GER_150mm_2b_gerat60_003" parent="TurretMount_GER_150mm_2b_gerat60_003" parent_id_path=PackedInt32Array(2095913899) index="0" unique_id=1033084673 instance=ExtResource("5_wrhyv")]
 slew_min_angle = 3.4732912142754624
 fire_arcs = Array[ExtResource("22_pjysk")]([SubResource("Resource_wdoen")])
 
-[node name="GER_150mm_2b_gerat60_004" parent="TurretMount_GER_150mm_2b_gerat60_004" parent_id_path=PackedInt32Array(832463931) index="0" unique_id=113999052 instance=ExtResource("5_wrhyv")]
+[node name="GER_150mm_2b_gerat60_004" parent="TurretMount_GER_150mm_2b_gerat60_004" parent_id_path=PackedInt32Array(1174101001) index="0" unique_id=113999052 instance=ExtResource("5_wrhyv")]
 slew_min_angle = 3.141593043004171
 slew_max_angle = 6.021385919380437
 fire_arcs = Array[ExtResource("22_pjysk")]([SubResource("Resource_86xt5")])
 
-[node name="GER_150mm_2b_gerat60_005" parent="TurretMount_GER_150mm_2b_gerat60_005" parent_id_path=PackedInt32Array(1637093101) index="0" unique_id=1420586022 instance=ExtResource("5_wrhyv")]
+[node name="GER_150mm_2b_gerat60_005" parent="TurretMount_GER_150mm_2b_gerat60_005" parent_id_path=PackedInt32Array(2067207318) index="0" unique_id=1420586022 instance=ExtResource("5_wrhyv")]
 slew_min_angle = 3.141592653589793
 slew_max_angle = 6.026241944195647
 
-[node name="GER_150mm_2b_gerat60_006" parent="TurretMount_GER_150mm_2b_gerat60_006" parent_id_path=PackedInt32Array(125711877) index="0" unique_id=986664618 instance=ExtResource("5_wrhyv")]
+[node name="GER_150mm_2b_gerat60_006" parent="TurretMount_GER_150mm_2b_gerat60_006" parent_id_path=PackedInt32Array(2142602944) index="0" unique_id=986664618 instance=ExtResource("5_wrhyv")]
 slew_max_angle = 2.8660305652799583
 
-[node name="GER_150mm_2b_gerat60_007" parent="TurretMount_GER_150mm_2b_gerat60_007" parent_id_path=PackedInt32Array(1435736164) index="0" unique_id=164467063 instance=ExtResource("5_wrhyv")]
+[node name="GER_150mm_2b_gerat60_007" parent="TurretMount_GER_150mm_2b_gerat60_007" parent_id_path=PackedInt32Array(1355468526) index="0" unique_id=164467063 instance=ExtResource("5_wrhyv")]
 slew_max_angle = 2.809894092904124
 fire_arcs = Array[ExtResource("22_pjysk")]([SubResource("Resource_nx45m")])
 
-[node name="TurretMount_GER_150mm_2b_gerat60_008" parent="." index="19" unique_id=766421378]
+[node name="TurretMount_GER_150mm_2b_gerat60_008" parent="." index="19" unique_id=908147838]
 transform = Transform3D(-1, 0, -3.8941437e-07, 0, 1, 0, 3.8941437e-07, 0, -1, -12.475, 12.056, 29.081)
 
 [node name="GER_150mm_2b_gerat60_008" parent="TurretMount_GER_150mm_2b_gerat60_008" index="0" unique_id=2057650557 instance=ExtResource("5_wrhyv")]
@@ -322,42 +322,42 @@ slew_min_angle = 0.26179938779914913
 slew_max_angle = 3.1415923
 fire_arcs = Array[ExtResource("22_pjysk")]([SubResource("Resource_n0aqy")])
 
-[node name="GER_150mm_2b_gerat60_009" parent="TurretMount_GER_150mm_2b_gerat60_009" parent_id_path=PackedInt32Array(281590324) index="0" unique_id=176158157 instance=ExtResource("5_wrhyv")]
+[node name="GER_150mm_2b_gerat60_009" parent="TurretMount_GER_150mm_2b_gerat60_009" parent_id_path=PackedInt32Array(970510293) index="0" unique_id=176158157 instance=ExtResource("5_wrhyv")]
 slew_min_angle = 0.2569433629839395
 slew_max_angle = 3.141592653589793
 
-[node name="GER_150mm_2b_gerat60_010" parent="TurretMount_GER_150mm_2b_gerat60_010" parent_id_path=PackedInt32Array(995321630) index="0" unique_id=399227871 instance=ExtResource("5_wrhyv")]
+[node name="GER_150mm_2b_gerat60_010" parent="TurretMount_GER_150mm_2b_gerat60_010" parent_id_path=PackedInt32Array(1531767179) index="0" unique_id=399227871 instance=ExtResource("5_wrhyv")]
 slew_min_angle = 3.605397782222539
 
-[node name="GER_150mm_2b_gerat60_011" parent="TurretMount_GER_150mm_2b_gerat60_011" parent_id_path=PackedInt32Array(1803559661) index="0" unique_id=1918872828 instance=ExtResource("5_wrhyv")]
+[node name="GER_150mm_2b_gerat60_011" parent="TurretMount_GER_150mm_2b_gerat60_011" parent_id_path=PackedInt32Array(93664504) index="0" unique_id=1918872828 instance=ExtResource("5_wrhyv")]
 slew_min_angle = 3.141592804585592
 slew_max_angle = 6.0558095441044095
 fire_arcs = Array[ExtResource("22_pjysk")]([SubResource("Resource_4ql0v")])
 
-[node name="GER_150mm_2b_gerat60_012" parent="TurretMount_GER_150mm_2b_gerat60_012" parent_id_path=PackedInt32Array(1641691775) index="0" unique_id=1461762075 instance=ExtResource("5_wrhyv")]
+[node name="GER_150mm_2b_gerat60_012" parent="TurretMount_GER_150mm_2b_gerat60_012" parent_id_path=PackedInt32Array(42738768) index="0" unique_id=1461762075 instance=ExtResource("5_wrhyv")]
 slew_max_angle = 2.677787524957047
 
-[node name="GER_150mm_2b_gerat60_013" parent="TurretMount_GER_150mm_2b_gerat60_013" parent_id_path=PackedInt32Array(1832769123) index="0" unique_id=333086198 instance=ExtResource("5_wrhyv")]
+[node name="GER_150mm_2b_gerat60_013" parent="TurretMount_GER_150mm_2b_gerat60_013" parent_id_path=PackedInt32Array(438290394) index="0" unique_id=333086198 instance=ExtResource("5_wrhyv")]
 slew_min_angle = 0.2273757630751767
 slew_max_angle = 3.1415925
 fire_arcs = Array[ExtResource("22_pjysk")]([SubResource("Resource_r7nol")])
 
-[node name="GER_150mm_2b_gerrat60" parent="TurretMount_GER_150mm_2b_gerrat60" parent_id_path=PackedInt32Array(324188066) index="0" unique_id=687386333 instance=ExtResource("5_wrhyv")]
+[node name="GER_150mm_2b_gerrat60" parent="TurretMount_GER_150mm_2b_gerrat60" parent_id_path=PackedInt32Array(935226492) index="0" unique_id=687386333 instance=ExtResource("5_wrhyv")]
 slew_min_angle = 3.656949914582117
 
-[node name="GER_500mm_2b_rf" parent="TurretMount_GER_500mm_2b_rf" parent_id_path=PackedInt32Array(1595927198) index="0" unique_id=503493759 instance=ExtResource("2_cp2yx")]
+[node name="GER_500mm_2b_rf" parent="TurretMount_GER_500mm_2b_rf" parent_id_path=PackedInt32Array(1010828232) index="0" unique_id=503493759 instance=ExtResource("2_cp2yx")]
 slew_min_angle = 3.735004599267865
 slew_max_angle = 2.548180707911721
 
-[node name="GER_500mm_2b_rf_001" parent="TurretMount_GER_500mm_2b_rf_001" parent_id_path=PackedInt32Array(1429853909) index="0" unique_id=1325563235 instance=ExtResource("2_cp2yx")]
+[node name="GER_500mm_2b_rf_001" parent="TurretMount_GER_500mm_2b_rf_001" parent_id_path=PackedInt32Array(618282055) index="0" unique_id=1325563235 instance=ExtResource("2_cp2yx")]
 slew_min_angle = 0.5934119456780721
 slew_max_angle = 5.689773361501515
 
-[node name="GER_500mm_2b_rf_002" parent="TurretMount_GER_500mm_2b_rf_002" parent_id_path=PackedInt32Array(924496668) index="0" unique_id=425284328 instance=ExtResource("2_cp2yx")]
+[node name="GER_500mm_2b_rf_002" parent="TurretMount_GER_500mm_2b_rf_002" parent_id_path=PackedInt32Array(189377216) index="0" unique_id=425284328 instance=ExtResource("2_cp2yx")]
 slew_min_angle = 3.735004599267865
 slew_max_angle = 2.548180707911721
 
-[node name="GER_500mm_2b_rf_003" parent="TurretMount_GER_500mm_2b_rf_003" parent_id_path=PackedInt32Array(1190894906) index="0" unique_id=650253781 instance=ExtResource("2_cp2yx")]
+[node name="GER_500mm_2b_rf_003" parent="TurretMount_GER_500mm_2b_rf_003" parent_id_path=PackedInt32Array(1596611582) index="0" unique_id=650253781 instance=ExtResource("2_cp2yx")]
 slew_min_angle = 0.5934119456780721
 slew_max_angle = 5.689773361501515
 
