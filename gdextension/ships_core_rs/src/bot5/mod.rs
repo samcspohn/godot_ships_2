@@ -1274,8 +1274,11 @@ impl World {
             self.bots[i].pinned = self.pinned(i, now);
             self.opened_lit(i, now);
             self.guns(i, now, dt, time_mult);
-            if self.guns_dark(i) {
+            if let Some(k) = self.guns_dark(i).filter(|_| self.bots[i].cmd.fire) {
                 self.bots[i].cmd.fire = false;
+                self.bots[i].last_gate = k;
+                *self.bots[i].gates.entry(k).or_default() += 1;
+                self.tel.count(k);
             }
             if self.bots[i].cmd.fire {
                 self.open_fire(i, now);
@@ -3262,14 +3265,15 @@ impl World {
             let sdf = |p: Vector2| self.map.as_ref().map_or(f32::NAN, |m| m.bind().get_distance_impl(p.x, p.y));
             let e = self.teams.get(&b.team).and_then(|h| h.enemies.live().min_by(|x, y| x.p2().distance_to(my).total_cmp(&y.p2().distance_to(my))));
             let asp = e.map_or(f32::NAN, |e| stance::wrap(stance::bearing(my, e.p2()) - me.heading()).abs().to_degrees());
-            godot_print!("helm5 t={:.0} {}#{} cls={:?} post={:?} act={} hold={} ast={} why={} hdg={:.0} want={:.0} v={:.1} cmd={} nav={} ns={} gr={} sdf={:.0} bow={:.0} stern={:.0} st_d={:.0} hr={:.0} asp={:.0} ed={:.0} dodge={} torp={} st_off={:.0} kite={} cover={} duel={}",
+            godot_print!("helm5 t={:.0} {}#{} cls={:?} post={:?} act={} hold={} ast={} why={} hdg={:.0} want={:.0} v={:.1} cmd={} nav={} ns={} gr={} sdf={:.0} bow={:.0} stern={:.0} st_d={:.0} hr={:.0} asp={:.0} ed={:.0} dodge={} torp={} st_off={:.0} kite={} cover={} duel={} gate={} fire={} seen={} rdy={}",
                 now, b.name, b.ship_id, me.class, b.plan.map(|p| p.posture), b.stance.active, b.stance.holding, b.stance.astern, b.stance.why,
                 me.heading().to_degrees(), b.stance.heading.to_degrees(), me.speed(), b.cmd.throttle, nav.out_throttle, nav.get_nav_state(),
                 b.inputs.grounded, sdf(my), sdf(my + f * (me.length * 0.5 + 30.0)), sdf(my - f * (me.length * 0.5 + 30.0)),
                 b.plan.map_or(f32::NAN, |p| p.station.distance_to(my)), b.plan.map_or(f32::NAN, |p| p.hold_radius), asp,
                 e.map_or(f32::NAN, |e| e.p2().distance_to(my)), b.dodge.active(now).map_or("-", |d| d.kind), nav.torpedo_override_active,
                 b.plan.zip(e).map_or(f32::NAN, |(p, e)| stance::wrap(stance::bearing(my, p.station) - stance::bearing(my, e.p2())).to_degrees()),
-                b.plan.is_some_and(|p| p.kite), b.plan.is_some_and(|p| p.cover), b.duel.map_or("-", |d| d.name));
+                b.plan.is_some_and(|p| p.kite), b.plan.is_some_and(|p| p.cover), b.duel.map_or("-", |d| d.name),
+                b.last_gate, b.cmd.fire, me.seen, b.inputs.ready_guns);
         }
         if now < b.fired_on_until && frame % 3 == 0 && std::env::var("SHIPS_BOT5_RUDDER_TRACE").is_ok() {
             godot_print!("rud5 {} t={:.1} land_in={:.1} cmd={:.2} rudder={:.2} yaw={:.2}deg/s hdg={:.1} thr={} dodge={} kite={}",
@@ -3403,26 +3407,28 @@ impl World {
         }
     }
 
-    fn guns_dark(&self, i: usize) -> bool {
+    fn guns_dark(&self, i: usize) -> Option<&'static str> {
         let b = &self.bots[i];
-        let (Some(p), Some(me)) = (b.plan, self.snap.get(b.ship_id)) else { return false };
+        let (Some(p), Some(me)) = (b.plan, self.snap.get(b.ship_id)) else { return None };
         if b.ram.and_then(|r| r.poke).is_some_and(|pk| pk.distance_to(me.p2()) <= 2.0 * POKE_TOL_M) {
-            return false;
+            return None;
         }
         if b.assign.dark_latch && !b.pinned && p.posture != Posture::Disengage {
-            return true;
+            return Some("dark_latch");
         }
         if me.seen {
-            return false;
+            return None;
         }
         match p.posture {
-            Posture::TorpRun | Posture::Disengage => true,
+            Posture::TorpRun => Some("dark_torp_run"),
+            Posture::Disengage => Some("dark_disengage"),
             Posture::Engage if p.cover => {
-                let (Some(vis), Some(h)) = (&self.vis, self.teams.get(&b.team)) else { return false };
+                let (Some(vis), Some(h)) = (&self.vis, self.teams.get(&b.team)) else { return None };
                 let vis = vis.bind();
                 vis.cell_of(me.p2()).is_none_or(|k| h.field.seen_at_all(&vis, k, me.conceal.max(me.gun_range)) && !h.field.shielded(&vis, k))
+                    .then_some("dark_cover_exposed")
             }
-            Posture::Engage => false,
+            Posture::Engage => None,
         }
     }
 
