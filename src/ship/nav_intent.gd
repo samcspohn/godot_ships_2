@@ -24,6 +24,9 @@ var throttle_override: int = -1
 ## maneuver/arrived zones is unaffected and governed by the navigator.
 var force_reverse: bool = false
 
+## Ahead gear only, bar collision and torpedo escapes: stance chose to turn rather than back.
+var forbid_reverse: bool = false
+
 ## Heading tolerance: acceptable heading error to consider settled (radians, default ~15°)
 var heading_tolerance: float = 0.2618
 
@@ -50,6 +53,12 @@ var directional: bool = false
 ## they travel toward the destination.  Terrain avoidance is always active.
 ## Intermediate values blend the two scoring modes proportionally.
 var heading_weight: float = 0.0
+
+## Circles the route must stay out of (centre, radius); empty leaves routing to the controller.
+var avoid_origins: PackedVector2Array = PackedVector2Array()
+var avoid_radii: PackedFloat32Array = PackedFloat32Array()
+## The navigator routes ignoring threat and detection: the destination was chosen for a safe approach angle.
+var free_route: bool = false
 
 
 ## Create a navigation intent

@@ -19,7 +19,7 @@ var torpedo_detection_range_override: float = -1.0
 var spotting_range_override: float = -1.0
 ## When > 0, same as spotting_range_override but sourced from Radar
 ## (8 000 m default).  Checked alongside spotting_range_override in
-## handle_spot and the no-LOS radar detection pass.
+## SpotPass.
 var radar_spotting_range_override: float = -1.0
 ## When > 0, ships within this distance spot each other unconditionally
 ## regardless of terrain or smoke.  Uses the max of both ships' values.
@@ -39,6 +39,7 @@ func from_bytes(data: PackedByteArray) -> void:
 	var reader = StreamPeerBuffer.new()
 	reader.data_array = data
 	radius = reader.get_float()
+	air_radius = reader.get_float()
 	bloom_duration = reader.get_float()
 	unspotted_bloom_duration = reader.get_float()
 	torpedo_detection_multiplier = reader.get_float()
@@ -50,6 +51,7 @@ func from_bytes(data: PackedByteArray) -> void:
 func to_bytes() -> PackedByteArray:
 	var writer = StreamPeerBuffer.new()
 	writer.put_float(radius)
+	writer.put_float(air_radius)
 	writer.put_float(bloom_duration)
 	writer.put_float(unspotted_bloom_duration)
 	writer.put_float(torpedo_detection_multiplier)

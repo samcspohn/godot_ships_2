@@ -5,6 +5,8 @@ use super::{
     PULL_RELAX_ITERS,
 };
 use crate::nav::map::NavigationMap;
+use crate::nav::types::ThreatCircle;
+use crate::nav::visibility::VisibilityGrid;
 
 // True if segment (ax,az)-(bx,bz) clips any part of the AABB [x0,x1]x[z0,z1].
 // Uses Liang-Barsky parametric clipping -- exact, no sqrt required.
@@ -86,22 +88,166 @@ impl HpaGraph {
         los_clear_raw(&map, self.cell_size, a, b, cl)
     }
 
-    /// True when segment a-b clips no threat-blocked cluster AABB. `active`
-    /// short-circuits to true when no threat layer is in play.
+    /// True when segment a-b crosses no threat-blocked node. Walks the node
+    /// grid along the segment (sub-clusters when the detection field is
+    /// stamped, clusters otherwise), so the cost is the segment length in
+    /// nodes and not the size of the blocked set. `active` short-circuits to
+    /// true when no threat layer is in play.
     pub(crate) fn segment_threat_clear(&self, a: Vector2, b: Vector2, active: bool) -> bool {
         if !active {
             return true;
         }
-        let hc = self.cell_size * 0.5;
-        for &cid in &self.threat_blocked_cids {
-            let cl = &self.clusters[cid as usize];
-            let (wx0, wz0) = self.grid_to_world(cl.x0, cl.z0);
-            let (wx1, wz1) = self.grid_to_world(cl.x1, cl.z1);
-            if segment_clips_aabb(a.x, a.y, b.x, b.y, wx0 - hc, wz0 - hc, wx1 + hc, wz1 + hc) {
+        if !self.circles.is_empty() {
+            return self.circles_clear(a, b);
+        }
+        let sub = self.sub_layer_active.get();
+        let node_cells = if sub { self.sub_size } else { self.cluster_size };
+        let (nx, nz) = if sub { (self.nsubx, self.nsubz) } else { (self.ncx, self.ncz) };
+        let blocked = |ix: i32, iz: i32| -> bool {
+            if ix < 0 || iz < 0 || ix >= nx || iz >= nz {
+                return false;
+            }
+            let id = (iz * nx + ix) as usize;
+            if sub { self.sub_threat_blocked[id] != 0 } else { self.cluster_threat_blocked[id] != 0 }
+        };
+        // Node-grid coordinates; the half-cell offset matches the AABBs the
+        // list scan used to test (cell x0 spans [x0 - 0.5, x0 + 0.5] cells).
+        let node_w = node_cells as f32 * self.cell_size;
+        let to_node = |p: Vector2| -> (f32, f32) {
+            ((p.x - self.min_x + self.cell_size * 0.5) / node_w, (p.y - self.min_z + self.cell_size * 0.5) / node_w)
+        };
+        let (x0, z0) = to_node(a);
+        let (x1, z1) = to_node(b);
+        let (mut ix, mut iz) = (x0.floor() as i32, z0.floor() as i32);
+        let (ex, ez) = (x1.floor() as i32, z1.floor() as i32);
+        // The nodes holding the endpoints are exempt, as they are for the
+        // search: a leg may start or finish inside a wall, it may not cross one.
+        let (sx, sz) = (ix, iz);
+        let blocked = |x: i32, z: i32| -> bool {
+            if (x == sx && z == sz) || (x == ex && z == ez) {
+                return false;
+            }
+            blocked(x, z)
+        };
+        let dx = x1 - x0;
+        let dz = z1 - z0;
+        let step_x: i32 = if dx > 0.0 { 1 } else { -1 };
+        let step_z: i32 = if dz > 0.0 { 1 } else { -1 };
+        let mut t_max_x = if dx.abs() < 1e-9 { f32::INFINITY } else if dx > 0.0 { (ix as f32 + 1.0 - x0) / dx } else { (x0 - ix as f32) / -dx };
+        let mut t_max_z = if dz.abs() < 1e-9 { f32::INFINITY } else if dz > 0.0 { (iz as f32 + 1.0 - z0) / dz } else { (z0 - iz as f32) / -dz };
+        let t_delta_x = if dx.abs() < 1e-9 { f32::INFINITY } else { 1.0 / dx.abs() };
+        let t_delta_z = if dz.abs() < 1e-9 { f32::INFINITY } else { 1.0 / dz.abs() };
+        let mut guard = 0;
+        while (ix != ex || iz != ez) && guard < 100000 {
+            guard += 1;
+            if t_max_x < t_max_z {
+                if t_max_x > 1.0 {
+                    break;
+                }
+                ix += step_x;
+                t_max_x += t_delta_x;
+            } else {
+                if t_max_z > 1.0 {
+                    break;
+                }
+                iz += step_z;
+                t_max_z += t_delta_z;
+            }
+            if blocked(ix, iz) {
                 return false;
             }
         }
         true
+    }
+
+    /// Exact circles, not the walled clusters: a leg may cross a circle only
+    /// where the enemy cannot see it (island shadow), may leave one it starts
+    /// in, and may start or finish inside its endpoints' clusters.
+    /// Inside `c` and seen from its origin: within radar/hydro reach or out of island shadow.
+    fn circle_sees(c: &ThreatCircle, oc: Option<usize>, p: Vector2, vis: Option<&VisibilityGrid>) -> bool {
+        let d2 = p.distance_squared_to(c.origin);
+        if d2 >= c.radius * c.radius {
+            return false;
+        }
+        d2 < c.force_spot * c.force_spot || match (vis, oc) {
+            (Some(v), Some(oc)) => v.cell_of(p).is_none_or(|j| v.visible_idx(oc, j)),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn point_threatened(&self, p: Vector2, vis: Option<&VisibilityGrid>) -> bool {
+        self.circles.iter().any(|(c, oc)| Self::circle_sees(c, *oc, p, vis))
+    }
+
+    fn circles_clear(&self, a: Vector2, b: Vector2) -> bool {
+        let vis = self.vis.as_ref().map(|v| v.bind());
+        let vis = vis.as_deref().filter(|v| v.is_ready());
+        let step = vis.map_or(self.cell_size, |v| v.cell * 0.5).max(self.cell_size);
+        let node_w = self.cluster_size as f32 * self.cell_size;
+        let node = |p: Vector2| -> (i32, i32) {
+            (((p.x - self.min_x + self.cell_size * 0.5) / node_w).floor() as i32,
+             ((p.y - self.min_z + self.cell_size * 0.5) / node_w).floor() as i32)
+        };
+        let (start_node, goal_node) = (node(a), node(b));
+        let ab = b - a;
+        let len2 = ab.length_squared();
+        for (c, oc) in &self.circles {
+            let (o, r) = (c.origin, c.radius);
+            if r <= 0.0 {
+                continue;
+            }
+            let t_close = if len2 > 0.0 { ((o - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            if (a + ab * t_close).distance_squared_to(o) >= r * r || t_close <= 0.0 {
+                continue;
+            }
+            let half = (r * r - (a + ab * t_close).distance_squared_to(o)).sqrt() / len2.sqrt();
+            let (t0, t1) = ((t_close - half).max(0.0), (t_close + half).min(1.0));
+            let n = (((t1 - t0) * len2.sqrt() / step).ceil() as usize).max(1);
+            for k in 0..=n {
+                let p = a + ab * (t0 + (t1 - t0) * k as f32 / n as f32);
+                if node(p) == goal_node || node(p) == start_node {
+                    continue;
+                }
+                if Self::circle_sees(c, *oc, p, vis) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Metres of threat price along a-b: the stamped node cost (gain x
+    /// exposure or shooters) integrated over the segment, at the stamped
+    /// resolution. Zero unless exposure is priced.
+    pub(crate) fn segment_price(&self, a: Vector2, b: Vector2) -> f32 {
+        if !self.threat_cost_mode.get() || self.threats_muted.get() {
+            return 0.0;
+        }
+        let sub = self.sub_layer_active.get();
+        let node_w = (if sub { self.sub_size } else { self.cluster_size }) as f32 * self.cell_size;
+        let len = a.distance_to(b);
+        if !(len > 0.0) {
+            return 0.0;
+        }
+        let n = ((len / (node_w * 0.5)).ceil() as usize).clamp(1, 4096);
+        let ds = len / n as f32;
+        let mut total = 0.0f32;
+        for k in 0..n {
+            let p = a.lerp(b, (k as f32 + 0.5) / n as f32);
+            let gx = self.world_to_gx(p.x);
+            let gz = self.world_to_gz(p.y);
+            let cost = if sub {
+                self.sub_threat_cost_at(self.sub_id(self.cell_scx(gx), self.cell_scz(gz)))
+            } else {
+                self.threat_cost(self.cluster_id(self.cell_cx(gx), self.cell_cz(gz)))
+            };
+            total += cost * ds;
+        }
+        total
+    }
+
+    fn priced_len(&self, a: Vector2, b: Vector2) -> f32 {
+        a.distance_to(b) + self.segment_price(a, b)
     }
 
     /// Coastline-hugging string pull. `hard_cl` is the passability floor the
@@ -128,6 +274,7 @@ impl HpaGraph {
         hug_cl: f32,
         threat_active: bool,
     ) -> Vec<Vector2> {
+        let _t = self.stage(3);
         if input.len() < 3 {
             return input.to_vec();
         }
@@ -142,6 +289,23 @@ impl HpaGraph {
         };
 
         let merge_eps = self.cell_size * 0.1;
+
+        // With exposure priced, a shortcut may not cost more than the
+        // corridor it replaces: a -> pts... -> end against a -> end.
+        let priced = self.threat_cost_mode.get() && !self.threats_muted.get();
+        let corridor_ok = |a: Vector2, pts: &[Vector2], end: Vector2| -> bool {
+            if !priced {
+                return true;
+            }
+            let mut prev = a;
+            let mut total = 0.0f32;
+            for &q in pts {
+                total += self.priced_len(prev, q);
+                prev = q;
+            }
+            total += self.priced_len(prev, end);
+            self.priced_len(a, end) <= total + merge_eps
+        };
 
         // -- Steps 1 & 4: tangent sweep --
         let sweep_pass = |src: &[Vector2]| -> Vec<Vector2> {
@@ -160,8 +324,12 @@ impl HpaGraph {
                 // hard_cl throughout, so t = i + 1 is always reachable.
                 let mut j: i32 = -1;
                 let mut use_cl = hug_cl;
+                let sees = |t: i32, cl: f32| -> bool {
+                    clear(a_anchor, src[t as usize], cl)
+                        && corridor_ok(a_anchor, &src[(i + 1) as usize..t as usize], src[t as usize])
+                };
                 for t in (i + 1..n).rev() {
-                    if clear(a_anchor, src[t as usize], hug_cl) {
+                    if sees(t, hug_cl) {
                         j = t;
                         break;
                     }
@@ -169,7 +337,7 @@ impl HpaGraph {
                 if j < 0 && hug_cl > hard_cl {
                     use_cl = hard_cl;
                     for t in (i + 1..n).rev() {
-                        if clear(a_anchor, src[t as usize], hard_cl) {
+                        if sees(t, hard_cl) {
                             j = t;
                             break;
                         }
@@ -194,7 +362,8 @@ impl HpaGraph {
                 let mut hi = 1.0f32;
                 for _ in 0..PULL_BISECT_STEPS {
                     let mid = (lo + hi) * 0.5;
-                    if clear(a_anchor, src[j as usize].lerp(src[(j + 1) as usize], mid), use_cl) {
+                    let q = src[j as usize].lerp(src[(j + 1) as usize], mid);
+                    if clear(a_anchor, q, use_cl) && corridor_ok(a_anchor, &src[(i + 1) as usize..=j as usize], q) {
                         lo = mid;
                     } else {
                         hi = mid;
@@ -281,15 +450,20 @@ impl HpaGraph {
                     hard_cl
                 };
 
+                let via_ok = |c: Vector2| -> bool {
+                    clear(u, c, v_cl) && clear(c, w, v_cl)
+                        && (!priced
+                            || self.priced_len(u, c) + self.priced_len(c, w)
+                                <= self.priced_len(u, v) + self.priced_len(v, w) + merge_eps)
+                };
                 let mut lo = 0.0f32;
-                if clear(u, v + delta, v_cl) && clear(v + delta, w, v_cl) {
+                if via_ok(v + delta) {
                     lo = 1.0; // whole detour was unnecessary
                 } else {
                     let mut hi = 1.0f32;
                     for _ in 0..PULL_BISECT_STEPS {
                         let mid = (lo + hi) * 0.5;
-                        let c = v + delta * mid;
-                        if clear(u, c, v_cl) && clear(c, w, v_cl) {
+                        if via_ok(v + delta * mid) {
                             lo = mid;
                         } else {
                             hi = mid;

@@ -9,6 +9,10 @@ crate-type = ["cdylib"]
 
 [dependencies]
 godot = { version = "0.5.5", features = ["api-4-7"] }
+rayon = "1"
+miniz_oxide = "0.8"
+libc = "0.2"
+memmap2 = "0.9"
 
 [profile.release]
 opt-level = 3

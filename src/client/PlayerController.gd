@@ -8,6 +8,9 @@ var ship: Ship
 var _cameraInput: Vector2
 @export var playerName: Label
 var cam: BattleCamera
+var spectating: bool = false
+var _dead_for: float = 0.0
+const SPECTATE_AFTER_DEATH: float = 4.0
 var ray: RayCast3D
 var guns: Array[Gun] = []
 var selected_weapon: int = 0 # 0 = shell1, 1 = shell2, 2 = torpedo
@@ -142,6 +145,10 @@ func setName(_name: String):
 	playerName.text = _name
 
 func _input(event: InputEvent) -> void:
+	if spectating:
+		if event is InputEventKey and event.keycode == KEY_CTRL and not event.is_echo():
+			_set_mouse_captured(not event.pressed)
+		return
 	if event is InputEventMouseMotion:
 		if mouse_captured:
 			_cameraInput = event.relative
@@ -189,28 +196,7 @@ func _input(event: InputEvent) -> void:
 	elif event is InputEventKey:
 		 # Control key to toggle mouse capture
 		if event.keycode == KEY_CTRL and not event.is_echo():
-			if event.pressed:
-				# When pressing control, release the mouse so the player can
-				# interact with the HUD. ORDER MATTERS:
-				#   1) Switch to VISIBLE first so the GUI subsystem treats the
-				#      mouse as a normal pointer again.
-				#   2) Warp afterwards so the synthetic InputEventMouseMotion the
-				#      warp generates propagates through Viewport._gui_input(),
-				#      refreshing hover state and firing mouse_entered on the
-				#      Control under the cursor. This is what makes built-in
-				#      tooltips and manual hover checks (e.g. hit_stat_counters)
-				#      work immediately after releasing the cursor.
-				Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
-				_center_mouse()
-				mouse_captured = false
-			else:
-				# When releasing control, capture the mouse again
-				Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
-				mouse_captured = true
-				if _box_select_dragging:
-					_box_select_dragging = false
-					if cam and cam.ui:
-						cam.ui.hide_box_select()
+			_set_mouse_captured(not event.pressed)
 			# Consumable hotkeys
 	if event.is_action_pressed("consumable_1"):
 		ship.consumable_manager.use_consumable_rpc.rpc_id(1, 0)
@@ -230,6 +216,21 @@ func _input(event: InputEvent) -> void:
 		if current_weapon_controller is AviationController:
 			var append_waypoint: bool = Input.is_key_pressed(KEY_SPACE)
 			current_weapon_controller.set_waypoint_at_aim.rpc_id(1, append_waypoint)
+
+func _set_mouse_captured(on: bool) -> void:
+	if not on:
+		# VISIBLE before warp so the warp's synthetic motion refreshes GUI hover state.
+		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
+		_center_mouse()
+		mouse_captured = false
+		return
+	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+	mouse_captured = true
+	if _box_select_dragging:
+		_box_select_dragging = false
+		if cam and cam.ui:
+			cam.ui.hide_box_select()
+
 
 # Center the mouse cursor on the screen
 func _center_mouse():
@@ -480,6 +481,10 @@ func _physics_process(_delta: float) -> void:
 		_pending_target_selection = null
 
 func _process(dt: float) -> void:
+	if not spectating and ship.health_controller.is_dead():
+		_dead_for += dt
+		if _dead_for >= SPECTATE_AFTER_DEATH:
+			_start_spectating()
 	# # Check if we need to initialize guns - do it only once
 	# if needs_initialization:
 	# 	needs_initialization = false
@@ -648,9 +653,13 @@ func process_player_input() -> void:
 	#print(cam.aim_position)
 	# _Debug.sphere(cam.aim_position, 5, Color(1, 0.5, 0), 1.0 / 61.0)
 
+@rpc("authority", "call_remote", "reliable")
+func set_throttle(level: int) -> void:
+	throttle_level = level
+
 @rpc("any_peer")
 func kill():
-	ship.health_controller.apply_damage(10000000,10000000, ship.citadel, false, HPManager.DAMAGE_TYPE.FIRE, HPManager.DAMAGE_LEVEL.HEAVY, ship)
+	ship.health_controller.apply_damage(10000000,10000000, ship.citadel, false, HPManager.DAMAGE_TYPE.FIRE, HPManager.DAMAGE_LEVEL.HEAVY, ship, 1.0)
 
 func set_aim(aim_position: Vector3, manual_sec: bool):
 	ship.artillery_controller.set_aim_input(aim_position)
@@ -697,3 +706,10 @@ func select_weapon(idx: int) -> void:
 		ship.secondary_controller.select_shell.rpc_id(1, idx - 3)
 		current_weapon_controller = ship.secondary_controller
 	print("Selected weapon: %d" % idx)
+
+
+func _start_spectating() -> void:
+	spectating = true
+	is_holding = false
+	if cam != null:
+		cam.start_spectating(ship.team.team_id)

@@ -11,17 +11,25 @@ extends Node
 
 var _map: NavigationMap = null
 var _hpa_graph: HpaGraph = null
+var _reach_field: ReachField = null
+var _visibility: VisibilityGrid = null
 var _build_time_ms: float = 0.0
 var _is_built: bool = false
+var bounds := Rect2()
 
 ## Default minimum ship radius for waypoint graph generation (smallest ship beam / 2).
 const DEFAULT_MIN_SHIP_RADIUS := 25.0
+## Reach field cells per SDF cell per axis (2 -> 100 m cells on a 50 m grid).
+const REACH_FIELD_CELL_MULT := 2
+const VISIBILITY_CELL_M := 300.0
+const VISIBILITY_CACHE_DIR := "user://visibility"
 
 ## Build the navigation map from island collision shapes.
 ## island_bodies: Array of StaticBody3D nodes representing islands (with CollisionShape3D children)
 ## map_bounds: Rect2 defining the playable area in XZ space (position = min corner, size = extent)
 ## cell_size: SDF grid cell size in meters (default 50.0, matching existing nav mesh cell size)
 func build_map(island_bodies: Array[StaticBody3D], map_bounds: Rect2, cell_size: float = 50.0) -> void:
+	bounds = map_bounds
 	var start_time = Time.get_ticks_msec()
 
 	_map = NavigationMap.new()
@@ -66,6 +74,7 @@ func build_map(island_bodies: Array[StaticBody3D], map_bounds: Rect2, cell_size:
 ## collision_mask: physics layer mask for the raycast (default 1 = terrain)
 func build_map_raycast(island_bodies: Array[StaticBody3D], map_bounds: Rect2,
 					   cell_size: float = 50.0, collision_mask: int = 1) -> void:
+	bounds = map_bounds
 	var start_time = Time.get_ticks_msec()
 
 	_map = NavigationMap.new()
@@ -109,6 +118,7 @@ func _build_hpa_graph() -> void:
 	var start_time = Time.get_ticks_msec()
 	_hpa_graph = HpaGraph.new()
 	_hpa_graph.build(_map, DEFAULT_MIN_SHIP_RADIUS)
+	_hpa_graph.set_visibility(_visibility)
 	var elapsed = Time.get_ticks_msec() - start_time
 
 	print("[NavigationMapManager] HpaGraph built in %.1f ms — %d nodes across %d clusters" % [
@@ -116,6 +126,8 @@ func _build_hpa_graph() -> void:
 		_hpa_graph.get_node_count(),
 		_hpa_graph.get_cluster_count()
 	])
+	_reach_field = ReachField.new()
+	_reach_field.build(_map, REACH_FIELD_CELL_MULT)
 
 ## Returns the shared NavigationMap instance, or null if not yet built.
 func get_map() -> NavigationMap:
@@ -124,6 +136,131 @@ func get_map() -> NavigationMap:
 ## Returns the shared HpaGraph instance, or null if not yet built.
 func get_hpa_graph() -> HpaGraph:
 	return _hpa_graph
+
+func get_reach_field() -> ReachField:
+	return _reach_field
+
+## Island line of sight between every pair of 300 m water cells; null until build_visibility().
+func get_visibility() -> VisibilityGrid:
+	return _visibility
+
+## Loads the cached grid for this map, or builds and caches it (~2 s).
+## The visibility grid's cache signature: map geometry and cell size.
+var _visibility_signature: int = 0
+const SAIL_CELL_M := 500.0
+## Bump when SailTable's distances change.
+const SAIL_VERSION := 2
+
+func get_visibility_signature() -> int:
+	return _visibility_signature
+
+func build_visibility() -> void:
+	if not is_map_ready():
+		return
+	var t0 := Time.get_ticks_msec()
+	var vis := VisibilityGrid.new()
+	_visibility_signature = vis.signature(_map, VISIBILITY_CELL_M)
+	var path := "%s/%016x.bin" % [VISIBILITY_CACHE_DIR, _visibility_signature]
+	var f := FileAccess.open_compressed(path, FileAccess.READ, FileAccess.COMPRESSION_ZSTD)
+	var loaded := f != null and vis.from_bytes(_map, VISIBILITY_CELL_M, f.get_buffer(f.get_length()))
+	if not loaded:
+		vis.build(_map, VISIBILITY_CELL_M)
+		DirAccess.make_dir_recursive_absolute(VISIBILITY_CACHE_DIR)
+		var w := FileAccess.open_compressed(path, FileAccess.WRITE, FileAccess.COMPRESSION_ZSTD)
+		if w != null:
+			w.store_buffer(vis.to_bytes())
+	_load_sail(vis)
+	_visibility = vis
+	if _reach_field != null:
+		_reach_field.set_visibility(vis)
+	if _hpa_graph != null:
+		_hpa_graph.set_visibility(vis)
+	var info := vis.get_info()
+	print("[NavigationMapManager] Visibility %s in %d ms: %d cells, %.1f MB" % [
+		"loaded" if loaded else "built", Time.get_ticks_msec() - t0, info.cells, info.bytes / 1048576.0])
+
+func _load_sail(vis: VisibilityGrid) -> void:
+	var t0 := Time.get_ticks_msec()
+	var path := "%s/%016x_sail%d_v%d.bin" % [VISIBILITY_CACHE_DIR, _visibility_signature, int(SAIL_CELL_M), SAIL_VERSION]
+	var f := FileAccess.open_compressed(path, FileAccess.READ, FileAccess.COMPRESSION_ZSTD)
+	var loaded := f != null and vis.sail_from_bytes(SAIL_CELL_M, f.get_buffer(f.get_length()))
+	if not loaded:
+		vis.build_sail(SAIL_CELL_M)
+		var w := FileAccess.open_compressed(path, FileAccess.WRITE, FileAccess.COMPRESSION_ZSTD)
+		if w != null:
+			w.store_buffer(vis.sail_to_bytes())
+	print("[NavigationMapManager] Sail table %s in %d ms" % ["loaded" if loaded else "built", Time.get_ticks_msec() - t0])
+
+## One key per distinct shell/range/gun-height combination, so ships sharing a
+## gun share the reach field's ballistic table and cached answers.
+static func reach_hull_key(g: Dictionary) -> int:
+	return hash([snappedf(g.speed, 0.01), snappedf(g.drag, 1e-8), snappedf(g.range, 1.0), g.gun_h])
+
+## How far away `ship` can be seen from, as the router and the detection
+## field both read it: concealment plus two turning circles of margin. Mirrors
+## BotBehavior.threat_effective_radius so both sides agree exactly.
+static func reach_conceal_radius(ship) -> float:
+	if not is_instance_valid(ship) or ship.concealment == null or ship.concealment.params == null:
+		return 0.0
+	var cp := ship.concealment.params.p() as ConcealmentParams
+	if cp == null or cp.radius <= 0.0:
+		return 0.0
+	var turn := 0.0
+	if ship.movement_controller != null:
+		turn = ship.movement_controller._p().turning_circle_radius
+	return cp.radius + turn * 2.0
+
+## What the reach field needs to know about a ship's main battery, or {} when
+## it has none. gun_h is the mean muzzle height above the water, snapped to a
+## metre so the wave motion does not spawn a table per frame.
+static var _gun_h: Dictionary = {}
+
+static func reach_gun(ship) -> Dictionary:
+	if not is_instance_valid(ship) or not ship.is_alive() or ship.artillery_controller == null:
+		return {}
+	var ac = ship.artillery_controller
+	var shell: ShellParams = ac.get_shell_params()
+	var gp = ac.get_params()
+	if shell == null or gp == null or shell.speed <= 0.0 or shell.drag <= 0.0:
+		return {}
+	var id: int = ship.get_instance_id()
+	var gun_h: float = _gun_h.get(id, -1.0)
+	if gun_h < 0.0:
+		var n := 0
+		gun_h = 0.0
+		for gun in ac.guns:
+			if is_instance_valid(gun) and gun.muzzles.size() > 0:
+				gun_h += gun.get_muzzles_position().y
+				n += 1
+		gun_h = maxf(snappedf(gun_h / n, 1.0) if n > 0 else 5.0, 1.0)
+		_gun_h[id] = gun_h
+	return {"speed": shell.speed, "drag": shell.drag, "range": gp._range, "gun_h": gun_h}
+
+## Sphere-traces from just inside an island's bounding radius along `direction`
+## to the first point with `clearance` of water. Vector3.ZERO when none within
+## a few clearances of the shore.
+func reach_shore_point(island_center: Vector3, direction: Vector3, island_radius: float, clearance: float) -> Vector3:
+	if not is_map_ready():
+		return Vector3.ZERO
+	var dist := maxf(island_radius - clearance, 0.0)
+	var min_step := maxf(clearance * 0.25, 8.0)
+	var max_dist := island_radius + maxf(clearance * 6.0, 600.0)
+	for _i in range(24):
+		if dist > max_dist:
+			break
+		var test := island_center + direction * dist
+		test.y = 0.0
+		var err := clearance - get_distance(test)
+		if err <= 0.0:
+			return test
+		dist += maxf(err, min_step)
+	return Vector3.ZERO
+
+## The hull clearance the ship's navigator plans with (half length plus a beam).
+static func reach_clearance(ship) -> float:
+	if not is_instance_valid(ship) or ship.movement_controller == null:
+		return 100.0
+	return ship.movement_controller.ship_length * 0.5 + ship.movement_controller.ship_beam
 
 ## Returns true if the map has been built and is ready for use.
 func is_map_ready() -> bool:
@@ -135,10 +272,20 @@ func get_build_time_ms() -> float:
 
 ## Get all detected islands as an array of Dictionaries.
 ## Each dictionary has keys: id, center (Vector2), radius, area, edge_points (PackedVector2Array)
+var _islands: Array = []
+var _islands_of: NavigationMap = null
+
+## Shared and cached once the map is built; callers must not modify it.
 func get_islands() -> Array:
 	if _map == null:
 		return []
-	return Array(_map.get_islands())
+	if _islands_of == _map:
+		return _islands
+	var islands := Array(_map.get_islands())
+	if is_map_ready():
+		_islands = islands
+		_islands_of = _map
+	return islands
 
 ## Get the nearest island to a world XZ position.
 ## Returns a Dictionary with island data + "valid" key, or {"valid": false} if no islands.

@@ -91,6 +91,14 @@ var zoom_smoothing: float = 1.0 # Adjust this value to control smoothing
 
 var audio_listener: AudioListener3D
 
+const SPECTATE_ZOOM: float = 3.0
+var spectating: bool = false
+var _spectate_team: int = -1
+const FREE_SPEED: float = 400.0
+var spectate_free: bool = false
+var _free_rot: Vector2
+var _free_vel: Vector3
+
 func set_angle(angle: float):
 	current_view.rot_h = angle
 
@@ -198,6 +206,8 @@ func _ready():
 	#Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 
 func _input(event):
+	if spectating and _spectate_input(event):
+		return
 	# Handle mouse movement for rotation
 	if event is InputEventMouseMotion:
 		_handle_mouse_motion(event)
@@ -252,6 +262,13 @@ func _input(event):
 var transition_time := 0.0
 const TRANSITION_DURATION = 0.1
 func _process(delta):
+	if spectating:
+		_spectate_tick()
+		if spectate_free:
+			_spectate_free_tick(delta)
+			return
+		if not is_instance_valid(follow_ship):
+			return
 
 	var cam_to_ship = self.global_transform.origin - follow_ship.global_transform.origin
 	var cam_to_ship_normalized = cam_to_ship.normalized()
@@ -266,9 +283,10 @@ func _process(delta):
 		_zoom_camera(zoom_delta)
 		zoom_accumulator -= zoom_delta
 	# Update camera position and rotation
-	_update_target_lock()
-	_auto_update_target_lock(delta)
-	_sync_sniper_view_for_weapon()
+	if not spectating:
+		_update_target_lock()
+		_auto_update_target_lock(delta)
+		_sync_sniper_view_for_weapon()
 
 	# Update Debug autoload with current follow ship
 	if has_node("/root/Debug"):
@@ -283,7 +301,7 @@ func _process(delta):
 	# Calculate ship speed
 	if _ship:
 		var velocity = _ship.linear_velocity
-		ship_speed = velocity.length() * 1.94384 / ShipMovementV2.SHIP_SPEED_MODIFIER # Convert m/s to knots
+		ship_speed = velocity.length() * 1.94384 / ShipMovementV4.SHIP_SPEED_MODIFIER # Convert m/s to knots
 
 	if Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
 		current_mode = CameraMode.FREE_LOOK
@@ -337,7 +355,8 @@ func _process(delta):
 	processed.emit(delta)
 
 func _physics_process(delta):
-	_calculate_target_info()
+	if not spectating:
+		_calculate_target_info()
 
 func _zoom_camera(zoom_amount):
 	current_view.zoom_camera(zoom_amount)
@@ -396,11 +415,12 @@ func _get_angles_to_target(cam_pos, target_pos):
 
 
 func _update_target_lock():
-	if locked_target:
+	var torpedo_active := player_controller.current_weapon_controller is TorpedoController
+	if locked_target and not torpedo_active:
 		if locked_target.global_position.distance_to(_ship.global_position) > player_controller.current_weapon_controller.get_max_range():
 			_unlock_target()
 
-	if target_lock_enabled and (!locked_target.visible_to_enemy or locked_target.health_controller.is_dead()):
+	if target_lock_enabled and ((!torpedo_active and !locked_target.visible_to_enemy) or locked_target.health_controller.is_dead()):
 		_unlock_target()
 
 	if target_lock_enabled:
@@ -485,6 +505,120 @@ func set_camera_mode(mode):
 	_Debug.sphere.call_deferred(aim_position, 5, Color.GREEN)
 
 
+func start_spectating(team_id: int) -> void:
+	spectating = true
+	_spectate_team = team_id
+	if target_lock_enabled:
+		_unlock_target()
+	set_camera_mode(CameraMode.THIRD_PERSON)
+	if ui != null:
+		ui.crosshair_container.visible = false
+		if ui.sniper_reticle != null:
+			ui.sniper_reticle.visible = false
+	_spectate_go_free()
+
+
+func _spectate_go_free() -> void:
+	spectate_free = true
+	_free_rot = Vector2(rotation.x, rotation.y)
+	_free_vel = Vector3.ZERO
+
+
+func spectate_candidates() -> Array[Ship]:
+	var out: Array[Ship] = []
+	for s in get_node("/root/Server/GameWorld/Players").get_children():
+		if s is Ship and s.is_alive() and (_spectate_team < 0 or s.team.team_id == _spectate_team):
+			out.append(s)
+	out.sort_custom(func(a: Ship, b: Ship) -> bool: return String(a.name) < String(b.name))
+	return out
+
+
+func spectate_cycle(step: int) -> void:
+	var list := spectate_candidates()
+	if list.is_empty():
+		return
+	var i := list.find(follow_ship)
+	i = 0 if i < 0 and step > 0 else posmod(i + step, list.size())
+	_spectate_follow(list[i])
+
+
+func _spectate_follow(s: Ship) -> void:
+	follow_ship = s
+	spectate_free = false
+	free_look = false
+	last_view = null
+	current_mode = CameraMode.THIRD_PERSON
+	last_non_free_look_mode = CameraMode.THIRD_PERSON
+	current_aim_mode = AimMode.SNIPER
+	zoom_accumulator = 0.0
+	third_person_view.current_zoom = SPECTATE_ZOOM
+	third_person_view.rot_h = rotation.y
+	third_person_view.rot_v = clampf(rotation.x, -0.5, 0.1)
+	third_person_view.locked_rot_h = 0.0
+	third_person_view.locked_rot_v = 0.0
+	current_view = third_person_view
+	transition_time = TRANSITION_DURATION * 3.0
+
+
+func _spectate_tick() -> void:
+	if spectate_free or (is_instance_valid(follow_ship) and follow_ship.is_alive()):
+		return
+	_spectate_go_free()
+
+
+func _spectate_center() -> bool:
+	var s = find_ship_closest_to_screen_center()
+	if s == null or (_spectate_team >= 0 and s.team.team_id != _spectate_team):
+		return false
+	_spectate_follow(s)
+	return true
+
+
+# True = consumed; blocks sniper/lock/aim-mode input that needs a live own ship.
+func _spectate_input(event: InputEvent) -> bool:
+	if event is InputEventKey:
+		if not event.pressed or event.echo:
+			return true
+		match event.keycode:
+			KEY_C:
+				spectate_cycle(-1 if event.shift_pressed else 1)
+			KEY_SPACE:
+				_spectate_center()
+			KEY_F:
+				if not spectate_free:
+					_spectate_go_free()
+				elif _spectate_center():
+					pass
+				elif is_instance_valid(follow_ship) and follow_ship.is_alive():
+					_spectate_follow(follow_ship)
+				else:
+					spectate_cycle(1)
+		return true
+	if not spectate_free:
+		return event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_MIDDLE
+	if event is InputEventMouseMotion and Input.get_mouse_mode() == Input.MOUSE_MODE_CAPTURED:
+		_free_rot.y -= event.screen_relative.x * 0.003
+		_free_rot.x = clampf(_free_rot.x - event.screen_relative.y * 0.003, -1.5, 1.5)
+	return true
+
+
+func _spectate_free_tick(delta: float) -> void:
+	rotation = Vector3(_free_rot.x, _free_rot.y, 0.0)
+	fov = default_fov
+	var input := Vector3(
+		float(Input.is_key_pressed(KEY_D)) - float(Input.is_key_pressed(KEY_A)),
+		float(Input.is_key_pressed(KEY_E)) - float(Input.is_key_pressed(KEY_Q)),
+		float(Input.is_key_pressed(KEY_S)) - float(Input.is_key_pressed(KEY_W)))
+	var speed := FREE_SPEED * maxf(global_position.y / 200.0, 1.0)
+	if Input.is_key_pressed(KEY_SHIFT):
+		speed *= 4.0
+	_free_vel = _free_vel.lerp(global_basis * input.limit_length(1.0) * speed, clampf(delta * 6.0, 0.0, 1.0))
+	global_position += _free_vel * delta
+	global_position.y = maxf(global_position.y, 5.0)
+	audio_listener.global_position = global_position
+	processed.emit(delta)
+
+
 func toggle_camera_mode():
 	if current_mode == CameraMode.THIRD_PERSON:
 		set_camera_mode(CameraMode.SNIPER)
@@ -497,73 +631,31 @@ func _calculate_target_info():
 	var ray_origin: Vector3 = aim.global_position
 	var ray_length: float = 200000.0
 
+	if ray_exclude.size() == 0:
+		ray_exclude = recurs_collision_bodies(_ship)
+	var space_state = get_world_3d().direct_space_state
+
 	if target_lock_enabled and locked_target and is_instance_valid(locked_target):
-		if current_aim_mode == AimMode.AERIAL or _get_sniper_type_view() == aviation_view:
-			aim_position = _ray_water_or_far(ray_origin, aim_direction, ray_length)
+		var ray_params = PhysicsRayQueryParameters3D.new()
+		ray_params.from = ray_origin
+		ray_params.to = ray_origin + aim_direction * ray_length
+		ray_params.collision_mask = (1 << 1) | (1 << 2) # armor | ships
+		ray_params.exclude = ray_exclude
+		ray_params.collide_with_areas = true
+		ray_params.collide_with_bodies = true
+
+		var result = space_state.intersect_ray(ray_params)
+		var hit_target = result and (result.collider == locked_target or (result.collider is ArmorPart and result.collider.ship == locked_target))
+		if hit_target:
+			aim_position = result.position
 		else:
-			# Compute the ballistically correct lead position for the locked target.
-			var lead_pos: Vector3
-			var shell_params: ShellParams = player_controller.current_weapon_controller.get_shell_params()
-			if shell_params != null:
-				var gun_pos: Vector3 = _ship.global_position
-				gun_pos.y += _ship.movement_controller.ship_draft * 0.5
-
-				# Divide target velocity by shell_time_multiplier so the lead matches the
-				# accelerated projectile simulation used by ProjectileManager.
-				var lead_result: Array = ProjectilePhysicsWithDragV2.calculate_leading_launch_vector(
-					gun_pos,
-					locked_target.global_position,
-					locked_target.linear_velocity / ProjectileManager.get_shell_time_multiplier(),
-					shell_params
-				)
-
-				# [launch_vector, flight_time, predicted_target_position] or [null, -1, null]
-				if lead_result[0] != null:
-					lead_pos = lead_result[2] as Vector3
-			else:
-				lead_pos = locked_target.global_position
-
-			# Billboard plane at the lead point, normal facing the camera.
-			# Aiming at any part of this plane gives a physically motivated aim position.
-			var plane_hit: Variant = _ray_billboard_plane(ray_origin, aim_direction, lead_pos)
-
-			# Physical intersection with the locked ship's hull.
-			var ship_hit: Variant = _ray_locked_ship(ray_origin, aim_direction, ray_length)
-
-			# Water surface intersection.
-			var water_hit: Variant = _ray_water_plane(ray_origin, aim_direction)
-
-			var plane_dist: float = INF
-			var ship_dist: float = INF
-			var water_dist: float = INF
-			if plane_hit != null:
-				plane_dist = ((plane_hit as Vector3) - ray_origin).length()
-			if ship_hit != null:
-				ship_dist = ((ship_hit as Vector3) - ray_origin).length()
-			if water_hit != null:
-				water_dist = ((water_hit as Vector3) - ray_origin).length()
-
-			# Water wins when closest (aiming past the ship hits the sea).
-			# Ship hull wins over the plane (direct line-of-sight to the hull).
-			# Billboard plane is the normal aim-assist surface.
-			# Far point is the last-resort fallback.
-			if water_hit != null and water_dist < minf(plane_dist, ship_dist):
-				aim_position = water_hit
-			elif ship_hit != null and ship_dist <= plane_dist:
-				aim_position = ship_hit
-			elif plane_hit != null:
-				aim_position = plane_hit
-			else:
-				aim_position = ray_origin + aim_direction * ray_length
+			aim_position = _ray_water_or_far(ray_origin, aim_direction, ray_length)
 	else:
 		# Unlocked: existing physics raycast against land/armor/water.
-		var space_state = get_world_3d().direct_space_state
 		var ray_params = PhysicsRayQueryParameters3D.new()
 		ray_params.from = ray_origin
 		ray_params.to = ray_origin + aim_direction * ray_length
 		ray_params.collision_mask = 1 | (1 << 1) | (1 << 3) # land | armor | water
-		if ray_exclude.size() == 0:
-			ray_exclude = recurs_collision_bodies(_ship)
 		ray_params.exclude = ray_exclude
 		ray_params.collide_with_areas = true
 		ray_params.collide_with_bodies = true
@@ -586,48 +678,6 @@ func _calculate_target_info():
 	time_to_target = aim_data.time_to_target
 
 
-# Intersects the ray with a billboard plane: perpendicular to ray_dir and
-# passing through 'center'. Normal faces the camera (-ray_dir).
-# Returns world-space hit, or null if the plane is parallel or behind the origin.
-func _ray_billboard_plane(ray_origin: Vector3, ray_dir: Vector3, center: Vector3) -> Variant:
-	var normal: Vector3 = -ray_dir
-	var plane := Plane(normal, normal.dot(center))
-	var p: Variant = plane.intersects_ray(ray_origin, ray_dir)
-	if p == null:
-		return null
-	if ((p as Vector3) - ray_origin).dot(ray_dir) <= 0.0:
-		return null
-	return p
-
-
-# Physics raycast that only accepts hits on the locked_target's collision bodies
-# (armor layer, 1 << 1). Excludes the player's own ship. Returns world-space hit
-# position, or null if the ray misses or hits a different ship first.
-func _ray_locked_ship(ray_origin: Vector3, ray_dir: Vector3, ray_length: float) -> Variant:
-	if locked_target == null or not is_instance_valid(locked_target):
-		return null
-	var space_state := get_world_3d().direct_space_state
-	var ray_params := PhysicsRayQueryParameters3D.new()
-	ray_params.from = ray_origin
-	ray_params.to = ray_origin + ray_dir * ray_length
-	ray_params.collision_mask = 1 << 1  # armor layer
-	ray_params.collide_with_bodies = true
-	ray_params.collide_with_areas = true
-	if ray_exclude.size() == 0:
-		ray_exclude = recurs_collision_bodies(_ship)
-	ray_params.exclude = ray_exclude
-	var result: Dictionary = space_state.intersect_ray(ray_params)
-	if not result:
-		return null
-	# Walk the scene tree to confirm the hit belongs to locked_target.
-	var node: Node = result.collider
-	while node != null:
-		if node == locked_target:
-			return result.position
-		node = node.get_parent()
-	return null
-
-
 func _ray_water_plane(ray_origin: Vector3, ray_dir: Vector3) -> Variant:
 	var water := Plane(Vector3.UP, 0.0)
 	var p: Variant = water.intersects_ray(ray_origin, ray_dir)
@@ -643,6 +693,20 @@ func _ray_water_or_far(ray_origin: Vector3, ray_dir: Vector3, ray_length: float)
 	if p != null:
 		return p as Vector3
 	return ray_origin + ray_dir * ray_length
+
+func _shell_plane_aim(ray_origin: Vector3, ray_dir: Vector3, target: Ship, shell: ShellParams, ship_pos: Vector3) -> Variant:
+	var plane_center := target.get_aabb().get_center()
+	var launch = ProjectilePhysicsWithDragV2.calculate_launch_vector(ship_pos, plane_center, shell)
+	if not launch[0]:
+		return null
+	var normal: Vector3 = ProjectilePhysicsWithDragV2.calculate_velocity_at_time(launch[0], launch[1], shell).normalized()
+	var denom := ray_dir.dot(normal)
+	if absf(denom) < 0.0001:
+		return null
+	var s := (plane_center - ray_origin).dot(normal) / denom
+	if s <= 0.0:
+		return null
+	return ray_origin + ray_dir * s
 
 func is_position_visible_on_screen(world_position):
 	var camera = get_viewport().get_camera_3d()
@@ -751,7 +815,8 @@ func _auto_update_target_lock(delta: float):
 	# Auto-unlock any lock whose target has left the hysteresis zone.
 	# Use the same distance scaling as lock-on so the lock-off zone matches
 	# the zone in which the lock was acquired.
-	if not in_transition and target_lock_enabled and locked_target and is_instance_valid(locked_target):
+	var torpedo_active := player_controller.current_weapon_controller is TorpedoController
+	if not in_transition and not torpedo_active and target_lock_enabled and locked_target and is_instance_valid(locked_target):
 		var cam = get_viewport().get_camera_3d()
 		var to_target = locked_target.global_position - global_position
 		if to_target.dot(-global_basis.z) <= 0.0:

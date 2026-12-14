@@ -3,6 +3,10 @@ use godot::prelude::*;
 use super::{HpaGraph, PerfStats};
 use crate::nav::types::ThreatCircle;
 
+/// In cost mode, exposure above this (effective distance under half the
+/// concealment radius) is a wall; below it is only priced.
+pub(crate) const COST_MODE_WALL_EXPOSURE: f32 = 0.5;
+
 // stamp_threats / clear_threats / compute_debug_threat_clusters have no caller
 // until ship_navigator lands (M3); it drives all three.
 #[allow(dead_code)]
@@ -10,16 +14,59 @@ impl HpaGraph {
     /// Tests every navigable cluster: clusters within a threat circle that have
     /// line-of-sight to the threat origin are marked blocked.
     pub(crate) fn stamp_threats(&mut self, threats: &[ThreatCircle]) {
-        for b in self.cluster_threat_blocked.iter_mut() {
-            *b = 0;
-        }
-        self.threat_blocked_cids.clear();
-        self.threat_blocked_count = 0;
+        self.clear_threats();
         if threats.is_empty() || self.clusters.is_empty() || self.nav_map.is_none() {
             return;
         }
+        let vis = self.vis.clone();
+        let vis = vis.as_ref().map(|v| v.bind()).filter(|v| v.is_ready());
+        self.circles = threats.iter().filter(|t| t.radius > 0.0)
+            .map(|t| (*t, vis.as_ref().and_then(|v| v.cell_of(t.origin)))).collect();
+        self.threat_blocked_count = self.circles.len() as i32;
+    }
+
+    /// True when the macro cluster containing `point` would be marked blocked
+    /// by `threats`.
+    ///
+    /// Pure query, like compute_debug_threat_clusters: it runs stamp_threats'
+    /// per-cluster test for the one cluster the point falls in, against the
+    /// caller's own threat list, and never reads or writes the shared
+    /// `cluster_threat_blocked` array — which belongs to whichever ship stamped
+    /// last, not necessarily the one asking.
+    ///
+    /// Cluster granularity, not a bare point-in-circle test, is deliberate:
+    /// the cluster is the unit the router blocks, so a destination whose
+    /// cluster is blocked is a goal inside the planner's own wall, and the
+    /// strict pass fails there even when the exact point has no line of sight
+    /// to any threat.
+    pub(crate) fn point_in_threatened_cluster(
+        &self,
+        point: Vector2,
+        threats: &[ThreatCircle],
+    ) -> bool {
+        if !self.built || threats.is_empty() || self.nav_map.is_none() {
+            return false;
+        }
+
+        let gx = self.world_to_gx(point.x);
+        let gz = self.world_to_gz(point.y);
+        let cid = self.cluster_id(self.cell_cx(gx), self.cell_cz(gz));
+        if cid < 0 || cid >= self.clusters.len() as i32 {
+            return false;
+        }
+        let c = self.clusters[cid as usize];
+        // Mirrors stamp_threats: an unnavigable cluster is never stamped, its
+        // terrain is the thing keeping the ship out. The caller tests terrain
+        // separately.
+        if !c.navigable {
+            return false;
+        }
 
         let map = self.nav_map.as_ref().unwrap().bind();
+
+        // Grid coords of the 4 cluster corner cells (mirrors stamp_threats).
+        let corner_gx = [c.x0, c.x1, c.x0, c.x1];
+        let corner_gz = [c.z0, c.z0, c.z1, c.z1];
 
         for t in threats {
             if t.radius <= 0.0 {
@@ -33,58 +80,103 @@ impl HpaGraph {
 
             let r2 = t.radius * t.radius;
 
-            // Only candidate clusters whose AABB overlaps the threat circle are
-            // worth testing — avoids the previous O(clusters × threats) sweep.
-            let candidates = self.clusters_in_radius(t.origin, t.radius);
-            for cid in candidates {
-                let cidx = cid as usize;
-                if self.cluster_threat_blocked[cidx] != 0 {
-                    continue; // already blocked by another threat
-                }
-                let c = self.clusters[cidx];
-                if !c.navigable {
+            for i in 0..4 {
+                let (wx, wz) = self.grid_to_world(corner_gx[i], corner_gz[i]);
+                let dx = wx - t.origin.x;
+                let dz = wz - t.origin.y;
+                let d2 = dx * dx + dz * dz;
+                if d2 > r2 {
                     continue;
                 }
-
-                // Grid coords of the 4 cluster corner cells.
-                // Testing all corners (rather than just the centre) conservatively marks
-                // clusters where the threat has line-of-sight to any part of the boundary.
-                let corner_gx = [c.x0, c.x1, c.x0, c.x1];
-                let corner_gz = [c.z0, c.z0, c.z1, c.z1];
-
-                let mut threatened = false;
-                for i in 0..4 {
-                    if threatened {
-                        break;
-                    }
-                    let (wx, wz) = self.grid_to_world(corner_gx[i], corner_gz[i]);
-                    let dx = wx - t.origin.x;
-                    let dz = wz - t.origin.y;
-                    if dx * dx + dz * dz > r2 {
-                        continue;
-                    }
-
-                    if map.line_of_sight(corner_gx[i], corner_gz[i], gx_t, gz_t, 0.0) {
-                        threatened = true;
-                    }
-                }
-
-                if threatened {
-                    self.cluster_threat_blocked[cidx] = 1;
-                    self.threat_blocked_cids.push(cid);
+                if d2 < t.force_spot * t.force_spot || map.line_of_sight(corner_gx[i], corner_gz[i], gx_t, gz_t, 0.0) {
+                    return true;
                 }
             }
         }
 
-        self.threat_blocked_count = self.threat_blocked_cids.len() as i32;
+        false
     }
 
     pub(crate) fn clear_threats(&mut self) {
         for b in self.cluster_threat_blocked.iter_mut() {
             *b = 0;
         }
+        for c in self.cluster_threat_cost.iter_mut() {
+            *c = 0.0;
+        }
+        self.threat_cost_mode.set(false);
         self.threat_blocked_cids.clear();
         self.threat_blocked_count = 0;
+        self.circles.clear();
+        self.threat_gen.set(self.threat_gen.get().wrapping_add(1));
+        if self.sub_layer_active.get() {
+            for b in self.sub_threat_blocked.iter_mut() {
+                *b = 0;
+            }
+            for c in self.sub_threat_cost.iter_mut() {
+                *c = 0.0;
+            }
+            self.threat_blocked_sids.clear();
+            self.sub_layer_active.set(false);
+        }
+    }
+
+    /// Stamp from the detection field. A finite positive `gain` prices
+    /// exposure at `gain * exposure` per step and walls only nodes deeper than
+    /// COST_MODE_WALL_EXPOSURE; anything else walls every exposed node as
+    /// stamp_threats does. The wall flags are the one thing the search, the
+    /// refine legs and the string-puller all read, so they must agree here:
+    /// a priced node that the segment test vetoed used to send every leg
+    /// through the cell-level A*.
+    ///
+    /// `macro_mean` prices the abstract search and sets its wall; `sub_max`
+    /// does both at sub-cluster resolution for refinement and string-pulling.
+    /// `walled` false (the fire price) never flags a node: a shooter count
+    /// is a price at any depth.
+    pub(crate) fn stamp_threat_costs(&mut self, macro_max: &[f32], macro_mean: &[f32], sub_max: &[f32], gain: f32, walled: bool) {
+        self.clear_threats();
+        let cost_mode = gain.is_finite() && gain > 0.0;
+        self.threat_cost_mode.set(cost_mode);
+        let wall_at = if !walled { f32::INFINITY } else if cost_mode { COST_MODE_WALL_EXPOSURE } else { 0.0 };
+        let n = self.clusters.len().min(macro_max.len()).min(macro_mean.len());
+        for cid in 0..n {
+            let (mx, mean) = (macro_max[cid], macro_mean[cid]);
+            if mx <= 0.0 || !self.clusters[cid].navigable {
+                continue;
+            }
+            let wall = if !walled { false } else if cost_mode { mean > wall_at } else { true };
+            if wall {
+                self.cluster_threat_blocked[cid] = 1;
+                self.threat_blocked_cids.push(cid as i32);
+            }
+            if cost_mode {
+                self.cluster_threat_cost[cid] = gain * mean;
+            }
+        }
+        let ns = self.sub_clusters.len().min(sub_max.len());
+        if ns > 0 {
+            for sid in 0..ns {
+                let e = sub_max[sid];
+                if e <= 0.0 || !self.sub_clusters[sid].navigable {
+                    continue;
+                }
+                if e > wall_at {
+                    self.sub_threat_blocked[sid] = 1;
+                    self.threat_blocked_sids.push(sid as i32);
+                }
+                if cost_mode {
+                    self.sub_threat_cost[sid] = gain * e;
+                }
+            }
+            self.sub_layer_active.set(true);
+        }
+        // threat_layer_active keys off this; with the sub layer it is the sub
+        // walls that matter.
+        self.threat_blocked_count = if ns > 0 {
+            self.threat_blocked_sids.len() as i32
+        } else {
+            self.threat_blocked_cids.len() as i32
+        };
     }
 
     /// Reads the currently-stamped global blocked state.
@@ -153,11 +245,12 @@ impl HpaGraph {
                     let (wx, wz) = self.grid_to_world(corner_gx[i], corner_gz[i]);
                     let dx = wx - t.origin.x;
                     let dz = wz - t.origin.y;
-                    if dx * dx + dz * dz > r2 {
+                    let d2 = dx * dx + dz * dz;
+                    if d2 > r2 {
                         continue;
                     }
 
-                    if map.line_of_sight(corner_gx[i], corner_gz[i], gx_t, gz_t, 0.0) {
+                    if d2 < t.force_spot * t.force_spot || map.line_of_sight(corner_gx[i], corner_gz[i], gx_t, gz_t, 0.0) {
                         blocked = true;
                     }
                 }
@@ -237,6 +330,7 @@ impl HpaGraph {
             perf.avg_connector_portal_candidates,
         );
 
+        d.set("grid_fallbacks", perf.grid_fallbacks as i64);
         d.set("spike_threshold_us", perf.spike_threshold_us);
         d.set("spike_count", perf.spike_count as i64);
         d.set("worst_spike_us", perf.worst_spike_us);

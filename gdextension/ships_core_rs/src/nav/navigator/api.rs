@@ -4,7 +4,17 @@ use super::{ShipNavigator, PERF_SPIKE_PHASE_COUNT, TORPEDO_VIRTUAL_CALIBER};
 use crate::nav::threat::ThreatRegistry;
 use crate::nav::types::{clamp_f, throttle_to_speed_fraction, DynamicObstacle};
 
+const RAM_QUIET_S: f32 = 3.0;
+
 impl ShipNavigator {
+    /// set_threat_circles from Rust.
+    pub(crate) fn set_threat_circles_impl(&mut self, circles: &[(Vector2, f32, f32)]) {
+        let c: Vec<crate::nav::types::ThreatCircle> = circles.iter().filter(|c| c.1 > 0.0).enumerate()
+            .map(|(i, &(o, r, f))| crate::nav::types::ThreatCircle { force_spot: f, ..crate::nav::types::ThreatCircle::new(i as i32, o, r) }).collect();
+        *self.threats.borrow_mut() = c.clone();
+        self.manual_threats = Some(c);
+    }
+
     pub(crate) fn set_ship_params_impl(
         &mut self,
         turning_circle_radius: f32,
@@ -17,6 +27,7 @@ impl ShipNavigator {
         ship_beam: f32,
         turn_speed_loss: f32,
         linear_drag: f32,
+        turn_tightening: f32,
     ) {
         self.params.turning_circle_radius = turning_circle_radius;
         self.params.rudder_response_time = rudder_response_time;
@@ -28,6 +39,7 @@ impl ShipNavigator {
         self.params.ship_beam = ship_beam;
         self.params.turn_speed_loss = turn_speed_loss;
         self.params.linear_drag = linear_drag;
+        self.params.turn_tightening = turn_tightening;
     }
 
     pub(crate) fn set_state_impl(
@@ -38,6 +50,7 @@ impl ShipNavigator {
         angular_velocity_y: f32,
         current_rudder: f32,
         current_speed: f32,
+        engine_power: f32,
         delta: f32,
     ) {
         self.state.position = Vector2::new(position.x, position.z);
@@ -46,6 +59,7 @@ impl ShipNavigator {
         self.state.angular_velocity_y = angular_velocity_y;
         self.state.current_rudder = current_rudder;
         self.state.current_speed = current_speed;
+        self.state.engine_power = engine_power;
 
         // Run state machine
         self.update(delta);
@@ -59,6 +73,7 @@ impl ShipNavigator {
         heading_tolerance: f32,
         heading_weight: f32,
         prefer_reverse: bool,
+        forbid_reverse: bool,
     ) {
         let new_pos = Vector2::new(target.x, target.z);
         self.target.position = new_pos;
@@ -67,9 +82,18 @@ impl ShipNavigator {
         self.target.heading_tolerance = heading_tolerance;
         self.target.heading_weight = clamp_f(heading_weight, 0.0, 1.0);
         self.target.prefer_reverse = prefer_reverse;
+        self.target.forbid_reverse = forbid_reverse && !prefer_reverse;
 
         // navigate_to() is the synchronous planning trigger.
         self.run_plan_sync();
+    }
+
+    /// navigate_to's heading and gear without a re-plan.
+    pub(crate) fn set_helm_impl(&mut self, heading: f32, heading_weight: f32, prefer_reverse: bool, forbid_reverse: bool) {
+        self.target.heading = heading;
+        self.target.heading_weight = clamp_f(heading_weight, 0.0, 1.0);
+        self.target.prefer_reverse = prefer_reverse;
+        self.target.forbid_reverse = forbid_reverse && !prefer_reverse;
     }
 
     pub(crate) fn stop_impl(&mut self) {
@@ -96,20 +120,6 @@ impl ShipNavigator {
     ) {
         self.obstacles
             .insert(id, DynamicObstacle::new(id, position, velocity, radius, length));
-        // Forward circular obstacle to HPA* for cluster-level blocking.
-        // Use only ship_beam as the padding margin (not full ship clearance) since
-        // HPA* is a high-level planner and fine-grained avoidance is handled by
-        // the arc simulation.  Over-inflating the radius here causes ships to route
-        // excessively far around other ships.
-        let built = self.hpa_graph.as_ref().map_or(false, |g| g.bind().built);
-        if built {
-            let effective_radius = radius.max(length * 0.5) + self.params.ship_beam;
-            self.hpa_graph
-                .as_mut()
-                .unwrap()
-                .bind_mut()
-                .add_obstacle_impl(id, position, effective_radius);
-        }
     }
 
     pub(crate) fn update_obstacle_impl(&mut self, id: i32, position: Vector2, velocity: Vector2) {
@@ -139,18 +149,10 @@ impl ShipNavigator {
 
     pub(crate) fn remove_obstacle_impl(&mut self, id: i32) {
         self.obstacles.remove(&id);
-        let built = self.hpa_graph.as_ref().map_or(false, |g| g.bind().built);
-        if built {
-            self.hpa_graph.as_mut().unwrap().bind_mut().remove_obstacle_impl(id);
-        }
     }
 
     pub(crate) fn clear_obstacles_impl(&mut self) {
         self.obstacles.clear();
-        let built = self.hpa_graph.as_ref().map_or(false, |g| g.bind().built);
-        if built {
-            self.hpa_graph.as_mut().unwrap().bind_mut().clear_obstacles_impl();
-        }
     }
 
     pub(crate) fn set_threat_source_impl(
@@ -322,6 +324,20 @@ impl ShipNavigator {
         self.threats.borrow().len() as i32
     }
 
+    /// Every circle in this navigator's threat picture as (x, z, radius).
+    pub(crate) fn get_threat_circles_impl(&self) -> PackedVector3Array {
+        self.refresh_threats();
+        let threats = self.threats.borrow();
+        let mut out = PackedVector3Array::new();
+        for t in threats.iter() {
+            if t.radius <= 0.0 {
+                continue;
+            }
+            out.push(Vector3::new(t.origin.x, t.origin.y, t.radius));
+        }
+        out
+    }
+
     pub(crate) fn debug_stamp_threats_impl(&mut self) {
         self.refresh_threats();
         let built = self.hpa_graph.as_ref().map_or(false, |g| g.bind().built);
@@ -340,6 +356,9 @@ impl ShipNavigator {
     /// Pull this ship's circle list up to date with the registry. Cheap and
     /// idempotent: a version compare, and O(enemies) only when it moved.
     pub(crate) fn refresh_threats(&self) {
+        if self.manual_threats.is_some() {
+            return;
+        }
         if self.threat_registry.is_none() || self.threat_team < 0 || self.threat_radius <= 0.0 {
             if !self.threats.borrow().is_empty() {
                 self.threats.borrow_mut().clear();
@@ -398,8 +417,7 @@ impl ShipNavigator {
                     continue;
                 }
                 // If terrain blocks LOS to this threat, the position is already hidden.
-                let ray = map.bind().raycast_internal(adjusted, t.origin, 0.0);
-                if ray.hit {
+                if dist_sq >= t.force_spot * t.force_spot && map.bind().raycast_internal(adjusted, t.origin, 0.0).hit {
                     continue;
                 }
                 // Push the destination to just outside this threat circle.
@@ -425,6 +443,42 @@ impl ShipNavigator {
         }
         let _ = ship_pos;
         out
+    }
+
+    /// Terrain and threat verdict for one point, as a pair
+    /// `(in_terrain, threatened)`.
+    ///
+    /// `in_terrain` is the hull test the destination has to pass anyway — the
+    /// SDF at `clearance` (the ship's own hull clearance when `clearance <=
+    /// 0`), which also reports points off the edge of the map as blocked.
+    /// `threatened` is HpaGraph's cluster-level verdict for THIS navigator's
+    /// threat circles.
+    ///
+    /// This is the query adjust_destination_for_threats cannot answer: that one
+    /// tests the exact point against each circle and pushes it out radially,
+    /// which says nothing about terrain and nothing about the cluster the
+    /// router actually blocks.
+    pub(crate) fn point_blocking_impl(&self, point: Vector2, clearance: f32) -> (bool, bool) {
+        let cl = if clearance > 0.0 { clearance } else { self.get_ship_clearance() };
+
+        let mut in_terrain = false;
+        if let Some(m) = self.map.as_ref() {
+            let mb = m.bind();
+            if mb.is_built() {
+                in_terrain = !mb.is_navigable_impl(point.x, point.y, cl);
+            }
+        }
+
+        let mut threatened = false;
+        self.refresh_threats();
+        let threats = self.threats.borrow();
+        if !threats.is_empty() {
+            if let Some(g) = self.hpa_graph.as_ref() {
+                threatened = g.bind().point_in_threatened_cluster(point, &threats);
+            }
+        }
+
+        (in_terrain, threatened)
     }
 
     pub(crate) fn get_perf_metrics_impl(&self) -> VarDictionary {
@@ -569,6 +623,11 @@ impl ShipNavigator {
         self.perf_tracking_enabled = enabled;
     }
 
+    /// Grounding inside this is a planned end-on touch, not an emergency.
+    pub(crate) fn ramming(&self) -> bool {
+        self.steer_clock - self.ram_at < RAM_QUIET_S
+    }
+
     // --- Derived scalars ---
 
     pub(crate) fn get_ship_clearance(&self) -> f32 {
@@ -596,15 +655,13 @@ impl ShipNavigator {
         if max_decel < 0.001 {
             return 0.0;
         }
-        (self.state.current_speed * self.state.current_speed) / (2.0 * max_decel)
+        let v = self.state.current_speed.abs();
+        v * v / (2.0 * max_decel) + v * super::arc::HULL_SPEED_LAG_S
     }
 
     pub(crate) fn throttle_to_speed(&self, throttle: i32) -> f32 {
-        let fraction = throttle_to_speed_fraction(throttle);
-        if fraction < 0.0 {
-            return fraction * self.params.max_speed * self.params.reverse_speed_ratio;
-        }
-        fraction * self.params.max_speed
+        // ShipMovementV4 backs at -0.5 power; reverse_speed_ratio never reaches the physics.
+        throttle_to_speed_fraction(throttle) * self.params.max_speed
     }
 
     pub(crate) fn get_reach_radius(&self) -> f32 {

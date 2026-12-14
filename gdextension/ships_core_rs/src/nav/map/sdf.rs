@@ -7,10 +7,33 @@ use crate::nav::types::IslandData;
 
 impl NavigationMap {
     pub(crate) fn compute_sdf_from_mask(&mut self, land_mask: &[bool]) {
+        self.sdf_grid = self.sdf_from_mask(land_mask);
+        let min_val = self.sdf_grid.iter().cloned().fold(f32::INFINITY, f32::min);
+        let max_val = self.sdf_grid.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        godot_print!(
+            "[NavigationMap] SDF computed. Distance range: {} to {} meters",
+            min_val,
+            max_val
+        );
+    }
+
+    /// Grows the grounding map to cover a keel of `draft` m.
+    pub(crate) fn ensure_ground(&mut self, draft: f32) {
+        if draft <= self.ground_draft || self.floor_grid.len() != (self.grid_width * self.grid_height) as usize {
+            return;
+        }
+        let mask: Vec<bool> = self.floor_grid.iter().map(|&y| y > -draft).collect();
+        godot_print!("[NavigationMap] ground grid draft={} cells={} (land {})", draft, mask.iter().filter(|&&m| m).count(),
+            self.sdf_grid.iter().filter(|&&d| d < 0.0).count());
+        self.ground_grid = self.sdf_from_mask(&mask);
+        self.ground_draft = draft;
+    }
+
+    pub(crate) fn sdf_from_mask(&self, land_mask: &[bool]) -> Vec<f32> {
         let grid_width = self.grid_width;
         let grid_height = self.grid_height;
         let total_cells = (grid_width * grid_height) as usize;
-        self.sdf_grid.resize(total_cells, 0.0);
+        let mut out = vec![0.0f32; total_cells];
 
         // Two-pass distance transform (8SSEDT approximation): for each cell,
         // store the squared distance to the nearest boundary cell. Then take
@@ -119,18 +142,12 @@ impl NavigationMap {
 
         // Convert squared grid distances to world-space signed distances.
         for i in 0..total_cells {
-            let dist = dist_sq[i].sqrt() * self.cell_size;
+            // Seeds sit on both sides of the coast; the mask edge is half a cell from each.
+            let dist = (dist_sq[i].sqrt() + 0.5) * self.cell_size;
             // Positive = water, Negative = land.
-            self.sdf_grid[i] = if land_mask[i] { -dist } else { dist };
+            out[i] = if land_mask[i] { -dist } else { dist };
         }
-
-        let min_val = self.sdf_grid.iter().cloned().fold(f32::INFINITY, f32::min);
-        let max_val = self.sdf_grid.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        godot_print!(
-            "[NavigationMap] SDF computed. Distance range: {} to {} meters",
-            min_val,
-            max_val
-        );
+        out
     }
 
     pub(crate) fn extract_islands(&mut self, land_mask: &[bool], height_grid: &[f32]) {

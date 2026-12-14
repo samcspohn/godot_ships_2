@@ -12,6 +12,8 @@ var citadel_count: int = 0
 var citadel_overpen_count: int = 0
 var partial_pen_count: int = 0
 var main_damage: float = 0
+## Main-battery damage this ship has taken.
+var main_taken: float = 0
 
 var frags: int = 0
 
@@ -34,7 +36,13 @@ var ships_damaged: Dictionary[String, float] = {}
 var _ships_damaged: Dictionary[Ship, float] = {}
 
 var torpedo_count: int = 0
+var torpedoes_fired: int = 0
+var torpedoes_grounded: int = 0
+## Grounded past the bot's intercept: a miss that ran on into land.
+var torpedoes_grounded_late: int = 0
 var torpedo_damage: float = 0
+var torpedo_hits_taken: int = 0
+var torpedo_taken: float = 0
 
 var fire_count: int = 0
 var fire_damage: float = 0
@@ -45,6 +53,19 @@ var spotting_count: int = 0
 var spotting_damage: float = 0
 
 var potential_damage: float = 0
+var potential_from: Dictionary = {}
+
+const XP_SCALE: float = 1000.0
+const XP_DAMAGE: float = 5.0
+const XP_DAMAGE_TIER_STEP: float = 1.2
+const XP_KILL: float = 0.25
+const XP_SPOT: float = 0.5
+const XP_POTENTIAL: float = 0.00125
+const XP_POTENTIAL_TIER_STEP: float = 1.1
+# Accumulated per event so each one uses the tiers involved at that moment.
+var xp_damage: float = 0
+var xp_spot: float = 0
+var xp_potential: float = 0
 
 # Hit type to counter name mapping (matches NativeArmorInteraction's result codes,
 # which is what ProjectileManager passes to record_hit)
@@ -64,6 +85,19 @@ func damage_ship(ship: Ship, damage: float) -> void:
 		var ship_damage = _ships_damaged.get(ship, 0.0)
 		ships_damaged[ship_name] = ship_damage + damage
 		_ships_damaged[ship] = ship_damage + damage
+		if ship.team.team_id != _ship.team.team_id:
+			xp_damage += _damage_xp(ship, damage)
+
+func _damage_xp(victim: Ship, damage: float) -> float:
+	return XP_SCALE * damage / victim.health_controller.max_hp \
+		* XP_DAMAGE / _ship.tier * pow(XP_DAMAGE_TIER_STEP, victim.tier - _ship.tier)
+
+func add_potential(damage: float, source: Ship) -> void:
+	potential_damage += damage
+	var src := "none" if source == null else String(Ship.ShipClass.keys()[source.ship_class])
+	potential_from[src] = float(potential_from.get(src, 0.0)) + damage
+	var tier_gap: int = source.tier - _ship.tier if source != null else 0
+	xp_potential += damage * XP_POTENTIAL / _ship.tier * pow(XP_POTENTIAL_TIER_STEP, tier_gap)
 
 ## Records a hit event and updates all relevant stats.
 ## Called from C++ ProjectileManager to consolidate all stat tracking.
@@ -76,6 +110,8 @@ func damage_ship(ship: Ship, damage: float) -> void:
 func record_hit(hit_type: int, damage: float, is_secondary: bool, position: Vector3, sunk: bool, damaged_ship: Ship) -> void:
 	# Track total damage
 	total_damage += damage
+	if not is_secondary:
+		GunneryCalibration.on_hit(_ship, damaged_ship, hit_type, damage)
 
 	# --- Replay recording (v3) -----------------------------------------------
 	# Emit a SHELL_DAMAGE event so a replay can rebuild stats counters as the
@@ -94,6 +130,8 @@ func record_hit(hit_type: int, damage: float, is_secondary: bool, position: Vect
 	else:
 		main_damage += damage
 		main_hits += 1
+		if is_instance_valid(damaged_ship) and damaged_ship.stats != null:
+			damaged_ship.stats.main_taken += damage
 
 	# Track hit type counter
 	var counter_name: String = HIT_TYPE_COUNTERS.get(hit_type, "")
@@ -101,9 +139,8 @@ func record_hit(hit_type: int, damage: float, is_secondary: bool, position: Vect
 		var full_name := ("sec_" + counter_name) if is_secondary else counter_name
 		set(full_name, get(full_name) + 1)
 
-	# Track frag
+	# Frags are credited in GameServer.credit_kill.
 	if sunk:
-		frags += 1
 		damage_events.append({
 			"type": "sunk"
 		})
@@ -133,6 +170,22 @@ func record_hit(hit_type: int, damage: float, is_secondary: bool, position: Vect
 		var spotter = damaged_ship.concealment.spotted_by
 		if spotter and spotter != _ship:
 			spotter.stats.spotting_damage += damage
+			spotter.stats.xp_spot += XP_SPOT * spotter.stats._damage_xp(damaged_ship, damage)
+
+## Server-side only: the XP accumulators are not synced.
+func xp_breakdown() -> Dictionary:
+	return {
+		"xp_damage": roundi(xp_damage),
+		"xp_kills": roundi(XP_SCALE * XP_KILL * frags),
+		"xp_spot": roundi(xp_spot),
+		"xp_potential": roundi(xp_potential),
+	}
+
+func xp() -> int:
+	var total := 0
+	for part: int in xp_breakdown().values():
+		total += part
+	return total
 
 func record_potential_damage(damage: float, position: Vector3, caliber: float):
 	var server: GameServer = _ship.get_tree().root.get_node_or_null("/root/Server")
@@ -143,7 +196,7 @@ func record_potential_damage(damage: float, position: Vector3, caliber: float):
 			# var radius_mod = caliber / HPManager.SHELL_DAMAGE_RADIUS_MOD
 			# var dmg_mod = clamp(ship.beam / radius_mod, 0.0, 1.0)
 			# damage *= dmg_mod
-			ship.stats.potential_damage += damage
+			ship.stats.add_potential(damage, _ship)
 			ship.stats.damage_events.append({
 				"type": "potential",
 				"damage": damage,

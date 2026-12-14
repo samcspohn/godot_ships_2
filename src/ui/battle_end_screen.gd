@@ -38,6 +38,7 @@ const APTITUDE_COLORS := {
 
 var _return_button: Button
 var _tab_container: TabContainer
+var _spectator: bool = false
 
 
 func _ready() -> void:
@@ -59,8 +60,10 @@ func _ready() -> void:
 	var stats: Dictionary = result.get("stats", {})
 	var screenshot: Image = result.get("screenshot", null)
 	var leaderboard: Array = result.get("leaderboard", [])
+	_spectator = result.get("spectator", false)
 
 	var is_victory := winning_team == friendly_team_id
+	var is_draw := winning_team == -1
 
 	# -- Screenshot background --
 	if screenshot:
@@ -98,10 +101,13 @@ func _ready() -> void:
 	root_margin.add_child(vbox)
 
 	# -- Title --
+	var title := "DRAW" if is_draw else "VICTORY" if is_victory else "DEFEAT"
+	if _spectator and not is_draw:
+		title = "TEAM %d WINS" % winning_team
 	var title_label := _make_label(
-		"VICTORY" if is_victory else "DEFEAT",
+		title,
 		56,
-		GOLD if is_victory else DEFEAT_RED,
+		SUBTITLE_WHITE if is_draw else GOLD if is_victory or _spectator else DEFEAT_RED,
 		HORIZONTAL_ALIGNMENT_CENTER,
 	)
 	vbox.add_child(title_label)
@@ -133,18 +139,27 @@ func _ready() -> void:
 	vbox.add_child(_tab_container)
 
 	# -- Personal Stats tab --
-	var personal_tab := _build_personal_stats_tab(stats)
-	personal_tab.name = "Personal Stats"
-	_tab_container.add_child(personal_tab)
+	if not _spectator:
+		var personal_tab := _build_personal_stats_tab(stats, _find_local_entry(leaderboard, ship_name))
+		personal_tab.name = "Personal Stats"
+		_tab_container.add_child(personal_tab)
 
 	# -- Leaderboard tab --
-	var leaderboard_tab := _build_leaderboard_tab(leaderboard, friendly_team_id, ship_name)
+	var leaderboard_tab := build_leaderboard(leaderboard, friendly_team_id, ship_name, _spectator)
 	leaderboard_tab.name = "Leaderboard"
 	_tab_container.add_child(leaderboard_tab)
 
 	# -- Return to Port button --
-	_return_button = _make_return_button()
-	vbox.add_child(_return_button)
+	_return_button = _make_return_button("Quit" if CmdArgs.has("--spectate") else "Return to Port", _on_return_to_port_pressed)
+	if GameSettings.from_scenario and not CmdArgs.has("--spectate"):
+		var row := HBoxContainer.new()
+		row.alignment = BoxContainer.ALIGNMENT_CENTER
+		row.add_theme_constant_override("separation", 16)
+		row.add_child(_make_return_button("Return", _on_return_to_scenario_pressed))
+		row.add_child(_return_button)
+		vbox.add_child(row)
+	else:
+		vbox.add_child(_return_button)
 
 	# -- Fade-in --
 	var tween := create_tween()
@@ -157,7 +172,13 @@ func _ready() -> void:
 # ===========================================================================
 #  Personal Stats tab
 # ===========================================================================
-func _build_personal_stats_tab(stats: Dictionary) -> Control:
+func _find_local_entry(leaderboard: Array, local_ship_name: String) -> Dictionary:
+	for entry: Dictionary in leaderboard:
+		if entry.get("ship_name", "") == local_ship_name and not entry.get("is_bot", true):
+			return entry
+	return {}
+
+func _build_personal_stats_tab(stats: Dictionary, entry: Dictionary) -> Control:
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -197,6 +218,16 @@ func _build_personal_stats_tab(stats: Dictionary) -> Control:
 	_add_stat_row(stats_grid, "Spotting Damage", "%d" % stats.get("spotting_damage", 0.0))
 	_add_stat_row(stats_grid, "Potential Damage", "%d" % stats.get("potential_damage", 0.0))
 
+	if entry.has("xp"):
+		stats_wrapper.add_child(_make_label("Experience", 20, LABEL_GRAY, HORIZONTAL_ALIGNMENT_CENTER))
+		var xp_grid := _make_stats_grid()
+		stats_wrapper.add_child(xp_grid)
+		_add_stat_row(xp_grid, "Damage", str(entry.get("xp_damage", 0)))
+		_add_stat_row(xp_grid, "Kills", str(entry.get("xp_kills", 0)))
+		_add_stat_row(xp_grid, "Spotting", str(entry.get("xp_spot", 0)))
+		_add_stat_row(xp_grid, "Potential Damage", str(entry.get("xp_potential", 0)))
+		_add_stat_row(xp_grid, "Total XP", str(entry.get("xp", 0)))
+
 	# Ships damaged section
 	var ships_damaged: Dictionary = stats.get("ships_damaged", {})
 	if not ships_damaged.is_empty():
@@ -216,21 +247,13 @@ func _build_personal_stats_tab(stats: Dictionary) -> Control:
 
 
 
-func sort_leaderboard(a, b):
-	var a_dmg = a.get("total_damage", 0)
-	var b_dmg = b.get("total_damage", 0)
-	var a_spotting = a.get("spotting_damage", 0)
-	var b_spotting = b.get("spotting_damage", 0)
-	var a_kills = a.get("frags", 0)
-	var b_kills = b.get("frags", 0)
-	var a_score = a_dmg + a_spotting * 0.5 + a_kills * 10000
-	var b_score = b_dmg + b_spotting * 0.5 + b_kills * 10000
-	return a_score > b_score # Sort descending by score
+static func sort_leaderboard(a, b):
+	return a.get("xp", 0) > b.get("xp", 0)
 
 # ===========================================================================
 #  Leaderboard tab
 # ===========================================================================
-func _build_leaderboard_tab(leaderboard: Array, friendly_team_id: int, local_ship_name: String) -> Control:
+static func build_leaderboard(leaderboard: Array, friendly_team_id: int, local_ship_name: String, spectator: bool) -> Control:
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -243,7 +266,7 @@ func _build_leaderboard_tab(leaderboard: Array, friendly_team_id: int, local_shi
 	hbox.add_theme_constant_override("separation", 24)
 	scroll.add_child(hbox)
 
-	# Sort by damage descending within each team
+	# Sort by XP descending within each team
 	var friendly_entries: Array = []
 	var enemy_entries: Array = []
 	for entry in leaderboard:
@@ -252,8 +275,8 @@ func _build_leaderboard_tab(leaderboard: Array, friendly_team_id: int, local_shi
 		else:
 			enemy_entries.append(entry)
 
-	friendly_entries.sort_custom(sort_leaderboard)
-	enemy_entries.sort_custom(sort_leaderboard)
+	friendly_entries.sort_custom(BattleEndScreen.sort_leaderboard)
+	enemy_entries.sort_custom(BattleEndScreen.sort_leaderboard)
 
 	# Friendly team (left side)
 	var friendly_vbox := VBoxContainer.new()
@@ -261,7 +284,7 @@ func _build_leaderboard_tab(leaderboard: Array, friendly_team_id: int, local_shi
 	friendly_vbox.add_theme_constant_override("separation", 4)
 	hbox.add_child(friendly_vbox)
 
-	var friendly_header := _make_label("Your Team", 22, FRIENDLY_COLOR, HORIZONTAL_ALIGNMENT_CENTER)
+	var friendly_header := _make_label("Team 0" if spectator else "Your Team", 22, FRIENDLY_COLOR, HORIZONTAL_ALIGNMENT_CENTER)
 	friendly_vbox.add_child(friendly_header)
 	if friendly_entries.size() > 0:
 		var table := _build_team_table(friendly_entries, local_ship_name, true)
@@ -273,7 +296,7 @@ func _build_leaderboard_tab(leaderboard: Array, friendly_team_id: int, local_shi
 	enemy_vbox.add_theme_constant_override("separation", 4)
 	hbox.add_child(enemy_vbox)
 
-	var enemy_header := _make_label("Enemy Team", 22, ENEMY_COLOR, HORIZONTAL_ALIGNMENT_CENTER)
+	var enemy_header := _make_label("Team 1" if spectator else "Enemy Team", 22, ENEMY_COLOR, HORIZONTAL_ALIGNMENT_CENTER)
 	enemy_vbox.add_child(enemy_header)
 	if enemy_entries.size() > 0:
 		var table := _build_team_table(enemy_entries, local_ship_name, false)
@@ -282,7 +305,7 @@ func _build_leaderboard_tab(leaderboard: Array, friendly_team_id: int, local_shi
 	return scroll
 
 
-func _build_team_table(entries: Array, local_ship_name: String, is_friendly: bool) -> Control:
+static func _build_team_table(entries: Array, local_ship_name: String, is_friendly: bool) -> Control:
 	"""Build a table of player stats for one team."""
 	var vbox := VBoxContainer.new()
 	vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -290,7 +313,7 @@ func _build_team_table(entries: Array, local_ship_name: String, is_friendly: boo
 
 	# Header row
 	var header_row := _make_leaderboard_row(
-		"Ship", "Apt", "Damage", "Kills", "Main", "Sec", "Torp", "Fire", "Spot",
+		"Ship", "Apt", "XP", "Damage", "Kills", "Main", "Sec", "Torp", "Fire", "Spot", "Potential",
 		LABEL_GRAY, false, 14
 	)
 	vbox.add_child(header_row)
@@ -326,6 +349,7 @@ func _build_team_table(entries: Array, local_ship_name: String, is_friendly: boo
 		var row := _make_leaderboard_row(
 			display_name,
 			APTITUDE_ABBREV.get(apt_name, ""),
+			str(entry.get("xp", 0)),
 			"%d" % entry.get("total_damage", 0.0),
 			str(entry.get("frags", 0)),
 			str(entry.get("main_hits", 0)),
@@ -333,6 +357,7 @@ func _build_team_table(entries: Array, local_ship_name: String, is_friendly: boo
 			str(entry.get("torpedo_count", 0)),
 			str(entry.get("fire_count", 0)),
 			"%d" % entry.get("spotting_damage", 0.0),
+			"%d" % entry.get("potential_damage", 0.0),
 			VALUE_WHITE,
 			is_local,
 			15,
@@ -356,10 +381,10 @@ func _build_team_table(entries: Array, local_ship_name: String, is_friendly: boo
 	return vbox
 
 
-func _make_leaderboard_row(
-	col_name: String, col_apt: String, col_dmg: String, col_kills: String,
+static func _make_leaderboard_row(
+	col_name: String, col_apt: String, col_xp: String, col_dmg: String, col_kills: String,
 	col_main: String, col_sec: String, col_torp: String, col_fire: String,
-	col_spot: String,
+	col_spot: String, col_potential: String,
 	text_color: Color, highlight: bool, font_size: int = 15,
 	row_bg_color: Color = Color.TRANSPARENT,
 ) -> PanelContainer:
@@ -392,6 +417,7 @@ func _make_leaderboard_row(
 	var columns := [
 		[col_name, 220, HORIZONTAL_ALIGNMENT_LEFT],
 		[col_apt, 44, HORIZONTAL_ALIGNMENT_LEFT],
+		[col_xp, 60, HORIZONTAL_ALIGNMENT_RIGHT],
 		[col_dmg, 80, HORIZONTAL_ALIGNMENT_RIGHT],
 		[col_kills, 50, HORIZONTAL_ALIGNMENT_RIGHT],
 		[col_main, 50, HORIZONTAL_ALIGNMENT_RIGHT],
@@ -399,6 +425,7 @@ func _make_leaderboard_row(
 		[col_torp, 50, HORIZONTAL_ALIGNMENT_RIGHT],
 		[col_fire, 50, HORIZONTAL_ALIGNMENT_RIGHT],
 		[col_spot, 80, HORIZONTAL_ALIGNMENT_RIGHT],
+		[col_potential, 90, HORIZONTAL_ALIGNMENT_RIGHT],
 	]
 
 	for i in range(columns.size()):
@@ -422,7 +449,7 @@ func _make_leaderboard_row(
 # ===========================================================================
 #  Shared helpers (same as before)
 # ===========================================================================
-func _make_label(
+static func _make_label(
 	text: String,
 	font_size: int,
 	color: Color,
@@ -457,7 +484,7 @@ func _add_stat_row(grid: GridContainer, label_text: String, value_text: String) 
 	grid.add_child(value_label)
 
 
-func _make_separator_stylebox() -> StyleBoxLine:
+static func _make_separator_stylebox() -> StyleBoxLine:
 	var style := StyleBoxLine.new()
 	style.color = SEPARATOR_COLOR
 	style.thickness = 1
@@ -468,9 +495,9 @@ func _make_separator_stylebox() -> StyleBoxLine:
 
 
 
-func _make_return_button() -> Button:
+func _make_return_button(text: String, on_pressed: Callable) -> Button:
 	var button := Button.new()
-	button.text = "Return to Port"
+	button.text = text
 	button.custom_minimum_size = Vector2(200, 50)
 	button.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 	button.add_theme_font_size_override("font_size", 20)
@@ -497,11 +524,20 @@ func _make_return_button() -> Button:
 	pressed_style.bg_color = BUTTON_BG_COLOR.darkened(0.2)
 	button.add_theme_stylebox_override("pressed", pressed_style)
 
-	button.pressed.connect(_on_return_to_port_pressed)
+	button.pressed.connect(on_pressed)
 	return button
 
 
 func _on_return_to_port_pressed() -> void:
+	if CmdArgs.has("--spectate"):
+		get_tree().quit()
+		return
 	_Utils.match_result = {}
 	NetworkManager.disconnect_network()
 	get_tree().change_scene_to_file("res://src/port/main_menu/main_menu.tscn")
+
+
+func _on_return_to_scenario_pressed() -> void:
+	_Utils.match_result = {}
+	NetworkManager.disconnect_network()
+	get_tree().change_scene_to_file("res://src/port/scenario_editor/scenario_editor.tscn")

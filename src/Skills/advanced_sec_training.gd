@@ -21,7 +21,7 @@ func _init():
 		# {"stat": "Secondary Spread (static)",   "value": "-10%",                                      "positive": true},
 		# {"stat": "Secondary Range (static)",    "value": "+5%",                                      "positive": true},
 		{"stat": "Secondary Reload (static)",   "value": fmt_mult_pct(RELOAD_MOD),                   "positive": true},
-		{"stat": "Secondary Grouping (max)",    "value": "+%.0f%%" % (max_grouping_bonus * 100),       "positive": true},
+		{"stat": "Secondary Grouping (max)",    "value": "+%.1f" % (max_grouping_bonus),       "positive": true},
 		{"stat": "Secondary Spread (max buildup)", "value": "-%.1f" % (max_spread_bonus),     "positive": true},
 		{"stat": "Buildup Time",                "value": "%.0f s" % accuracy_buildup_time},
 		{"stat": "Time Before Decay",           "value": "%.0f s" % accuracy_decay_time},
@@ -37,9 +37,9 @@ func _a(ship: Ship):
 	for sec: SecSubController in ship.secondary_controller.sub_controllers:
 		var params: GunParams = sec.params.dynamic_mod as GunParams
 		params.reload_time *= RELOAD_MOD
-		params.grouping += GROUPING_MOD
-		params.max_h_disp *= SPREAD_MOD
-		params.max_v_disp *= SPREAD_MOD
+		params.dispersion.sigma += GROUPING_MOD
+		params.dispersion.h_disp *= SPREAD_MOD
+		params.dispersion.v_disp *= SPREAD_MOD
 
 var num_enemies = 0
 var priority_target: Ship = null
@@ -55,11 +55,7 @@ func _proc(_delta: float) -> void:
 		priority_target = _ship.secondary_controller.target
 		priority_target_changed = true
 
-	var gun_targets = _ship.secondary_controller.gun_targets
-	for g in gun_targets.keys():
-		if gun_targets[g] != null:
-			secs_shooting = true
-			break
+	secs_shooting = _ship.secondary_controller.shooting()
 
 	var curr_accuracy_buildup = accuracy_buildup
 	if priority_target_changed:

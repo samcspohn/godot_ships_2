@@ -2,12 +2,6 @@ extends BotBehavior
 class_name CABehavior
 
 
-# Cover-zone mirror. Written by _sync_cover_debug() from the cover skill's own
-# state, read by BotControllerV4's debug drawing — nothing else uses it.
-var _cover_zone_valid: bool = false
-var _cover_zone_radius: float = 200.0
-var _cover_island_center: Vector3 = Vector3.ZERO
-var _cover_island_radius: float = 0.0
 
 # ============================================================================
 # WEIGHT CONFIGURATION
@@ -44,26 +38,21 @@ func engage_target(target: Ship) -> void:
 	var aim_pos = contact_aim_point(target)
 	if aim_pos == null:
 		return
-	if not can_fire_guns():
-		_ship.artillery_controller.set_aim_input(aim_pos)
-		return
-	if _suppress_guns:
+	if not would_fire_guns():
 		_ship.artillery_controller.set_aim_input(aim_pos)
 		return
 	super.engage_target(target)
 
+func would_fire_guns() -> bool:
+	return can_fire_guns() and not _suppress_guns and super()
 
 
-## Mirror the cover skill's internal state onto the fields debug.gd draws from.
-## Shared with CVBehavior, which runs its own decision tree over the same skill.
-func _sync_cover_debug(ctx: SkillContext) -> void:
-	is_in_cover = _skill_cover.is_complete(ctx)
-	if _skill_cover._nav_destination_valid:
-		_cover_zone_valid = true
-		_cover_island_center = _skill_cover._target_island_pos
-		_cover_island_radius = _skill_cover._target_island_radius
-	else:
-		_cover_zone_valid = false
+
+## Whether the hull sits on the cover station it is holding. Shared with
+## CVBehavior, which runs its own decision tree over the same skills.
+func _sync_cover_debug(_ctx: SkillContext) -> void:
+	var c: SkillCover = _skill_fight.cover if _fighting(SkillFight.Mode.COVER) else _skill_disengage.cover()
+	is_in_cover = c.has_station() and _ship.global_position.distance_to(c.station_position()) <= SkillCover.COVER_HOLD_M
 
 # ============================================================================
 # NAVINTENT — decision arms specific to the cruiser
@@ -78,84 +67,43 @@ func get_nav_intent(target: Ship, ship: Ship, server: GameServer) -> NavIntent:
 	_suppress_guns = false
 	_ensure_safe_dir(ship, server)
 	var ctx := SkillContext.create(ship, target, server, self)
+	wants_stealth = heal_hold(ctx)
 	_sync_cover_debug(ctx)
 	return _nav_core(ctx)
 
-## Low threat: push, but prefer running down a closer unseen contact over
-## crossing the map to fight a distant visible one.
-func _select_low_threat_skill(ctx: SkillContext, sit: Dictionary) -> NavIntent:
-	var near_unspotted := _nearest_unspotted_info(ctx.server)
-	if not near_unspotted.is_empty() \
-			and near_unspotted.distance < sit.nearest_dist \
-			and sit.nearest_dist > sit.gun_range:
-		var chase := _run_skill(&"Chase", ctx)
-		if chase != null:
-			return chase
-	return _run_skill(&"Push", ctx, {"desired_range": sit.engagement_range})
 
-## Cover navigates to a hide position, so its heading belongs to the navigator.
-## Every other close-arm skill wants a say in where the hull points, and near
-## terrain it wants the whole say — otherwise the ship routes around an island
-## showing its broadside the entire way.
-func _shape_close_intent(intent: NavIntent, ctx: SkillContext, _sit: Dictionary) -> void:
-	if _active_skill_name == &"FindCover":
-		return
-	intent.heading_weight = 0.5
-	# TODO: improve by checking whether the desired heading points into terrain.
-	var turn_radius: float = ctx.ship.movement_controller._p().turning_circle_radius
-	if NavigationMapManager.get_distance(ctx.ship.global_position) < turn_radius * 4.0:
-		intent.heading_weight = 1.0
+# ## Cover navigates to a hide position, so its heading belongs to the navigator.
+# ## Every other close-arm skill wants a say in where the hull points, and near
+# ## terrain it wants the whole say — otherwise the ship routes around an island
+# ## showing its broadside the entire way.
+# func _shape_close_intent(intent: NavIntent, ctx: SkillContext, _sit: Dictionary) -> void:
+# 	if _active_skill_name == &"FindCover":
+# 		return
+# 	# intent.heading_weight = 0.0
+# 	# TODO: improve by checking whether the desired heading points into terrain.
+# 	# var turn_radius: float = ctx.ship.movement_controller._p().turning_circle_radius
+# 	# if NavigationMapManager.get_distance(ctx.ship.global_position) < turn_radius * 4.0:
+# 	# 	intent.heading_weight = 1.0
 
-## The engaged arm: high enough threat to stop pushing, but nothing close aboard.
-## The cruiser splits on its own detection state — unseen, it goes and hides;
-## seen, it weighs hiding against kiting.
+func kites() -> bool:
+	return true
+
+func _committed_intent(ctx: SkillContext, sit: Dictionary) -> NavIntent:
+	# Good odds release the cover, unless what it faces has yet to be seen: then wait for it.
+	# Hidden, cover cannot spot a priority nobody else does.
+	if not _fighting(SkillFight.Mode.COVER) or not _skill_fight.cover.has_station() or needs_spot() \
+			or (sit.threat < _doc().cover_release_threat and not priority_dark()):
+		return null
+	var p := SkillFight.advance_cover_params(ctx) if _skill_fight.cover.mode == SkillCover.Mode.OFFENSE \
+		else SkillFight.cover_params(ctx, _skill_fight.cover.mode)
+	var held := _run_skill(&"Fight", ctx, p.merged({"only": SkillFight.Mode.COVER}))
+	if held != null:
+		sit["arm"] = &"engaged"
+	return held
+
+## The engaged arm: hidden island cover with a target in reach first when cover_first.
 func _select_engaged_skill(ctx: SkillContext, sit: Dictionary) -> NavIntent:
-	var d := _doc()
-	var cover_params := _cover_params()
-
-	if not ctx.ship.is_detected():
-		var hide := _run_skill(&"FindCover", ctx, cover_params)
-		if hide != null:
-			# Only worth holding fire if something out there actually has eyes on
-			# us; if terrain covers every contact, shoot.
-			_suppress_guns = _has_open_line_of_sight(ctx, sit)
-			return hide
-		return _run_skill(&"Push", ctx, {"desired_range": sit.engagement_range})
-
-	var cover_intent := _skill_cover.execute(ctx, cover_params, false)
-	if cover_intent == null:
-		return _run_skill(&"Push", ctx, {"desired_range": sit.engagement_range})
-
-	var off_path: bool = sit.nearest != null \
-		and sit.threat > d.cover_abandon_threat \
-		and not _skill_cover.is_cover_on_the_way(ctx) \
-		and active_shooters_at_me.size() > 0
-	if not off_path:
-		_active_skill_name = &"FindCover"
-		return cover_intent
-
-	# Cover is too far off the engagement path and we are being shot at — kite,
-	# but lean the destination slightly toward the island we gave up on.
-	var intent := _run_skill(&"Kite", ctx)
-	if intent == null:
-		intent = _run_skill(&"Push", ctx, {"desired_range": sit.engagement_range})
-	if intent != null:
-		intent.target_position = intent.target_position.lerp(cover_intent.target_position, 0.1)
-	return intent
-
-## True when any contact inside gun range has a clear line to us.
-func _has_open_line_of_sight(ctx: SkillContext, sit: Dictionary) -> bool:
-	var from_pos: Vector3 = ctx.ship.global_position
-	var gun_range: float = sit.gun_range
-	for enemy in sit.spotted:
-		if from_pos.distance_to(enemy.global_position) < gun_range \
-				and not _is_los_blocked_with_clearance(from_pos, enemy.global_position):
-			return true
-	for pos in sit.unspotted.values():
-		if from_pos.distance_to(pos) < gun_range \
-				and not _is_los_blocked_with_clearance(from_pos, pos):
-			return true
-	return false
+	return _fight(ctx, {"prefer_cover": cover_first(ctx, sit)})
 
 func _apply_gun_policy(ctx: SkillContext, sit: Dictionary) -> void:
 	# Only when something is actually spotted, matching the arms this used to sit
@@ -166,3 +114,7 @@ func _apply_gun_policy(ctx: SkillContext, sit: Dictionary) -> void:
 
 func try_use_consumable():
 	super.try_use_consumable()
+
+## Opening: hidden cover with the priority's spawn reference in reach.
+func _opening(ctx: SkillContext, sit: Dictionary) -> NavIntent:
+	return _run_skill(&"Fight", ctx, SkillFight.advance_cover_params(ctx).merged({"only": SkillFight.Mode.COVER}))

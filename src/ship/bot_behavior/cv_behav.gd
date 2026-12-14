@@ -446,7 +446,7 @@ func _update_screen(report: Dictionary) -> bool:
 	## Watches report.nearby rather than report.strength: the question here is
 	## whether anything HAPPENED, and only the position-independent tally can
 	## answer it. See _screen_report.
-	var now: int = Time.get_ticks_msec()
+	var now: int = SimClock.now_ms()
 	var strength: float = float(report.nearby)
 	_screen_strength = float(report.strength)
 	_screen_nearby = strength
@@ -619,14 +619,18 @@ func _update_exposure(ship: Ship) -> bool:
 	## triggers must not, or the carrier ends up oscillating on the spot instead
 	## of actually opening the range.
 	if ship.is_detected() or not active_shooters_at_me.is_empty():
-		_exposed_until_ms = Time.get_ticks_msec() + EXPOSURE_MEMORY_MS
+		_exposed_until_ms = SimClock.now_ms() + EXPOSURE_MEMORY_MS
 		return true
-	return Time.get_ticks_msec() < _exposed_until_ms
+	return SimClock.now_ms() < _exposed_until_ms
 
 
 # ============================================================================
 # NAVINTENT
 # ============================================================================
+
+func _owns_gun_policy() -> bool:
+	return true
+
 
 func get_nav_intent(target: Ship, ship: Ship, server: GameServer) -> NavIntent:
 	# A carrier is always sneaking: while wants_stealth is set the navigator
@@ -662,10 +666,6 @@ func get_nav_intent(target: Ship, ship: Ship, server: GameServer) -> NavIntent:
 	var screen: Dictionary = _screen_report(server, screen_ref, float(band.close_dist))
 	var collapsing: bool = _update_screen(screen)
 
-	# Cover is wanted purely for concealment, never as a firing position, so the
-	# search runs with prioritize_cover and is allowed to consider islands right
-	# out to the edge of gun range rather than the 0.7 default.
-	var cover_params: Dictionary = {"max_range": 1.0}
 	# Passed to every station decision below: whatever else a position is chosen
 	# for, it is not worth standing on if something can see us from it.
 	var station_opts: Dictionary = {avoid = contacts, keepout = keepout}
@@ -680,17 +680,13 @@ func get_nav_intent(target: Ship, ship: Ship, server: GameServer) -> NavIntent:
 	var breakaway: Dictionary = _break_trigger(anchor, band, breach, keepout)
 	if not breakaway.is_empty():
 		return _finish_intent(
-			_break_away(ctx, cover_params, breakaway, station_opts), previous_skill)
+			_break_away(ctx, breakaway, station_opts), previous_skill)
 
 	# ── Nothing worth stationing against ────────────────────────────────────
 	# No contact, or only contacts too stale to be believed. Sit in cover with
 	# the line and let the spotters do the finding.
 	if not bool(anchor.get("valid", false)):
-		intent = _take_cover(ctx, cover_params)
-		if intent == null:
-			intent = _skill_flank.execute(ctx, {})
-			if intent != null:
-				_active_skill_name = &"Flank"
+		intent = _take_cover(ctx)
 		if intent == null:
 			intent = _intent_sail_forward(ship)
 			_active_skill_name = &"SailForward"
@@ -741,7 +737,7 @@ func get_nav_intent(target: Ship, ship: Ship, server: GameServer) -> NavIntent:
 	# be when reaching it means sitting alone on the flank that just emptied.
 	if regroup:
 		cover_band["rally"] = screen.rally
-	intent = _take_cover(ctx, cover_params, cover_band)
+	intent = _take_cover(ctx, cover_band)
 	if intent == null:
 		# Working onto the beam is only ever done while unseen and screened, and
 		# only against a contact somebody is actually watching. Once we are
@@ -829,15 +825,14 @@ func _break_trigger(anchor: Dictionary, band: Dictionary, breach: Dictionary,
 	return {}
 
 
-func _break_away(ctx: SkillContext, cover_params: Dictionary, plan: Dictionary,
+func _break_away(ctx: SkillContext, plan: Dictionary,
 		station_opts: Dictionary = {}) -> NavIntent:
 	## Open the range from plan.position by whatever means is to hand: cover
 	## already far enough out, else a straight run away from the nearest enemy,
 	## else a station on the far side of the ring. Nothing here weighs the air
 	## group — that trade was made by whatever decided to break.
 	var from_pos: Vector3 = plan.position
-	var intent: NavIntent = _take_cover(ctx, cover_params,
-		{anchor = from_pos, min = float(plan.cover_min)})
+	var intent: NavIntent = _take_cover(ctx, {anchor = from_pos, min = float(plan.cover_min)})
 	if intent == null and not _get_nearest_enemy().is_empty():
 		intent = _skill_retreat.execute(ctx, {})
 		if intent != null:
@@ -850,13 +845,13 @@ func _break_away(ctx: SkillContext, cover_params: Dictionary, plan: Dictionary,
 	return intent
 
 
-func _take_cover(ctx: SkillContext, cover_params: Dictionary, band: Dictionary = {}) -> NavIntent:
+func _take_cover(ctx: SkillContext, band: Dictionary = {}) -> NavIntent:
 	## Cover, accepted only when it also happens to be a place a carrier should
 	## be standing. Passing no band takes whatever cover is nearest; passing one
 	## rejects an island that would drag the hull inside the floor, out past
 	## where its squadrons still reach, or further from the mates it is trying to
 	## get back behind. `band` keys: anchor, min, max, rally — all optional.
-	var cover: NavIntent = _skill_cover.execute(ctx, cover_params, true)
+	var cover: NavIntent = _skill_disengage.cover().execute(ctx, {"mode": SkillCover.Mode.DEFENSE})
 	if cover == null:
 		return null
 	if not band.is_empty():
@@ -876,7 +871,7 @@ func _take_cover(ctx: SkillContext, cover_params: Dictionary, band: Dictionary =
 	# it must not be pushed back out of a detection arc it is already screened
 	# from. See NavIntent.skip_threat_adjustment.
 	cover.skip_threat_adjustment = true
-	_active_skill_name = &"FindCover"
+	_active_skill_name = &"Disengage"
 	return cover
 
 
@@ -901,6 +896,6 @@ func get_debug_skill_info() -> Dictionary:
 	var info: Dictionary = super()
 	info["screen"] = "%.1f in front, %.1f/%.1f near" % [
 		_screen_strength, _screen_nearby, maxf(_screen_reference, 0.0)]
-	if Time.get_ticks_msec() < _screen_shock_until_ms:
+	if SimClock.now_ms() < _screen_shock_until_ms:
 		info["screen"] = String(info["screen"]) + " broken"
 	return info

@@ -6,6 +6,9 @@ class_name Ship
 # Map boundary constants (matching minimap.gd world_rect)
 const MAP_BOUNDARY: float = 17500.0
 
+# F7 A/B: Rust ShipSync vs the GDScript parsers below.
+static var native_sync: bool = false
+
 enum ShipClass {
 	BB,
 	CA,
@@ -39,6 +42,9 @@ var stats: Stats
 var control
 var team: TeamEntity
 var visible_to_enemy: bool = false
+## Client only: the server has placed this ship at least once (live sync or
+## LKP). Until then it sits at the origin and must not be reasoned about.
+var client_positioned: bool = false
 var det_los: bool = false
 var det_hydro: bool = false
 var det_radar: bool = false
@@ -101,6 +107,8 @@ var _precision_registered: bool = false
 
 ## Set to true to re-apply all mods from the templates once a second (dev only). PERFORMANCE EXPENSIVE
 const DEBUG_LIVE_MOD_RECALC: bool = true
+## Sims run the editor binary, a debug build; --no-live-mods keeps them off the per-second rebuild.
+static var _live_mod_recalc: bool = DEBUG_LIVE_MOD_RECALC and OS.is_debug_build() and not CmdArgs.has("--no-live-mods")
 var _debug_recalc_timer: float = 0.0
 
 var super_structure: Node3D = null
@@ -345,11 +353,11 @@ var registered = false
 func _process(delta: float) -> void:
 	_update_radar_ghost()
 	if !visible:
-		if registered:
+		if registered and is_instance_valid(WaveManager):
 			WaveManager.unregister_ship(self)
 			registered = false
 		return
-	if !registered:
+	if !registered and is_instance_valid(WaveManager):
 		WaveManager.register_ship(self, movement_controller.ship_length * 0.45, movement_controller.ship_beam * 0.5, movement_controller.ship_draft)
 		registered = true
 	var cam = get_viewport().get_camera_3d()
@@ -358,12 +366,14 @@ func _process(delta: float) -> void:
 		(cam.global_position.distance_to(global_position) < 4000 or cam.fov < 20) and \
 		Engine.get_frames_drawn() % 2 == 0:
 			global_position += linear_velocity * delta
+			_clamp_to_map_bounds()
+
 
 
 func _physics_process(delta: float) -> void:
 	if !(_Utils.authority()):
 		return
-	if DEBUG_LIVE_MOD_RECALC and OS.is_debug_build():
+	if _live_mod_recalc:
 		# Dev-only hot reload: rebuilds every Moddable from its template so edits
 		# to .tres stat files show up without a restart. Costs a full static +
 		# dynamic mod rebuild for the whole ship, so it stays off by default —
@@ -394,33 +404,14 @@ func _physics_process(delta: float) -> void:
 	#_update_dynamic_mods()
 
 func _clamp_to_map_bounds() -> void:
-	var pos = global_position
-	var clamped = false
-
-	if pos.x > MAP_BOUNDARY:
-		pos.x = MAP_BOUNDARY
-		clamped = true
-	elif pos.x < -MAP_BOUNDARY:
-		pos.x = -MAP_BOUNDARY
-		clamped = true
-
-	if pos.z > MAP_BOUNDARY:
-		pos.z = MAP_BOUNDARY
-		clamped = true
-	elif pos.z < -MAP_BOUNDARY:
-		pos.z = -MAP_BOUNDARY
-		clamped = true
-
-	if clamped:
-		global_position = pos
-		# Zero out velocity component pushing out of bounds
-		if (pos.x >= MAP_BOUNDARY and linear_velocity.x > 0) or (pos.x <= -MAP_BOUNDARY and linear_velocity.x < 0):
-			linear_velocity.x = 0
-		if (pos.z >= MAP_BOUNDARY and linear_velocity.z > 0) or (pos.z <= -MAP_BOUNDARY and linear_velocity.z < 0):
-			linear_velocity.z = 0
+	var pos := global_position
+	var clamped := Vector3(clampf(pos.x, -MAP_BOUNDARY, MAP_BOUNDARY), pos.y, clampf(pos.z, -MAP_BOUNDARY, MAP_BOUNDARY))
+	# Velocity kept: turn rate scales with forward speed, zeroing it pins the ship.
+	if clamped != pos:
+		global_position = clamped
 
 func get_aabb() -> AABB:
-	return self.aabb * global_transform
+	return global_transform * self.aabb
 
 @rpc("any_peer", "reliable")
 func initialized_client():
@@ -447,6 +438,9 @@ func sync_ship_transform(include_waypoints: bool = true) -> PackedByteArray:
 	return pb
 
 func parse_ship_transform(b: PackedByteArray) -> void:
+	if native_sync:
+		ShipSync.parse_ship_transform(self, b)
+		return
 	var reader = StreamPeerBuffer.new()
 	reader.data_array = b
 	# `global_position.x = ...` is a read-modify-write: it runs the getter, edits
@@ -458,11 +452,15 @@ func parse_ship_transform(b: PackedByteArray) -> void:
 	# server_rotation.y = reader.get_float()
 	var pos_x := reader.get_float()
 	var pos_z := reader.get_float()
-	rotation.y = rot_y
-	var gp := global_position
-	gp.x = pos_x
-	gp.z = pos_z
-	global_position = gp
+	var rot := rotation
+	rot.y = rot_y
+	var xf := Transform3D(Basis.from_euler(rot, rotation_order) * Basis.from_scale(scale), position)
+	var parent := get_parent_node_3d()
+	if parent:
+		xf = parent.global_transform * xf
+	xf.origin.x = pos_x
+	xf.origin.z = pos_z
+	global_transform = xf
 	# # global_position.y = 0
 	# health_controller.current_hp = reader.get_float()
 	# health_controller.max_hp = reader.get_float()
@@ -472,6 +470,7 @@ func parse_ship_transform(b: PackedByteArray) -> void:
 		aviation_controller.from_bytes(reader.get_var())
 	visible_to_enemy = reader.get_u8() == 1
 	visible = true
+	client_positioned = true
 
 # Aviation-only sync for unspotted ships: the hull stays hidden (concealment)
 # but its squadrons are children of the game world, not the ship, so they stay
@@ -546,6 +545,9 @@ func sync_ship_data2(vs: bool, friendly: bool) -> PackedByteArray:
 
 @rpc("authority", "call_remote")
 func sync2(b: PackedByteArray, friendly: bool):
+	if native_sync:
+		ShipSync.sync2(self, b, friendly)
+		return
 	# print("here")
 	if !self.initialized:
 		return
@@ -561,8 +563,7 @@ func sync2(b: PackedByteArray, friendly: bool):
 	linear_velocity = reader.get_var()
 	# global_basis = reader.get_var()
 	var euler: Vector3 = reader.get_var()
-	global_basis = Basis.from_euler(euler)
-	global_position = reader.get_var()
+	global_transform = Transform3D(Basis.from_euler(euler), reader.get_var())
 	# server_rotation = Basis.from_euler(euler)
 	# server_position = reader.get_var()
 	# health_controller.current_hp = reader.get_float()
@@ -619,6 +620,7 @@ func sync2(b: PackedByteArray, friendly: bool):
 	# stats.from_bytes(stats_bytes)
 	self.visible_to_enemy = reader.get_u8() == 1
 	self.visible = true
+	client_positioned = true
 	if friendly:
 		_set_det_flags(reader.get_u8())  # For minimap detection aura
 
@@ -704,6 +706,9 @@ func sync_player_data() -> PackedByteArray:
 
 @rpc("authority", "call_remote", "unreliable_ordered", 1)
 func sync_player(b: PackedByteArray):
+	if native_sync:
+		ShipSync.sync_player(self, b)
+		return
 	if !self.initialized:
 		return
 
@@ -716,8 +721,7 @@ func sync_player(b: PackedByteArray):
 	linear_velocity = reader.get_var()
 	# global_basis = reader.get_var()
 	var euler: Vector3 = reader.get_var()
-	global_basis = Basis.from_euler(euler)
-	global_position = reader.get_var()
+	global_transform = Transform3D(Basis.from_euler(euler), reader.get_var())
 	# health_controller.current_hp = reader.get_float()
 	# health_controller.max_hp = reader.get_float()
 	health_controller.from_bytes(reader.get_var())
@@ -800,6 +804,38 @@ func sync_player(b: PackedByteArray):
 	self.visible_to_enemy = reader.get_u8() == 1
 	_set_det_flags(reader.get_u8())  # For own detection indicator color
 	self.visible = true
+	client_positioned = true
+
+
+## Weapon/concealment stats for spectators, who never get sync_player.
+func sync_params_data() -> PackedByteArray:
+	var writer := StreamPeerBuffer.new()
+	writer.put_var(artillery_controller.to_bytes())
+	writer.put_32(secondary_controller.sub_controllers.size())
+	for controller in secondary_controller.sub_controllers:
+		writer.put_var(controller.to_bytes())
+	writer.put_var(torpedo_controller.to_bytes() if torpedo_controller else PackedByteArray())
+	writer.put_var(aaa_controller.get_params().to_bytes() if aaa_controller else PackedByteArray())
+	writer.put_var(concealment.to_bytes())
+	return writer.data_array
+
+
+func parse_params_data(b: PackedByteArray) -> void:
+	var reader := StreamPeerBuffer.new()
+	reader.data_array = b
+	artillery_controller.from_bytes(reader.get_var())
+	var sc_count := reader.get_32()
+	for i in sc_count:
+		var sc_bytes: PackedByteArray = reader.get_var()
+		if i < secondary_controller.sub_controllers.size():
+			secondary_controller.sub_controllers[i].from_bytes(sc_bytes)
+	var tc_bytes: PackedByteArray = reader.get_var()
+	if torpedo_controller and not tc_bytes.is_empty():
+		torpedo_controller.from_bytes(tc_bytes)
+	var aa_bytes: PackedByteArray = reader.get_var()
+	if aaa_controller and not aa_bytes.is_empty():
+		aaa_controller.get_params().from_bytes(aa_bytes)
+	concealment.from_bytes(reader.get_var())
 
 
 ## Held by the enemy through any channel: LOS, a hydro/radar ping, or aircraft
@@ -864,11 +900,16 @@ func sync_unspotted(b: PackedByteArray) -> void:
 	if not visible_to_enemy:
 		global_position.x = lkp_x
 		global_position.z = lkp_z
+	client_positioned = true
 
 @rpc("any_peer", "reliable")
 func _hide():
 	self.visible = false
 	self.visible_to_enemy = false
+
+## Seeded from the first part: merging into the default AABB() would pull in the origin.
+func _grow_aabb(b: AABB) -> void:
+	aabb = aabb.merge(b) if aabb.has_volume() else b
 
 ## Compute the transform from a descendant node to this ship's local space.
 func _node_to_ship_transform(node: Node3D) -> Transform3D:
@@ -903,7 +944,7 @@ func enable_backface_collision_recursive(node: Node) -> void:
 		armor_part.ship = self
 		node.add_child(armor_part)
 		armor_parts.append(armor_part)
-		self.aabb = self.aabb.merge(_node_to_ship_transform(node) * (node as MeshInstance3D).get_aabb())
+		_grow_aabb(_node_to_ship_transform(node) * (node as MeshInstance3D).get_aabb())
 		# static_body.collision_layer = 1 << 1
 		# static_body.collision_mask = 0
 		#if node.name == "Hull":
@@ -928,7 +969,6 @@ func enable_backface_collision_recursive(node: Node) -> void:
 			super_structure = node
 		elif node.name.to_lower().contains("citadel"):
 			armor_part.type = ArmorPart.Type.CITADEL
-			armor_part.hp_part = hp.citadel
 			self.citadel = armor_part
 
 	# handle colonly type
@@ -946,7 +986,7 @@ func enable_backface_collision_recursive(node: Node) -> void:
 		armor_part.ship = self
 		node.get_parent().add_child(armor_part)
 		armor_parts.append(armor_part)
-		self.aabb = self.aabb.merge(_node_to_ship_transform(node) * (node as StaticBody3D).get_aabb())
+		_grow_aabb(_node_to_ship_transform(node) * (node as StaticBody3D).get_aabb())
 		# node.collision_layer = 1 << 1
 		# node.collision_mask = 0
 		# if node.name == "Hull":
@@ -1071,3 +1111,9 @@ func calculate_damage_from_hit(hit_node: Node3D, face_index: int, shell_penetrat
 
 	var node_path = armor_system.get_node_path_from_scene(hit_node, self.name)
 	return armor_system.calculate_penetration_damage(node_path, face_index, shell_penetration)
+
+@rpc("any_peer", "reliable")
+func rpc_fire_prevention_setup() -> void:
+	if fire_manager.fires.size() == 4:
+		fire_manager.fires[1].position = (fire_manager.fires[1].position + fire_manager.fires[2].position) / 2.0
+		fire_manager.fires.remove_at(2)

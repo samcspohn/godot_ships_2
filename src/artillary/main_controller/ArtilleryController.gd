@@ -13,6 +13,12 @@ var dispersion_calculator: DispersionCalculator = DispersionCalculator.new()
 var fire_held: bool = false
 var sequential_fire_timer: float = 0.0
 var sequential_fire_delay: float = 0.2 # Delay between sequential gun fires
+## Ballistic solves per second; frames between only rotate toward the last one.
+const AIM_SOLVE_INTERVAL: float = 1.0 / 6.0
+## An aim point moved this far since the last solve is solved at once (a player's mouse).
+const AIM_JUMP_M: float = 20.0
+var _aim_solve_t: float = randf() * AIM_SOLVE_INTERVAL
+var _aim_solved_at: Vector3 = Vector3.INF
 
 # func _init():
 # 	button_names = ["AP", "HE"]
@@ -300,13 +306,13 @@ func _ready() -> void:
 		i += 1
 
 
+	# Both sides start BBs on AP: a selection now would queue behind a salvo of HE.
+	if _ship.ship_class == Ship.ShipClass.BB:
+		shell_index = 0
 	if _Utils.authority():
 		set_physics_process(true)
 		set_process(false)
 	else:
-		if _ship.ship_class == Ship.ShipClass.BB:
-			select_shell.rpc_id(1, 0)
-
 		set_physics_process(false)
 
 	if guns.size() > 1:
@@ -384,9 +390,16 @@ func set_aim_input(target_point: Vector3) -> void:
 
 func _physics_process(delta: float) -> void:
 
-	# Aim all guns toward the target point
-	for g in guns:
-		g._aim(aim_point, delta)
+	if Gun.debug_fire_log:
+		for g in guns:
+			g._aim(aim_point, delta)
+	else:
+		_aim_solve_t += delta
+		var solve: bool = _aim_solve_t >= AIM_SOLVE_INTERVAL or aim_point.distance_to(_aim_solved_at) > AIM_JUMP_M
+		if solve:
+			_aim_solve_t = 0.0
+			_aim_solved_at = aim_point
+		TurretCore.aim_guns(guns, aim_point, delta, _ship.global_position, get_params(), get_shell_params(), solve)
 
 	if fire_held:
 		sequential_fire_timer += delta
@@ -396,6 +409,9 @@ func _physics_process(delta: float) -> void:
 		while sequential_fire_timer >= adjusted_sequential_fire_delay:
 			sequential_fire_timer -= adjusted_sequential_fire_delay
 			fire_next_ready()
+	else:
+		# The host sets fire_held directly, never through set_fire_held's reset.
+		sequential_fire_timer = 0.0
 
 @rpc("any_peer", "call_remote")
 func fire_all() -> void:
@@ -405,6 +421,9 @@ func fire_all() -> void:
 
 @rpc("any_peer", "call_remote")
 func fire_next_ready() -> void:
+	if fires_full_salvo():
+		fire_all()
+		return
 	for g in guns:
 		if g.reload >= 1 and g.can_fire:
 			g.fire(target_mod)
@@ -431,10 +450,13 @@ func set_fire_held(held: bool) -> void:
 # 	shell_index = clamp(_shell_index, 0, 1)
 
 func get_shell_params() -> ShellParams:
-	if shell_index == 0:
-		return params.dynamic_mod.shell1
-	else:
-		return params.dynamic_mod.shell2
+	return shell_at(next_index())
+
+func shell_at(i: int) -> ShellParams:
+	return params.dynamic_mod.shell1 if i == 0 else params.dynamic_mod.shell2
+
+func ammo_guns() -> Array:
+	return guns
 
 func get_params() -> GunParams:
 	return params.dynamic_mod as GunParams

@@ -2,13 +2,9 @@ extends Node3D
 
 ## Aim-point probe: runs the REAL armour walk against a real hull.
 ##
-## BotGunnery models armour as oriented patches with one line of flight and no
-## occlusion beyond what centroids imply. This rig instead calls
-## ProjectileManager.get_raw().sim_process_travel() - the NATIVE armour walk,
-## the one live shells go through, OBB broadphase into precision narrowphase into the
-## plate-by-plate walk - so the approximation can be checked against the thing
-## it approximates, and so a bucketed aim table can be generated from ground
-## truth rather than from a model of it.
+## Calls ProjectileManager.get_raw().sim_process_travel() - the NATIVE armour
+## walk live shells go through - directly, and drives BotGunnery (which walks
+## its lattices through the same path) to completion to inspect its answers.
 ##
 ## Not the GDScript ArmorInteraction autoload, which is the pre-port
 ## implementation and does not answer the same: a rig that measured THAT would be
@@ -53,6 +49,7 @@ var _shooter: Ship
 ## The solver script, loaded once. The walks below run in ITS space, not the
 ## live one - see BotGunnery._survey_space for why that is not the same world.
 var _gunnery = load("res://src/ship/bot_behavior/bot_gunnery.gd")
+const PointTableScript := preload("res://src/ship/gunnery/point_table.gd")
 var _out: FileAccess
 var _done: bool = false
 
@@ -99,7 +96,7 @@ var _t0: int = Time.get_ticks_msec()
 func _ms() -> int: return Time.get_ticks_msec() - _t0
 
 func _ready() -> void:
-	_out = FileAccess.open("res://_aim_probe_out.txt", FileAccess.WRITE)
+	_out = FileAccess.open(OS.get_environment("AIM_PROBE_OUT") if OS.has_environment("AIM_PROBE_OUT") else "res://_aim_probe_out.txt", FileAccess.WRITE)
 	var args := OS.get_cmdline_user_args()
 	var target_path := DEFAULT_TARGET
 	var shooter_path := DEFAULT_SHOOTER
@@ -130,21 +127,63 @@ func _physics_process(_delta: float) -> void:
 	_done = true
 	if OS.get_cmdline_user_args().has("--sec"):
 		_secondary_test()
+	elif OS.get_cmdline_user_args().has("--ev"):
+		_ev_test()
 	elif OS.get_cmdline_user_args().has("--table"):
 		_table_test()
+	elif OS.get_cmdline_user_args().has("--bounce"):
+		_bounce_test()
+	elif OS.get_cmdline_user_args().has("--map"):
+		_map_test()
 	elif OS.get_cmdline_user_args().has("--turret"):
 		_turret_test()
+	elif OS.get_cmdline_user_args().has("--validate"):
+		_validate()
+	elif OS.get_cmdline_user_args().has("--saturation"):
+		_saturation_test()
+	elif OS.get_cmdline_user_args().has("--citadel"):
+		_citadel_test()
+	elif OS.get_cmdline_user_args().has("--cqe-check"):
+		_cqe_check()
+	elif OS.get_cmdline_user_args().has("--rt-compare"):
+		_rt_compare()
+	elif OS.get_cmdline_user_args().has("--build-points"):
+		_build_points()
+	elif OS.get_cmdline_user_args().has("--points"):
+		_points_test()
+	elif OS.get_cmdline_user_args().has("--aimcheck"):
+		_aimcheck_test()
+	elif OS.get_cmdline_user_args().has("--column"):
+		_column_test()
+
 	else:
 		_run()
 
 
-## The secondary battery, which is the same solver asked a different question.
-##
-## Reported per MOUNT as well as combined, because the combining is the whole
-## point: with two calibres firing at once a point is worth what the ship does
-## there, and the ship is a 150mm penetration and a 105mm shatter arriving at
-## different rates. The per-mount columns are what the combined column is made
-## of, so a wrong answer can be traced to which gun disagreed.
+const GEOMETRIES := [[6000.0, 90.0], [12000.0, 90.0], [8000.0, 22.5], [15000.0, 22.5],
+	[3000.0, 5.0], [1200.0, 45.0]]
+const SEC_GEOMETRIES := [[1500.0, 90.0], [3500.0, 90.0], [4500.0, 90.0], [1500.0, 22.5],
+	[3500.0, 22.5]]
+
+
+func _place(range_m: float, aspect_deg: float) -> void:
+	var a := deg_to_rad(aspect_deg)
+	_shooter.global_transform = Transform3D(Basis(),
+		_target.global_position + Vector3(sin(a), 0.0, -cos(a)) * range_m)
+	_shooter.force_update_transform()
+
+
+func _fmt_sol(sol: Dictionary) -> String:
+	var o: Vector3 = sol.get("offset", Vector3.ZERO)
+	var opts: Array = sol.get("options", [{}, {}])
+	return "%s  x=%6.1f y=%5.2f z=%6.1f  probed=%s  ev/shell %.0f (fire %.0f) hit %.2f fire %.3f dps %.0f salvo %.0f reload %.1f  AP %.0f  HE %.0f" % [
+		"AP" if int(sol.get("ammo", 0)) == 0 else "HE", o.x, o.y, o.z, sol.get("probed", false),
+		float(sol.get("ev_shell", 0.0)), float(sol.get("fire_ev", 0.0)), float(sol.get("hit_frac", 0.0)), float(sol.get("fire_chance", 0.0)),
+		float(sol.get("dps", 0.0)), float(sol.get("salvo_ev", 0.0)), float(sol.get("reload", 0.0)),
+		float((opts[0] as Dictionary).get("payout", 0.0)), float((opts[1] as Dictionary).get("payout", 0.0))]
+
+
+## Secondary battery answers at a few geometries.
 func _secondary_test() -> void:
 	var G = load("res://src/ship/bot_behavior/bot_gunnery.gd").new()
 	var sec = _shooter.secondary_controller
@@ -153,301 +192,931 @@ func _secondary_test() -> void:
 		_out.close()
 		get_tree().quit()
 		return
-
 	_say("")
 	_say("secondary battery of %s:" % _shooter.scene_file_path.get_file())
 	for sc in sec.sub_controllers:
 		var sp: GunParams = sc.get_params()
-		_say("  %2d x %5.0f mm  reload %5.2f s  range %5.0f m  ->  %.2f shells/s   AP %s / HE %s" % [
+		_say("  %2d x %5.0f mm  reload %5.2f s  range %5.0f m  AP %.0f / HE %.0f dmg" % [
 			(sc.guns as Array).size(), sp.shell1.caliber, sp.reload_time, sp._range,
-			float((sc.guns as Array).size()) / sp.reload_time,
-			"%.0f dmg" % sp.shell1.damage, "%.0f dmg" % sp.shell2.damage])
-
-	var space: PhysicsDirectSpaceState3D = _gunnery.survey_space_state(_target)
-	var pts: Array = G._aim_candidates(_target)
-	var ssb: AABB = G._superstructure_bounds(_target)
-	_say("")
-	_say("grid: %d aim points" % pts.size())
-
-	for pr in [[1500.0, 90.0], [3500.0, 90.0], [4500.0, 90.0], [1500.0, 22.5], [3500.0, 22.5]]:
-		# Put the shooter where the request says, then take the geometry back OUT
-		# of the bucket key. The solver answers at the middle of a bucket, not at
-		# the range and aspect it was asked about - 90 degrees lands in the
-		# 90-105 bucket and is solved at 97.5 - so a scan run at the requested
-		# aspect is answering a different question and the two cannot be
-		# compared. Everything below uses the bucket's own geometry.
-		var ang0 := deg_to_rad(float(pr[1]))
-		_shooter.global_transform = Transform3D(Basis(),
-			_target.global_position + Vector3(sin(ang0), 0.0, -cos(ang0)) * float(pr[0]))
-		_shooter.force_update_transform()
-		var kk = G._bucket_key(_shooter, _target, G.KIND_SECONDARY)
-		var rng: float = G._range_center(G.KIND_SECONDARY, int(kk[G.KEY_RANGE]))
-		var asp: float = G._aspect_center(int(kk[G.KEY_ASPECT]))
-		var bats: Array = G._batteries(_shooter, G.KIND_SECONDARY, rng)
-		_say("")
-		_say("=== asked %.0f m %.1f deg -> bucket %.0f m %.1f deg : %d of %d mounts reach ===" % [
-			float(pr[0]), float(pr[1]), rng, asp, bats.size(), sec.sub_controllers.size()])
-		if bats.is_empty():
-			_say("  nothing aboard reaches this far")
-			continue
-		var total_rate := 0.0
-		for b in bats:
-			total_rate += float(b["rate"])
-
-		# Score every point the way _slot_value does, and show the mounts.
-		var best := -1.0
-		var best_pt := Vector3.ZERO
-		var best_ammo := 0
-		var best_parts: Array = []
-		for c in pts:
-			for am in [0, 1]:
-				var combined := 0.0
-				var parts: Array = []
-				for b in bats:
-					var sh: ShellParams = b["shell1"] if am == 0 else b["shell2"]
-					if sh == null:
-						parts.append(0.0)
-						continue
-					var offs: Array = b["offsets"]
-					var acc := 0.0
-					for off in offs:
-						acc += G._walk_payout(_target, _shooter, sh, c, off, asp,
-							rng, b["dispersion"], space).x
-					acc /= offs.size()
-					parts.append(acc)
-					combined += acc * float(b["rate"])
-				combined /= total_rate
-				if combined > best:
-					best = combined
-					best_pt = c
-					best_ammo = am
-					best_parts = parts
-		var zone := "super" if (ssb.size.y > 0.0 and best_pt.y >= ssb.position.y) else "hull"
-		var cols: PackedStringArray = []
-		for i in best_parts.size():
-			cols.append("%5.0fmm %7.0f x %.2f/s" % [
-				(bats[i]["shell1"] as ShellParams).caliber,
-				float(best_parts[i]), float(bats[i]["rate"])])
-		# Direct damage only. The solver additionally credits an HE slot with the
-		# fire it would start (scaled against measured AP), so an HE row here can
-		# legitimately come out below the solver's answer - see BotGunnery._best_of.
-		_say("  best point: %s at x=%5.1f y=%5.2f z=%6.1f (%s)  combined %7.0f/shell  %7.0f dps  [direct only]" % [
-			"AP" if best_ammo == 0 else "HE", best_pt.x, best_pt.y, best_pt.z, zone,
-			best, best * total_rate])
-		_say("    mounts: %s" % " | ".join(cols))
-
-		# And what the solver itself lands on, through the budgeted service.
-		var sol := {}
-		for i in 2000:
-			sol = G.solve_secondary(_shooter, _target)
-			G._drain()
-			if G._aim_table.has(kk):
-				break
-		var ans = G._aim_table.get(kk, {})
-		var off: Vector3 = ans.get("offset", Vector3.ZERO)
-		# Re-walk the exhaustive scan's winner AFTER the solver moved the
-		# shooter, to see whether the two disagree about the same point.
-		var recheck := 0.0
-		for b2 in bats:
-			var sh2: ShellParams = b2["shell1"] if best_ammo == 0 else b2["shell2"]
-			if sh2 == null:
-				continue
-			var offs2: Array = b2["offsets"]
-			var acc2 := 0.0
-			for off2 in offs2:
-				acc2 += G._walk_payout(_target, _shooter, sh2, best_pt, off2, asp,
-					rng, b2["dispersion"], space).x
-			recheck += (acc2 / offs2.size()) * float(b2["rate"])
-		recheck /= total_rate
-		_say("    same point re-walked after the solve: %7.0f (scan said %7.0f)" % [recheck, best])
-		_say("    solver:  %s at x=%5.1f y=%5.2f z=%6.1f  payout %7.0f" % [
-			"AP" if int(ans.get("ammo", 0)) == 0 else "HE",
-			off.x, off.y, off.z, float(ans.get("payout", 0.0))])
-
-	_say("")
+			sp.shell1.damage, sp.shell2.damage])
+	for pr in SEC_GEOMETRIES:
+		_place(pr[0], pr[1])
+		var t0 := Time.get_ticks_usec()
+		var sol: Dictionary = G.solve_secondary(_shooter, _target)
+		var dt := Time.get_ticks_usec() - t0
+		_say("  %6.0f m %5.1f deg -> %s  (%d us)" % [pr[0], pr[1], _fmt_sol(sol), dt])
 	_say("[%d ms] quitting" % _ms())
 	_out.close()
 	get_tree().quit()
 
 
-## Drive the solver the way a battle would. Real physics frames cannot be used
-## here - this rig only ever gets one - so the frame boundary is simulated by
-## refilling the budget and draining, which is exactly what _service_frame()
-## does when a real frame ticks over.
-func _table_test() -> void:
-	_say("[%d ms] _table_test enter" % _ms())
+## Per range, the solver at the aspects where the AP shell meets a vertical belt at its ricochet
+## and auto-bounce angles off normal, given its descent there.
+func _bounce_test() -> void:
 	var G = load("res://src/ship/bot_behavior/bot_gunnery.gd").new()
-	var a := deg_to_rad(90.0)
-	_shooter.global_transform = Transform3D(Basis(),
-		_target.global_position + Vector3(sin(a), 0.0, -cos(a)) * 9000.0)
-	_shooter.force_update_transform()
-	var key = G._bucket_key(_shooter, _target)
-
-	_say("budget %d aim points/bucket/frame = %d walks/frame; %d aim points x 2 shells = %d walks/pass, x %d shells = %d walks/bucket" % [
-		G.POINTS_PER_BUCKET_PER_FRAME, G.POINTS_PER_BUCKET_PER_FRAME * 2,
-		G._aim_candidates(_target).size(),
-		G._aim_candidates(_target).size() * 2, G.SHELLS_PER_SLOT,
-		G._aim_candidates(_target).size() * 2 * G.SHELLS_PER_SLOT])
-	_say("[%d ms] grid built, entering solve loop" % _ms())
-	_say("frame | bots asking | aim y | ammo | walks done | state")
-
-	# Wall clock across the whole survey, so the per-walk cost below is measured
-	# on the real armour walk and not estimated from it. A frame's slice times
-	# this is what one active bucket adds to a physics frame.
-	#
-	# The frame cap is the walks in a bucket over the walks in a slice, plus
-	# slack: the survey is deliberately spread thin now, so a bucket takes
-	# hundreds of simulated frames rather than the twenty it used to.
-	var t_walks: int = 0
-	var walks_timed: int = 0
-	var frame_cap: int = int(ceil(float(G._aim_candidates(_target).size())
-		/ float(G.POINTS_PER_BUCKET_PER_FRAME))) * G.SHELLS_PER_SLOT + 8
-	for frame in frame_cap:
-		# Twenty bots of one class all asking about the same contact. They
-		# collapse onto one bucket, so this is one question, not twenty.
-		var solution := {}
-		for bot in 20:
-			solution = G.solve(_shooter, _target)
-
-		var progress = G._aim_progress.get(key, {})
-		var done: int = int(progress.get("i", -1))
-		var finished: bool = G._aim_table.has(key)
-		# One row every twenty frames plus the two that matter - the first ask
-		# and the solve - because the survey now runs for a couple of hundred.
-		if finished or frame < 2 or frame % 20 == 0:
-			_say("%5d | %11d | %5.2f | %4d | %10s | %s" % [
-				frame, 20,
-				(solution.get("offset", Vector3.ZERO) as Vector3).y,
-				int(solution.get("ammo", -1)),
-				"all" if finished else str(done),
-				"SOLVED" if finished else "refining"])
-		if finished:
+	var p = _shooter.artillery_controller.get_params()
+	var ap: ShellParams = p.shell1 if p.shell1.type == ShellParams.ShellType.AP else p.shell2
+	var st: Dictionary = G.shell_table(ap)
+	_say("AP %.0fmm: ricochet from %.0f deg, auto-bounce %.0f deg off normal; range %.0f m" % [ap.caliber,
+		rad_to_deg(ap.ricochet_angle), rad_to_deg(ap.auto_bounce), p._range])
+	_say("| range | descent | pen mm | angle | aspect off bow | pick | AP | HE |")
+	_say("|---|---|---|---|---|---|---|---|")
+	var r := 1000.0
+	while r <= p._range:
+		var s: Array = G.shell_at(st, r)
+		if s.is_empty():
 			break
-		# Simulate the next physics frame arriving.
-		var total: int = G._aim_candidates(_target).size() * 2 * G.SHELLS_PER_SLOT
-		var before: int = int(G._aim_progress.get(key, {}).get("i", 0))
-		var t0: int = Time.get_ticks_usec()
-		G._drain()
-		t_walks += Time.get_ticks_usec() - t0
-		# The bucket's state is erased on the frame it finishes, so read the
-		# walk count off the total rather than off a state that has gone.
-		walks_timed += int(G._aim_progress.get(key, {}).get("i", total)) - before
-	if walks_timed > 0:
-		var per_walk: float = float(t_walks) / float(walks_timed)
-		var per_frame: float = per_walk * float(G.POINTS_PER_BUCKET_PER_FRAME * 2)
-		_say("")
-		_say("cost: %d walks in %.1f ms = %.1f us/walk" % [
-			walks_timed, t_walks / 1000.0, per_walk])
-		_say("      one active bucket = %.2f ms/frame; 24 of them = %.1f ms/frame" % [
-			per_frame / 1000.0, per_frame * 24.0 / 1000.0])
-		_say("      (a 60 Hz physics frame is 16.7 ms)")
+		for th in [ap.ricochet_angle, ap.auto_bounce - deg_to_rad(1.0), ap.auto_bounce]:
+			var c: float = cos(th) / cos(deg_to_rad(s[0]))
+			var aspect: float = rad_to_deg(asin(clampf(c, 0.0, 1.0)))
+			_place(r, aspect)
+			G.clear_all()
+			var sol: Dictionary = G.solve(_shooter, _target)
+			var opts: Array = sol.get("options", [{}, {}])
+			_say("| %.0f km | %.1f° | %.0f | %.0f° | %.1f° | %s | %.0f | %.0f |" % [r / 1000.0, s[0], s[2], rad_to_deg(th), aspect,
+				"AP" if int(sol.get("ammo", 0)) == 0 else "HE", float((opts[0] as Dictionary).get("payout", 0.0)),
+				float((opts[1] as Dictionary).get("payout", 0.0))])
+		r += 1000.0
+	_say("[%d ms] quitting" % _ms())
+	_out.close()
+	get_tree().quit()
 
-	# Geometry actually available to aim at, vs what the grid covers.
-	var mc = _target.movement_controller
-	var free: float = mc.ship_height - mc.ship_draft
-	var top: float = _target.aabb.position.y + _target.aabb.size.y
-	_say("")
-	_say("ship_height=%.1f draft=%.1f -> freeboard=%.1f   length=%.0f" % [
-		mc.ship_height, mc.ship_draft, free, mc.ship_length])
-	_say("ship.aabb pos=(%.1f, %.1f, %.1f) size=(%.1f, %.1f, %.1f)  -> top y=%.1f" % [
-		_target.aabb.position.x, _target.aabb.position.y, _target.aabb.position.z,
-		_target.aabb.size.x, _target.aabb.size.y, _target.aabb.size.z,
-		_target.aabb.position.y + _target.aabb.size.y])
-	if _target.super_structure != null:
-		var ss: Node3D = _target.super_structure
-		var xf: Transform3D = ss.global_transform
-		_say("super_structure '%s' world y=%.2f (ship y=%.2f)" % [
-			ss.name, xf.origin.y, xf.origin.y - _target.global_position.y])
-	else:
-		_say("super_structure: null")
-	_say("aim points: %d" % G._aim_candidates(_target).size())
 
-	_say("[%d ms] solve loop done" % _ms())
-	# The grid, split into hull and superstructure.
-	var gp: GunParams = _shooter.artillery_controller.get_params()
-	var ss: AABB = G._superstructure_bounds(_target)
-	var pts: Array = G._aim_candidates(_target)
-	var n_hull := 0
-	for st in G.HULL_STATIONS:
-		n_hull += (st[1] as Array).size()
-	n_hull *= G.HULL_HEIGHT_FRACS.size()
-	_say("")
-	_say("grid: %d points = %d hull + %d superstructure   (%d walks/bucket)" % [
-		pts.size(), n_hull, pts.size() - n_hull, pts.size() * 2])
-	_say("superstructure bounds: pos=(%.1f, %.1f, %.1f) size=(%.1f, %.1f, %.1f)" % [
-		ss.position.x, ss.position.y, ss.position.z, ss.size.x, ss.size.y, ss.size.z])
+## `--cqe-check`: main-battery half-dispersion raw and as point tables see it, and the shell key, without Close
+## Quarters Expertise, with it toggled off and with it toggled on.
+func _cqe_check() -> void:
+	var sec_r: float = GunneryModel.max_secondary_range(_shooter)
+	_say("max secondary range %.0f m" % sec_r)
+	var report := func(label: String) -> void:
+		PointTables._shell_keys.clear()
+		var row := label
+		for r in [3000.0, 12000.0]:
+			var m: Dictionary = GunneryModel.batteries(_shooter, GunneryModel.KIND_MAIN, r)[0]
+			row += "  %.0f m raw %s table %s" % [r, GunneryModel.half_disp(m, r), GunneryModel.table_half_disp(_shooter, m, r)]
+		_say(row + "  key " + PointTables.shell_key(_shooter, 0).left(8))
+	report.call("no skill   ")
+	var sk = load("res://src/Skills/cq_expertise.gd").new()
+	sk.skill_id = "cq_expertise"
+	_shooter.skills.add_skill(sk)
+	_shooter._update_dynamic_mods()
+	report.call("cqe off    ")
+	sk.enabled = true
+	sk.main_gun_bonus = sk.main_gun_in_range_mod
+	report.call("cqe on, not yet applied")
+	_shooter.remove_dynamic_mod(sk._a)
+	_shooter.add_dynamic_mod(sk._a)
+	_shooter._update_dynamic_mods()
+	report.call("cqe on, applied")
+	sk.enabled = false
+	sk.main_gun_bonus = 1.0
+	_shooter.remove_dynamic_mod(sk._a)
+	_shooter.add_dynamic_mod(sk._a)
+	report.call("cqe off, not yet applied")
+	_shooter._update_dynamic_mods()
+	report.call("cqe off, applied")
+	_out.close()
+	get_tree().quit()
 
-	var bx: Array = G._batteries(_shooter, G.KIND_MAIN, 9000.0)
-	if not bx.is_empty():
-		var dx: Vector2 = (bx[0] as Dictionary)["dispersion"]
-		_say("spread at 9000 m: %.0f x %.0f m over %d drawn shells" % [
-			dx.x, dx.y, ((bx[0] as Dictionary)["offsets"] as Array).size()])
 
-	# What each aim point is worth, per shell, at a few geometries.
-	var gpp: GunParams = _shooter.artillery_controller.get_params()
-	var space2: PhysicsDirectSpaceState3D = _gunnery.survey_space_state(_target)
-	var ssb: AABB = G._superstructure_bounds(_target)
-	var pts2: Array = G._aim_candidates(_target)
-	var disp_cache := {}
-	_say("")
-	_say("best aim point by geometry (mean of %d shells drawn from the real calculator)" % G.SHELLS_PER_SLOT)
-	for pair2 in [[6000.0, 90.0], [12000.0, 90.0], [8000.0, 22.5], [15000.0, 22.5]]:
-		var rng2: float = pair2[0]
-		var asp2: float = pair2[1]
-		var bats2: Array = G._batteries(_shooter, G.KIND_MAIN, rng2)
-		if bats2.is_empty():
-			_say("  %6.0f m %5.1f deg | no mount reaches" % [rng2, asp2])
+## `--rt-compare`: the native runtime worker's table against PointTable.build for both shells: value error and
+## best-point agreement over every bucket, and the worker's wall time.
+func _rt_compare() -> void:
+	GunneryBake._force_turrets(_target)
+	_place(10000.0, 90.0)
+	var pm = ProjectileManager.get_raw()
+	pm.point_worker_start(int(OS.get_environment("SHIPS_POINT_THREADS")) if OS.has_environment("SHIPS_POINT_THREADS") else 4)
+	for ammo in 2:
+		var g = PointTableScript.new()
+		g.build(_shooter, _target, ammo)
+		var job: Dictionary = PointTableScript.runtime_job(_shooter, _target, ammo)
+		var key := "probe|%d" % ammo
+		var t0 := Time.get_ticks_msec()
+		pm.point_job_submit(key, _target, job["shell"], job)
+		var st: PackedFloat64Array = pm.point_job_status(key)
+		while st.size() < 4 or st[1] <= 0.0 or st[0] < st[1]:
+			OS.delay_msec(5)
+			st = pm.point_job_status(key)
+		var wall := Time.get_ticks_msec() - t0
+		var r = PointTableScript.runtime_table(job)
+		r.absorb(pm.point_table_export(key))
+		var n_b := 0
+		var same := 0
+		var err := 0.0
+		var top := 0.0
+		for key_b in g.full:
+			if not r.full.has(key_b):
+				continue
+			var a: PackedFloat32Array = g.full[key_b]
+			var b: PackedFloat32Array = r.full[key_b]
+			var ia := 0
+			var ib := 0
+			for k in a.size():
+				err += absf(a[k] - b[k])
+				top += absf(a[k])
+				if a[k] > a[ia]:
+					ia = k
+				if b[k] > b[ib]:
+					ib = k
+			n_b += 1
+			same += int(ia == ib)
+		var sat: int = PointTables.saturation_mask(_target)
+		var he: bool = r.shell.type == ShellParams.ShellType.HE
+		var agree := 0
+		var n_q := 0
+		var dv := 0.0
+		var us_gd := 0
+		var us_nat := 0
+		for rr in range(1500, 20000, 700):
+			for asp in range(3, 178, 9):
+				var t1 := Time.get_ticks_usec()
+				var bg: Dictionary = r.best_sorted(_target, rr, asp)
+				us_gd += Time.get_ticks_usec() - t1
+				var q := PackedFloat64Array([rr, asp, r.shell.damage, GunneryModel.raw_fire_chance(r.shell, _target) if he else 0.0,
+					GunneryModel.fire_dps(_target) * GunneryModel.fire_burn_s(_target) if he else 0.0])
+				t1 = Time.get_ticks_usec()
+				var bn: PackedFloat32Array = pm.point_best(key, q, sat, PackedFloat32Array())
+				us_nat += Time.get_ticks_usec() - t1
+				if int(bg["point"]) < 0 and bn.is_empty():
+					continue
+				n_q += 1
+				if not bn.is_empty() and int(bn[0]) == int(bg["point"]):
+					agree += 1
+					dv = maxf(dv, absf(bn[1] - float(bg["value"])) / maxf(absf(float(bg["value"])), 1e-6))
+		_say("%s lookup: native vs gdscript same point %d/%d, max value diff %.4f%%, %.1f us vs %.1f us per lookup" % [
+			"AP" if ammo == 0 else "HE", agree, n_q, 100.0 * dv, float(us_nat) / maxi(n_q, 1), float(us_gd) / maxi(n_q, 1)])
+		_say("%s: gdscript %d buckets %.1f s single-thread; runtime %d buckets in %d ms wall (%.0f walks); mean |err| %.2f%% of value; same best point %d/%d" % [
+			"AP" if ammo == 0 else "HE", g.buckets.size(), g.stats["build_us"] / 1e6, r.buckets.size(), wall, st[3],
+			100.0 * err / maxf(top, 1e-9), same, n_b])
+	_out.close()
+	get_tree().quit()
+
+
+## `--build-points`: builds and caches both main-battery shells' PointTables for this (shooter, target).
+func _build_points() -> void:
+	GunneryBake._force_turrets(_target)
+	_place(10000.0, 90.0)
+	for ammo in 2:
+		var t = PointTableScript.new()
+		if not t.build(_shooter, _target, ammo):
+			_say("build failed: ammo %d" % ammo)
 			continue
-		var bat2: Dictionary = bats2[0]
-		var d2: Vector2 = bat2["dispersion"]
-		var offs3: Array = bat2["offsets"]
-		var best2 := -1.0
-		var at2 := Vector3.ZERO
-		var ammo2 := 0
-		var ap_best := 0.0
-		var he_best := 0.0
-		for c2 in pts2:
-			for am in [0, 1]:
-				var sh2: ShellParams = gpp.shell1 if am == 0 else gpp.shell2
-				var acc := 0.0
-				for off3 in offs3:
-					acc += G._walk_payout(_target, _shooter, sh2, c2, off3, asp2, rng2, d2, space2).x
-				acc /= offs3.size()
-				if am == 0: ap_best = maxf(ap_best, acc)
-				else: he_best = maxf(he_best, acc)
-				if acc > best2:
-					best2 = acc; at2 = c2; ammo2 = am
-		var zone := "super" if (ssb.size.y > 0.0 and at2.y >= ssb.position.y) else "hull"
-		_say("  %6.0f m %5.1f deg | spread %4.0fx%-4.0f | %s at x=%5.1f y=%5.2f z=%6.1f (%s) | AP %8.0f  HE %8.0f" % [
-			rng2, asp2, d2.x, d2.y, "AP" if ammo2 == 0 else "HE",
-			at2.x, at2.y, at2.z, zone, ap_best, he_best])
+		var n_before: int = t.points.size()
+		var n_kept: int = t.prune(_target)
+		var path: String = PointTableScript.cache_path(PointTables.point_key(_shooter, _target, ammo))
+		_say("%s ammo %d: %d buckets, %.1f s, %d/%d points, saved %s %s" % [_shooter.scene_file_path.get_file(), ammo,
+			t.stats["buckets"], t.stats["build_us"] / 1e6, n_kept, n_before, path, t.save(path)])
+	_out.close()
+	get_tree().quit()
 
-	# Ask the solver for a few geometries and report what it actually chose,
-	# with the measured AP rate the fire bonus is now weighed against.
+
+## `--points <ranges m,..> <aspects deg,..>`: PointTable for both shells against the current solver, each
+## aim scored by simulated salvos through DispersionCalculator (citadel guarantee, per-salvo lead error).
+func _points_test() -> void:
+	var G = load("res://src/ship/bot_behavior/bot_gunnery.gd").new()
+	var args := OS.get_cmdline_user_args()
+	var i := args.find("--points")
+	var rs: Array = Array(args[i + 1].split(",")).map(func(x): return float(x)).filter(
+		func(x): return x <= _shooter.artillery_controller.get_params()._range)
+	var asps: Array = Array(args[i + 2].split(",")).map(func(x): return float(x))
+	var n_shots: int = int(OS.get_environment("POINT_SHOTS")) if OS.has_environment("POINT_SHOTS") else 600
+	GunneryBake._force_turrets(_target)
+	var space := GunneryBake.survey_space_state(_target)
+	space = GunneryBake.survey_space_state(_target)
+	_place(10000.0, 90.0)
+	var tables := [PointTableScript.new(), PointTableScript.new()]
+	for ammo in 2:
+		tables[ammo].mode = OS.get_environment("POINT_MODE") if OS.has_environment("POINT_MODE") else "mc"
+		tables[ammo].dense = OS.get_environment("POINT_DENSE") != "0"
+		if OS.has_environment("POINT_CELLS"):
+			tables[ammo].cells = int(OS.get_environment("POINT_CELLS"))
+		tables[ammo].build(_shooter, _target, ammo)
+		if OS.get_environment("POINT_PRUNE") == "1":
+			var before: int = tables[ammo].points.size()
+			var kept: int = tables[ammo].prune(_target)
+			var tmp := "user://point_tables_probe/%s_%d.pt" % [_shooter.scene_file_path.get_file(), ammo]
+			var raw_kb: int = tables[ammo].raw_bytes() / 1024
+			tables[ammo].save(tmp)
+			var st: Dictionary = tables[ammo].stats
+			tables[ammo] = PointTableScript.load_from(tmp, tables[ammo].shell)
+			tables[ammo].stats = st
+			_say("pruned %s: %d of %d points kept, file %d KB (floats in memory %d KB)" % ["AP" if ammo == 0 else "HE", kept, before,
+				FileAccess.get_file_as_bytes(tmp).size() / 1024, raw_kb])
+		var t = tables[ammo]
+		var keep: PackedInt32Array = t.useful(_target, 0.03)
+		var n_keep := 0
+		for k in keep:
+			n_keep += int(k > 0)
+		_say("%s %s: %d of %d points are within 3%% of a bucket's best somewhere" % [t.mode, "AP" if ammo == 0 else "HE", n_keep, keep.size()])
+		var st: Dictionary = t.stats
+		_say("build %s: %d buckets, %d points, %d walks, %.1f s total, walk %.2f ms/bucket (%.1f us/walk), score %.2f ms/bucket, raw %d KB, u8 %d KB" % [
+			"AP" if ammo == 0 else "HE", st["buckets"], t.points.size(), st["walks"], st["build_us"] / 1e6,
+			st["walk_us"] / 1000.0 / maxi(st["buckets"], 1), st["walk_us"] / maxi(st["walks"], 1),
+			st["score_us"] / 1000.0 / maxi(st["buckets"], 1), t.raw_bytes() / 1024, t.u8_bytes() / 1024])
 	_say("")
-	_say("solver answers (fire bonus scaled by measured AP, not nominal):")
-	for pr in [[6000.0, 90.0], [12000.0, 90.0], [8000.0, 22.5], [15000.0, 22.5]]:
-		var rr: float = pr[0]
-		var aa: float = pr[1]
-		var ang := deg_to_rad(aa)
-		_shooter.global_transform = Transform3D(Basis(),
-			_target.global_position + Vector3(sin(ang), 0.0, -cos(ang)) * rr)
-		_shooter.force_update_transform()
-		var kk = G._bucket_key(_shooter, _target)
-		var sol2 := {}
-		for i in 400:
-			sol2 = G.solve(_shooter, _target)
-			G._drain()
-			if G._aim_table.has(kk):
-				break
-		var ans2 = G._aim_table.get(kk, {})
-		_say("  %6.0f m %5.1f deg -> %s  x=%5.1f y=%5.2f z=%6.1f  payout %8.0f" % [
-			rr, aa, "AP" if int(ans2.get("ammo", 0)) == 0 else "HE",
-			(ans2.get("offset", Vector3.ZERO) as Vector3).x,
-			(ans2.get("offset", Vector3.ZERO) as Vector3).y,
-			(ans2.get("offset", Vector3.ZERO) as Vector3).z,
-			float(ans2.get("payout", 0.0))])
+	_say("| range | aspect | shell | table aim y,z | table pred | live | solver aim y,z | solver pred | live |")
+	_say("|---|---|---|---|---|---|---|---|---|")
+	var q_us := 0
+	var qs_us := 0
+	var visited := 0
+	var same := 0
+	var q_n := 0
+	var pick_live := [0.0, 0.0]
+	for r in rs:
+		for asp in asps:
+			_place(r, asp)
+			G.clear_all()
+			var sol: Dictionary = G.solve(_shooter, _target)
+			var opts: Array = sol.get("options", [{}, {}])
+			if opts.size() < 2:
+				continue
+			var tot := [[0.0, 0.0], [0.0, 0.0]]
+			for ammo in 2:
+				var t = tables[ammo]
+				var t0 := Time.get_ticks_usec()
+				var b: Dictionary = t.best(_target, r, asp)
+				q_us += Time.get_ticks_usec() - t0
+				t0 = Time.get_ticks_usec()
+				var bs: Dictionary = t.best_sorted(_target, r, asp)
+				qs_us += Time.get_ticks_usec() - t0
+				visited += int(bs["visited"])
+				same += int(int(bs["point"]) == int(b["point"]))
+				q_n += 1
+				if int(b["point"]) < 0 or (opts[ammo] as Dictionary).is_empty():
+					continue
+				var ta: Vector3 = t.points[int(b["point"])]
+				var sa: Vector3 = opts[ammo]["offset"]
+				var lt := _salvo_value(t.shell, ta, r, asp, n_shots, space)
+				var ls := _salvo_value(t.shell, sa, r, asp, n_shots, space)
+				var s_dmg: float = float(opts[ammo]["payout"]) - float(opts[ammo].get("fire_ev", 0.0))
+				_say("| %.0f | %.0f | %s | %.1f,%.1f | %.0f (landed %.2f) | %.0f (%.2f) | %.1f,%.1f | %.0f (%.2f) | %.0f (%.2f) |" % [r, asp,
+					"AP" if ammo == 0 else "HE", ta.y, ta.z, b["damage"], b["landed"], lt.x, lt.y, sa.y, sa.z, s_dmg,
+					float(opts[ammo]["landed"]), ls.x, ls.y])
+				var fire_t: float = float(b["value"]) - float(b["damage"])
+				var fire_s: float = float(opts[ammo].get("fire_ev", 0.0))
+				tot[0][ammo] = lt.x + (fire_t / maxf(float(b["landed"]), 1e-6) * lt.y if ammo == 1 else 0.0)
+				tot[1][ammo] = ls.x + (fire_s / maxf(float(opts[ammo]["landed"]), 1e-6) * ls.y if ammo == 1 else 0.0)
+			var tb: Array = [tables[0].best(_target, r, asp), tables[1].best(_target, r, asp)]
+			var t_pick: int = 0 if float(tb[0]["value"]) >= float(tb[1]["value"]) else 1
+			var s_pick: int = int(sol.get("ammo", 0))
+			pick_live[0] += tot[0][t_pick]
+			pick_live[1] += tot[1][s_pick]
+			_say("| %.0f | %.0f | pick | table %s | | %.0f | solver %s | | %.0f |" % [r, asp, "AP" if t_pick == 0 else "HE",
+				tot[0][t_pick], "AP" if s_pick == 0 else "HE", tot[1][s_pick]])
+	_say("")
+	_say("live value of picks, summed: table %.0f, solver %.0f (%+.1f%%); table query %.0f us" % [pick_live[0], pick_live[1],
+		100.0 * (pick_live[0] / maxf(pick_live[1], 1e-6) - 1.0), float(q_us) / maxi(q_n, 1)])
+	_say("sorted query %.0f us, %.1f points visited, same pick %d/%d" % [float(qs_us) / maxi(q_n, 1),
+		float(visited) / maxi(q_n, 1), same, q_n])
+	_out.close()
+	get_tree().quit()
 
+
+## (mean damage per shot, landed share) of `n` shells aimed at `aim` (target-local) through the game's
+## DispersionCalculator, with one lead-error draw per salvo.
+func _salvo_value(shell: ShellParams, aim: Vector3, range_m: float, aspect: float, n: int, space) -> Vector2:
+	var m: Dictionary = GunneryModel.batteries(_shooter, GunneryModel.KIND_MAIN, range_m)[0]
+	var pm = ProjectileManager.get_raw()
+	var from: Vector3 = _shooter.global_position + Vector3(0.0, GunneryModel.GUN_HEIGHT_M, 0.0)
+	var aim_w: Vector3 = _target.to_global(aim)
+	var at: Array = GunneryModel.shell_at(GunneryModel.shell_table(shell), range_m)
+	var lead: Vector2 = GunneryModel.lead_axes(at[0], aspect, range_m, DamageExpectation.lead_sigmas(_target))
+	var d: Vector2 = (m["dispersion"] as DispersionParams).dispersion_at((aim_w - from).length(), m["base_range"]) * (m["spread"] as Vector2)
+	var fwd := (aim_w - from).normalized()
+	var right := fwd.cross(Vector3.UP).normalized()
+	var up := right.cross(fwd).normalized()
+	seed(12345)
+	var calc := DispersionCalculator.new(float(m["sigma"]))
+	var lo := Vector2.ZERO
+	var pts := PackedVector3Array()
+	for k in n:
+		if calc._shell_index >= DispersionCalculator.SHELL_COUNT:
+			calc._new_salvo(float(m["sigma"]))
+			lo = Vector2(randfn(0.0, lead.x), randfn(0.0, lead.y))
+		var h: float = calc._h_offsets[calc._shell_index] * d.x * 0.5 + lo.x
+		var v: float = calc._v_offsets[calc._shell_index] * d.y * 0.5 + lo.y
+		calc._shell_index += 1
+		pts.append(_target.to_local(aim_w + right * h + up * v))
+	var codes: PackedByteArray = pm.survey_walk(_target, _shooter, shell, from, pts, space)
+	var pay: PackedFloat64Array = GunneryModel.live_payouts(_target, shell.damage)
+	var sum := 0.0
+	var landed := 0
+	for c in codes:
+		if c == 0xFF or c == 0xFE:
+			continue
+		landed += 1
+		sum += pay[((c >> 5) & 7) * 16 + (c & 0x0F)]
+	return Vector2(sum / n * shell.damage, float(landed) / n)
+
+
+## `--aimcheck <range m> <aspect deg>...`: the solver's AP and HE aims, scored by the table and by live
+## shells sampled over the same kernel (gaussian, sd = half-dispersion / sigma, lead error included).
+func _aimcheck_test() -> void:
+	var G = load("res://src/ship/bot_behavior/bot_gunnery.gd").new()
+	var args := OS.get_cmdline_user_args()
+	var i := args.find("--aimcheck")
+	var range_m := float(args[i + 1])
+	var table = G._table(_target)
+	var pm = ProjectileManager.get_raw()
+	var gp: GunParams = _shooter.artillery_controller.get_params()
+	GunneryBake._force_turrets(_target)
+	var space := GunneryBake.survey_space_state(_target)
+	space = GunneryBake.survey_space_state(_target)
+	var rng := RandomNumberGenerator.new()
+	var sym := "PpROSCc"
+	_say("| aspect | ammo | aim y | aim z | table EV | table@samples | live@samples | live results | table results |")
+	_say("|---|---|---|---|---|---|---|---|---|")
+	for k in range(i + 2, args.size()):
+		if not args[k].is_valid_float():
+			break
+		var aspect := float(args[k])
+		_place(range_m, aspect)
+		G.clear_all()
+		var sol: Dictionary = G.solve(_shooter, _target)
+		var opts: Array = sol.get("options", [{}, {}])
+		var mounts: Array = G.batteries(_shooter, GunneryModel.KIND_MAIN, range_m)
+		var m: Dictionary = mounts[0]
+		var lead := DamageExpectation.lead_sigmas(_target)
+		var g: Vector3 = _target.to_local(_shooter.global_position)
+		assert(g.x >= 0.0)
+		var e: Dictionary = BotGunnery.expected(_shooter, _target, range_m, aspect)
+		_say("| %.0f | expected() | | | AP %.0f HE %.0f (fire %.0f) | solve AP/HE %.2f | expected AP/HE %.2f | | |" % [aspect,
+			float(e.get("ap_ev", 0.0)), float(e.get("he_ev", 0.0)), float(e.get("he_fire_ev", 0.0)),
+			float(opts[0].get("payout", 0.0)) / maxf(float(opts[1].get("payout", 0.0)), 1e-6),
+			float(e.get("ap_ev", 0.0)) / maxf(float(e.get("he_ev", 0.0)), 1e-6)])
+		for ammo in 2:
+			var o: Dictionary = opts[ammo]
+			if o.is_empty():
+				continue
+			var shell: ShellParams = m["shells"][ammo]
+			var aim: Vector3 = o["offset"]
+			var st: Dictionary = G.shell_table(shell)
+			var s: Array = G.shell_at(st, (g - aim).length())
+			var ai: int = G._aspect_of(g, aim)
+			var gk: int = G.bucket_id(ai, G.descent_index(s[0]))
+			var b: PackedByteArray = table["buckets"][gk]
+			var frame: Array = G.lattice_frame(ai)
+			var hd: Vector2 = G.half_disp(m, range_m)
+			var miss: Vector2 = G.lead_axes(s[0], G.aspect_center(ai), range_m, lead) * float(m["sigma"])
+			hd = Vector2(Vector2(hd.x, miss.x).length(), Vector2(hd.y, miss.y).length())
+			var sd: Vector2 = hd / float(m["sigma"])
+			var pts := PackedVector3Array()
+			var aims := PackedVector2Array()
+			rng.seed = 7
+			while pts.size() < 400:
+				var du := rng.randfn(0.0, sd.x)
+				var dv := rng.randfn(0.0, sd.y)
+				if absf(du) > hd.x or absf(dv) > hd.y:
+					continue
+				var p: Vector3 = aim + frame[1] * du + frame[2] * dv
+				pts.append(p)
+				aims.append(G.to_plane(p, G.bucket_dir(b), frame))
+			var is_he: bool = shell.type == ShellParams.ShellType.HE
+			var codes: PackedByteArray = G._resolve(_target.scene_file_path, gk, b, s[2], shell.overmatch, is_he, shell.auto_bounce)
+			var payouts: PackedFloat64Array = G.live_payouts(_target, shell.damage)
+			var res: PackedFloat64Array = pm.lattice_score(codes, G.bucket_nx(b), G.bucket_ny(b), G.bucket_rect(b),
+				G.bucket_edges(b), aims, Vector2(0.05, 0.05), float(m["sigma"]), 0.0, GunneryModel.CITADEL_ELLIPSE,
+				payouts, GunneryModel.DMG_TURRET, b)
+			var from: Vector3 = _target.global_position + _target.global_basis * g + Vector3(0.0, GunneryModel.GUN_HEIGHT_M, 0.0)
+			var live: PackedByteArray = pm.survey_walk(_target, _shooter, shell, from, pts, space)
+			var t_sum := 0.0
+			var l_sum := 0.0
+			var lh := {}
+			var th := {}
+			for j in pts.size():
+				t_sum += maxf(res[2 * j], 0.0)
+				var c: int = live[j]
+				var lc: String = "." if c == 0xFF or c == 0xFE else sym[c & 0x0F]
+				lh[lc] = int(lh.get(lc, 0)) + 1
+				if c != 0xFF and c != 0xFE:
+					l_sum += payouts[((c >> 5) & 7) * 16 + (c & 0x0F)]
+			var cell_res: PackedFloat64Array = pm.lattice_score(codes, G.bucket_nx(b), G.bucket_ny(b), G.bucket_rect(b),
+				G.bucket_edges(b), aims, Vector2(0.05, 0.05), float(m["sigma"]), 0.0, GunneryModel.CITADEL_ELLIPSE,
+				_code_payouts(), 99.0, b)
+			for j in pts.size():
+				var tc: int = int(roundf(cell_res[2 * j])) if cell_res[2 * j + 1] > 0.5 else -1
+				var key: String = "." if tc < 0 else sym[tc - 1] if tc >= 1 and tc <= sym.length() else "?"
+				th[key] = int(th.get(key, 0)) + 1
+			var c60: PackedByteArray = G._resolve(_target.scene_file_path, gk, b, s[2], shell.overmatch, is_he, deg_to_rad(60.0))
+			var r60: PackedFloat64Array = pm.lattice_score(c60, G.bucket_nx(b), G.bucket_ny(b), G.bucket_rect(b),
+				G.bucket_edges(b), aims, Vector2(0.05, 0.05), float(m["sigma"]), 0.0, GunneryModel.CITADEL_ELLIPSE,
+				payouts, GunneryModel.DMG_TURRET, b)
+			var s60 := 0.0
+			for j in pts.size():
+				s60 += maxf(r60[2 * j], 0.0)
+			_say("| %.0f | %s | %.2f | %.1f | %.0f | %.0f | %.0f | %s | %s | 60cls %.0f |" % [aspect, "HE" if is_he else "AP", aim.y, aim.z,
+				float(o["payout"]), t_sum / pts.size() * shell.damage, l_sum / pts.size() * shell.damage, _hist(lh), _hist(th),
+				s60 / pts.size() * shell.damage])
+	_out.close()
+	get_tree().quit()
+
+
+## Section-independent payout = result code + 1, so a near-zero kernel returns the code.
+func _code_payouts() -> PackedFloat64Array:
+	var out := PackedFloat64Array()
+	out.resize(16 * 8)
+	for sec in 8:
+		for c in 16:
+			out[sec * 16 + c] = c + 1
+	return out
+
+
+func _hist(h: Dictionary) -> String:
+	var keys := h.keys()
+	keys.sort()
+	return " ".join(keys.map(func(k): return "%s%d" % [k, h[k]]))
+
+
+## `--map <range m> <aspect deg>`: the AP result per lattice cell at that geometry, baked and live,
+## rows top down, bow at the left. P pen, p partial, C citadel, c citadel overpen, O overpen,
+## R ricochet, S shatter, . miss.
+func _map_test() -> void:
+	var G = load("res://src/ship/bot_behavior/bot_gunnery.gd").new()
+	var args := OS.get_cmdline_user_args()
+	var i := args.find("--map")
+	var range_m := float(args[i + 1])
+	var aspect := float(args[i + 2])
+	var table = G._table(_target)
+	var pm = ProjectileManager.get_raw()
+	var gp: GunParams = _shooter.artillery_controller.get_params()
+	var shell: ShellParams = gp.shell1 if gp.shell1.type == ShellParams.ShellType.AP else gp.shell2
+	GunneryBake._force_turrets(_target)
+	var space := GunneryBake.survey_space_state(_target)
+	space = GunneryBake.survey_space_state(_target)
+	var a := deg_to_rad(aspect)
+	var g := Vector3(sin(a), 0.0, -cos(a)) * range_m
+	var aspect_i: int = G._aspect_of(g, Vector3.ZERO)
+	var at: Array = G.shell_at(G.shell_table(shell), range_m)
+	var di: int = G.descent_index(at[0])
+	var bid: int = G.bucket_id(aspect_i, di)
+	var b: PackedByteArray = table["buckets"][bid]
+	var frame: Array = G.lattice_frame(aspect_i)
+	var nx: int = G.bucket_nx(b)
+	var ny: int = G.bucket_ny(b)
+	var pts: PackedVector3Array = G.lattice_points(frame, G.bucket_rect(b), nx, G.bucket_edges(b))
+	var baked: PackedByteArray = G._resolve(_target.scene_file_path, bid, b, at[2], shell.overmatch, false, shell.auto_bounce)
+	var from: Vector3 = _target.global_position + (_target.global_basis * g) + Vector3(0.0, GunneryModel.GUN_HEIGHT_M, 0.0)
+	_shooter.global_position = Vector3(from.x, 0.0, from.z)
+	_shooter.force_update_transform()
+	var live: PackedByteArray = pm.survey_walk(_target, _shooter, shell, from, pts, space)
+	_say("%.0f m, %.1f deg off bow: bucket aspect %.1f deg, descent %.1f deg, pen %.0f mm, %d x %d" % [range_m, aspect,
+		G.aspect_center(aspect_i), at[0], at[2], nx, ny])
+	var sym := "PpROSCc"
+	var ch := func(c: int) -> String:
+		return "." if c == 0xFF or c == 0xFE else sym[c & 0x0F] if (c & 0x0F) < sym.length() else "?"
+	var edges: PackedFloat32Array = G.bucket_edges(b)
+	# The bow is +u at this side of the frame when the plane's right axis points forward.
+	var bow_left: bool = (frame[1] as Vector3).dot(Vector3(0, 0, -1)) < 0.0
+	_say("baked%s    live" % " ".repeat(maxi(nx - 5, 1)))
+	for iy in range(ny - 1, -1, -1):
+		var l1 := ""
+		var l2 := ""
+		for k in nx:
+			var ix: int = k if bow_left else nx - 1 - k
+			l1 += ch.call(baked[iy * nx + ix])
+			l2 += ch.call(live[iy * nx + ix])
+		_say("%s    %s   v %.1f" % [l1, l2, 0.5 * (edges[iy] + edges[iy + 1])])
+	_out.close()
+	get_tree().quit()
+
+
+## Main battery answers and solve cost, cold and cached.
+func _table_test() -> void:
+	var G = load("res://src/ship/bot_behavior/bot_gunnery.gd").new()
+	var table = G._table(_target)
+	if table == null:
+		_say("no gunnery table for %s; run `make bake`" % _target.scene_file_path)
+		_out.close()
+		get_tree().quit()
+		return
+	_say("table %s: %d buckets, ref %.0fmm" % [String(table.get("hull", "?")),
+		(table["buckets"] as Dictionary).size(), float(table["ref_caliber"])])
+	_say("")
+	_say("solver answers (cold us / cached us):")
+	for pr in GEOMETRIES:
+		_place(pr[0], pr[1])
+		G.clear_all()
+		var t0 := Time.get_ticks_usec()
+		var sol: Dictionary = G.solve(_shooter, _target)
+		var dt := Time.get_ticks_usec() - t0
+		t0 = Time.get_ticks_usec()
+		G.solve(_shooter, _target)
+		var dt2 := Time.get_ticks_usec() - t0
+		_say("  %6.0f m %5.1f deg -> %s  (%d / %d us)" % [pr[0], pr[1], _fmt_sol(sol), dt, dt2])
+	_say("[%d ms] quitting" % _ms())
+	_out.close()
+	get_tree().quit()
+
+
+## Baked expected damage (BotGunnery.expected) against the live solver's
+## answer at random geometries, per the ammo the solver picked.
+func _ev_test() -> void:
+	var G = load("res://src/ship/bot_behavior/bot_gunnery.gd").new()
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 11
+	var ratios: Array = []
+	var shell_ratios: Array = []
+	var t_ev := 0
+	var t_nat := 0
+	var native_err := 0.0
+	var native_missing := 0
+	var n := 0
+	for i in 300:
+		var r := rng.randf_range(1500.0, 20000.0)
+		var a := rng.randf_range(0.0, 180.0)
+		_place(r, a)
+		G.clear_all()
+		var sol: Dictionary = G.solve(_shooter, _target)
+		if not sol.has("ev_shell"):
+			continue
+		var t0 := Time.get_ticks_usec()
+		var ex: Dictionary = BotGunnery.expected(_shooter, _target, r, BotGunnery.aspect_from(_target, _shooter.global_position))
+		t_ev += Time.get_ticks_usec() - t0
+		if ex.is_empty():
+			continue
+		var model := BotGunnery.damage_model(_shooter)
+		BotGunnery.damage_model(_target)
+		var aspect := BotGunnery.aspect_from(_target, _shooter.global_position)
+		t0 = Time.get_ticks_usec()
+		var nat: Dictionary = model.get_expected(_shooter.get_instance_id(), _target.get_instance_id(), r, aspect)
+		t_nat += Time.get_ticks_usec() - t0
+		if not nat.is_empty():
+			native_err = maxf(native_err, absf(float(nat.he_dps) - float(ex.he_dps)) / maxf(float(ex.he_dps), 1.0))
+			native_err = maxf(native_err, absf(float(nat.ap_dps) - float(ex.ap_dps)) / maxf(float(ex.ap_dps), 1.0))
+		else:
+			native_missing += 1
+		var he: bool = int(sol.ammo) == 1
+		var live: float = float(sol.ev_shell)
+		var live_shell: float = live - float(sol.get("fire_ev", 0.0))
+		var baked: float = float(ex.he_ev if he else ex.ap_ev)
+		var baked_shell: float = baked - (float(ex.he_fire_ev) if he else 0.0)
+		n += 1
+		if live > 1.0:
+			ratios.append(baked / live)
+		if live_shell > 1.0:
+			shell_ratios.append(baked_shell / live_shell)
+		if i < 12:
+			_say("  %6.0f m %5.1f deg %s  live %6.0f (shell %6.0f)  baked %6.0f (shell %6.0f)" % [r, a, "HE" if he else "AP", live, live_shell, baked, baked_shell])
+	_say("%d geometries, expected() %.1f us/call, native %.2f us/call (get_expected incl. dict), native vs gd max rel diff %.4f, native missing %d" % [
+		n, float(t_ev) / maxi(n, 1), float(t_nat) / maxi(n, 1), native_err, native_missing])
+	_say("total  " + _ratio_stats(ratios))
+	_say("shell  " + _ratio_stats(shell_ratios))
+	_out.close()
+	get_tree().quit()
+
+
+func _ratio_stats(xs: Array) -> String:
+	if xs.is_empty():
+		return "none"
+	xs.sort()
+	var within := func(tol: float) -> float:
+		return 100.0 * xs.filter(func(x): return absf(x - 1.0) <= tol).size() / xs.size()
+	return "baked/live median %.2f  p10 %.2f  p90 %.2f  within 10%% %.0f%%  within 25%% %.0f%%" % [
+		xs[xs.size() / 2], xs[xs.size() / 10], xs[xs.size() * 9 / 10], within.call(0.1), within.call(0.25)]
+
+
+const SECTION_NAME := ["module", "citadel", "casemate", "bow", "stern", "super"]
+
+
+## Where the solver aims as a section drains, which is the whole point of the
+## saturation modifier: a wrecked bow should stop being worth shooting at.
+func _saturation_test() -> void:
+	var G = load("res://src/ship/bot_behavior/bot_gunnery.gd").new()
+	if G._table(_target) == null:
+		_say("no gunnery table for %s; run `make bake`" % _target.scene_file_path)
+		_out.close()
+		get_tree().quit()
+		return
+	var hp: HPManager = _target.health_controller
+	var gp: GunParams = _shooter.artillery_controller.get_params()
+	var ap: ShellParams = gp.shell1
+	_say("")
+	_say("%s vs %s, %.0fmm AP %.0f dmg" % [_shooter.scene_file_path.get_file(),
+		_target.scene_file_path.get_file(), ap.caliber, ap.damage])
+	_say("section pools: bow %.0f  casemate %.0f  super %.0f  hull %.0f  (max hp %.0f)" % [
+		hp.bow.pool, hp.casemate.pool, hp.superstructure.pool, hp.hull.pool, hp.max_hp])
+
+	var stages := [
+		["fresh", []],
+		["bow spent (saturated)", ["bow"]],
+		["bow + hull spent", ["bow", "hull"]],
+		["bow + casemate + hull spent", ["bow", "casemate", "hull"]],
+	]
+	# Scan for the geometries this pair actually aims at the bow from, so the
+	# stages below exercise the case the modifier exists for.
+	var geoms: Array = []
+	_restore_pools(hp)
+	var scanned: PackedStringArray = []
+	for range_m in [3000.0, 6000.0, 9000.0, 12000.0, 16000.0]:
+		for aspect in [5.0, 10.0, 20.0, 30.0, 45.0, 60.0, 90.0]:
+			G.clear_all()
+			_place(range_m, aspect)
+			var sol: Dictionary = G.solve(_shooter, _target)
+			var shell: ShellParams = gp.shell1 if int(sol.get("ammo", 0)) == 0 else gp.shell2
+			var sec := _section_at(G, shell, range_m, aspect, sol.get("offset", Vector3.ZERO))
+			scanned.append("%.0fm/%.0fdeg:%s" % [range_m, aspect, sec.split(" ")[0]])
+			if sec.begins_with("bow"):
+				geoms.append([range_m, aspect])
+	_say("")
+	_say("fresh aim section by geometry:")
+	_say("  " + " ".join(scanned))
+	if geoms.is_empty():
+		_say("  (no geometry aims at the bow; falling back to a fixed set)")
+		geoms = [[9000.0, 20.0], [6000.0, 90.0]]
+	for pr in geoms:
+		_say("")
+		_say("=== %.0f m, %.0f deg aspect ===" % [pr[0], pr[1]])
+		_say("  %-30s | %-22s | %s" % ["state", "aim (x, y, z)", "ammo  section under aim"])
+		for stage in stages:
+			_restore_pools(hp)
+			for drain in (stage[1] as Array):
+				_drain_pool(hp, String(drain))
+			G.clear_all()
+			_place(pr[0], pr[1])
+			var sol: Dictionary = G.solve(_shooter, _target)
+			var off: Vector3 = sol.get("offset", Vector3.ZERO)
+			var shell: ShellParams = gp.shell1 if int(sol.get("ammo", 0)) == 0 else gp.shell2
+			_say("  %-30s | %6.1f %5.2f %6.1f | %s    %s" % [stage[0], off.x, off.y, off.z,
+				"AP" if int(sol.get("ammo", 0)) == 0 else "HE",
+				_section_at(G, shell, pr[0], pr[1], off)])
+		_restore_pools(hp)
+
+	_say("")
+	_say("AP payout by section, fresh vs bow saturated (fraction of shell damage):")
+	_restore_pools(hp)
+	var fresh: PackedFloat64Array = G.live_payouts(_target, ap.damage)
+	_drain_pool(hp, "bow")
+	var spent: PackedFloat64Array = G.live_payouts(_target, ap.damage)
+	_restore_pools(hp)
+	_say("  %-14s %-8s %-8s %-8s" % ["section", "pen", "citadel", "overpen"])
+	for sec in G.SECTION_COUNT:
+		_say("  %-14s %.3f->%.3f  %.3f->%.3f  %.3f->%.3f" % [SECTION_NAME[sec],
+			fresh[sec * 16 + NativeArmorInteraction.PENETRATION],
+			spent[sec * 16 + NativeArmorInteraction.PENETRATION],
+			fresh[sec * 16 + NativeArmorInteraction.CITADEL],
+			spent[sec * 16 + NativeArmorInteraction.CITADEL],
+			fresh[sec * 16 + NativeArmorInteraction.OVERPENETRATION],
+			spent[sec * 16 + NativeArmorInteraction.OVERPENETRATION]])
+	_say("[%d ms] quitting" % _ms())
+	_out.close()
+	get_tree().quit()
+
+
+func _restore_pools(hp: HPManager) -> void:
+	for part in hp.parts():
+		part.current_pool = part.pool
+
+
+func _drain_pool(hp: HPManager, name: String) -> void:
+	var part: HpPartMod = hp.get(name)
+	if part != null:
+		part.current_pool = 0.0
+
+
+## The section and result the solver's chosen aim point actually lands on, read
+## back out of the same lattice the answer came from.
+func _section_at(G, shell: ShellParams, range_m: float, aspect_deg: float, offset: Vector3) -> String:
+	var a := deg_to_rad(aspect_deg)
+	var g := Vector3(sin(a), 0.0, -cos(a)) * range_m
+	var aspect_i: int = G._aspect_of(g, Vector3.ZERO)
+	var at: Array = G.shell_at(G.shell_table(shell), range_m)
+	if at.is_empty():
+		return "?"
+	var di: int = G.descent_index(at[0])
+	if di < 0:
+		return "?"
+	var bid: int = G.bucket_id(aspect_i, di)
+	var b = (G._table(_target) as Dictionary)["buckets"].get(bid)
+	if b == null:
+		return "?"
+	var codes: PackedByteArray = G._resolve(_target.scene_file_path, bid, b, at[2],
+		shell.overmatch, shell.type == ShellParams.ShellType.HE, shell.auto_bounce)
+	var frame: Array = G.lattice_frame(aspect_i)
+	var aim: Vector2 = G.to_plane(offset, G.bucket_dir(b), frame)
+	var r: Vector4 = G.bucket_rect(b)
+	var nx: int = G.bucket_nx(b)
+	var ix: int = clampi(int((aim.x - r.x) / ((r.z - r.x) / nx)), 0, nx - 1)
+	var iy: int = _row_of(G.bucket_edges(b), aim.y)
+	var c: int = codes[iy * nx + ix]
+	if c == BotGunnery.CELL_MISS:
+		return "miss"
+	var sec: int = (c & BotGunnery.CELL_SECTION_MASK) >> BotGunnery.CELL_SECTION_SHIFT
+	return "%s %s" % [SECTION_NAME[sec] if sec < SECTION_NAME.size() else "?",
+		NativeArmorInteraction.result_name(c & BotGunnery.CELL_CODE_MASK)]
+
+
+const CELL_GLYPH := {0: "P", 1: "p", 2: "R", 3: "O", 4: "S", 5: "C", 6: "c", 7: "~", 8: "#"}
+const BLOB_HDR: int = 32
+const MM_MISS: int = 0xFFFF
+
+
+## Decode one profile out of a baked bucket blob; mirrors survey.rs BLOB_HDR.
+func _profile(b: PackedByteArray, pi: int) -> Dictionary:
+	var np: int = b.decode_u16(2)
+	var a: int = BotGunnery.bucket_prof_off(b)
+	var cnt_o := a + 3 * np
+	var bp_o := a + 5 * np
+	var off := bp_o
+	for k in pi:
+		off += 3 * b.decode_u8(cnt_o + k)
+	var n: int = b.decode_u8(cnt_o + pi)
+	var bps: PackedStringArray = []
+	for k in n:
+		bps.append("%d:%s" % [b.decode_u16(off + 3 * k), _glyph(b.decode_u8(off + 3 * k + 2))])
+	var mm: int = b.decode_u16(a + 2 * pi)
+	return {"first_mm": -1.0 if mm == MM_MISS else float(mm), "bps": bps}
+
+
+## The range at which `shell` arrives at `descent_deg`, off its range table.
+func _range_for_descent(G, shell: ShellParams, descent_deg: float) -> float:
+	var t: Dictionary = G.shell_table(shell)
+	var rs: PackedFloat32Array = t["r"]
+	var ds: PackedFloat32Array = t["desc"]
+	for i in range(1, rs.size()):
+		if ds[i] >= descent_deg:
+			var f: float = clampf((descent_deg - ds[i - 1]) / maxf(ds[i] - ds[i - 1], 1e-6), 0.0, 1.0)
+			return lerpf(rs[i - 1], rs[i], f)
+	return rs[rs.size() - 1] if not rs.is_empty() else 1000.0
+
+func _row_of(edges: PackedFloat32Array, v: float) -> int:
+	for i in edges.size() - 1:
+		if v < edges[i + 1]:
+			return i
+	return edges.size() - 2
+
+
+func _glyph(c: int) -> String:
+	if c == BotGunnery.CELL_MISS:
+		return "."
+	if c == BotGunnery.CELL_UNWALKED:
+		return " "
+	if (c & BotGunnery.CELL_TURRET) != 0:
+		return "T"
+	return CELL_GLYPH.get(c & BotGunnery.CELL_CODE_MASK, "?")
+
+
+## Baked table resolved at the shooter's real shells versus a live walk of those
+## shells along the same lattice, cell by cell.
+func _validate() -> void:
+	var G = load("res://src/ship/bot_behavior/bot_gunnery.gd").new()
+	var table = G._table(_target)
+	if table == null:
+		_say("no gunnery table for %s; run `make bake`" % _target.scene_file_path)
+		_out.close()
+		get_tree().quit()
+		return
+	var pm = ProjectileManager.get_raw()
+	var gp: GunParams = _shooter.artillery_controller.get_params()
+	GunneryBake._force_turrets(_target)
+	var space := GunneryBake.survey_space_state(_target)
+	space = GunneryBake.survey_space_state(_target)
+	_say("descent buckets: %d, table ref %.0fmm" % [GunneryModel.descent_edges().size(),
+		float(table["ref_caliber"])])
+	var totals := {}
+	for shell in [gp.shell1, gp.shell2]:
+		if shell == null:
+			continue
+		var label := "%.0fmm %s" % [shell.caliber, "AP" if shell.type == ShellParams.ShellType.AP else "HE"]
+		var agree_all := 0
+		var agree_c_all := 0
+		var agree_r_all := 0
+		var count_all := 0
+		var below_count := 0
+		var below_agree := 0
+		var below_pairs := {}
+		for pr in GEOMETRIES:
+			var range_m: float = pr[0]
+			var a := deg_to_rad(float(pr[1]))
+			var g := Vector3(sin(a), 0.0, -cos(a)) * range_m
+			var aspect_i: int = G._aspect_of(g, Vector3.ZERO)
+			var at: Array = G.shell_at(G.shell_table(shell), range_m)
+			if at.is_empty():
+				_say("%s %6.0f m %5.1f deg: out of range" % [label, range_m, pr[1]])
+				continue
+			var di: int = G.descent_index(at[0])
+			var bid: int = G.bucket_id(aspect_i, di)
+			var b = table["buckets"].get(bid)
+			if b == null:
+				_say("%s %6.0f m %5.1f deg: no bucket %d" % [label, range_m, pr[1], bid])
+				continue
+			var frame: Array = G.lattice_frame(aspect_i)
+			var pts: PackedVector3Array = G.lattice_points(frame, G.bucket_rect(b), G.bucket_nx(b), G.bucket_edges(b))
+			var baked: PackedByteArray = G._resolve(_target.scene_file_path, bid, b, at[2],
+				shell.overmatch, shell.type == ShellParams.ShellType.HE, shell.auto_bounce)
+			var from: Vector3 = _target.global_position + (_target.global_basis * g) 				+ Vector3(0.0, GunneryModel.GUN_HEIGHT_M, 0.0)
+			_shooter.global_position = Vector3(from.x, 0.0, from.z)
+			_shooter.force_update_transform()
+			var live: PackedByteArray = pm.survey_walk(_target, _shooter, shell, from, pts, space)
+			# Same shell fired from the bucket's own centre: aspect at the centre,
+			# range where this shell's descent equals the bucket's.
+			var ac := deg_to_rad(G.aspect_center(aspect_i))
+			var rc := _range_for_descent(G, shell, G.descent_center(di))
+			var gc := Vector3(sin(ac), 0.0, -cos(ac)) * rc
+			var from_c: Vector3 = _target.global_position + (_target.global_basis * gc) \
+				+ Vector3(0.0, GunneryModel.GUN_HEIGHT_M, 0.0)
+			_shooter.global_position = Vector3(from_c.x, 0.0, from_c.z)
+			_shooter.force_update_transform()
+			var live_c: PackedByteArray = pm.survey_walk(_target, _shooter, shell, from_c, pts, space)
+			var at_c: Array = G.shell_at(G.shell_table(shell), rc)
+			var baked_c: PackedByteArray = G._resolve(_target.scene_file_path, bid, b,
+				at_c[2] if not at_c.is_empty() else at[2], shell.overmatch,
+				shell.type == ShellParams.ShellType.HE, shell.auto_bounce)
+			var agree := 0
+			var agree_c := 0
+			var count := 0
+			for i in pts.size():
+				if baked[i] == BotGunnery.CELL_MISS and live[i] == BotGunnery.CELL_MISS \
+						and live_c[i] == BotGunnery.CELL_MISS:
+					continue
+				count += 1
+				# Below the waterline the bake has no water model; keep the tally apart.
+				var below: bool = pts[i].y < 0.0
+				if below:
+					below_count += 1
+				if baked[i] == live[i]:
+					agree += 1
+				if baked_c[i] == live_c[i]:
+					agree_c += 1
+					if below:
+						below_agree += 1
+				elif below:
+					var pk := "%s->%s" % [_glyph(baked_c[i]), _glyph(live_c[i])]
+					below_pairs[pk] = int(below_pairs.get(pk, 0)) + 1
+				# Result alone, ignoring which section the shell ended in: tells a
+				# real disagreement apart from one about the damage-taking part.
+				if (baked_c[i] & ~BotGunnery.CELL_SECTION_MASK) == (live_c[i] & ~BotGunnery.CELL_SECTION_MASK):
+					agree_r_all += 1
+			agree_all += agree
+			agree_c_all += agree_c
+			count_all += count
+			_say("")
+			_say("%s  %6.0f m %5.1f deg  bucket aspect %.1f descent %.1f  pen %.0f mm  v %.0f  desc %.1f  %dx%d  agree asked %d/%d  centre %d/%d (at %.0f m)" % [
+				label, range_m, pr[1], G.aspect_center(aspect_i), G.descent_center(di),
+				at[2], at[1], at[0], G.bucket_nx(b), G.bucket_ny(b), agree, count, agree_c, count, rc])
+			_say("   baked | live at asked geometry | live at bucket centre")
+			var nx: int = G.bucket_nx(b)
+			if shell.type == ShellParams.ShellType.HE:
+				var shown_he := 0
+				for i in pts.size():
+					if baked_c[i] == live_c[i] or pts[i].y >= 0.0 or shown_he >= 4:
+						continue
+					shown_he += 1
+					var pi_he: int = BotGunnery.bucket_cell(b, i)
+					var prof_he := _profile(b, pi_he)
+					_say("   HE cell %d (%d,%d) plane y=%.2f x=%.1f: baked %s  live %s  profile first %.0fmm flags 0x%02X  live walk: %s" % [
+						i, i % nx, i / nx, pts[i].y, pts[i].x, _glyph(baked_c[i]), _glyph(live_c[i]),
+						prof_he["first_mm"], b.decode_u8(BotGunnery.bucket_prof_off(b) + 2 * b.decode_u16(2) + pi_he),
+						_detail(shell, pts[i], G.aspect_center(aspect_i), rc)])
+					# The bake's own crossing test, redone on the same ray.
+					var bd: Vector3 = G.bucket_dir(b)
+					var hitd: Dictionary = pm.armor_raycast(_target, pts[i] - bd * 90.0, pts[i] + bd * 90.0)
+					if not hitd.is_empty():
+						var hp: Vector3 = hitd["position"]
+						var s_h: float = (hp - pts[i]).dot(bd)
+						var s_w: float = -pts[i].y / bd.y
+						_say("      bake ray: dir=(%.3f,%.3f,%.3f) p=(%.1f,%.2f,%.1f) hit=(%.1f,%.2f,%.1f) s_h=%.1f s_w=%.1f -> %s" % [
+							bd.x, bd.y, bd.z, pts[i].x, pts[i].y, pts[i].z, hp.x, hp.y, hp.z, s_h, s_w,
+							"WATER FIRST" if s_w < s_h else "dry"])
+			if shell.type == ShellParams.ShellType.AP:
+				var shown := 0
+				for i in pts.size():
+					if baked_c[i] == live_c[i] or shown >= 3:
+						continue
+					shown += 1
+					var prof := _profile(b, BotGunnery.bucket_cell(b, i))
+					_say("   cell %d (%d,%d): baked %s  live %s  first plate %.0fmm  breakpoints [%s]  live walk: %s" % [
+						i, i % nx, i / nx, _glyph(baked_c[i]), _glyph(live_c[i]),
+						prof["first_mm"], " ".join(prof["bps"]),
+						_detail(shell, pts[i], G.aspect_center(aspect_i), rc)])
+			for iy in range(G.bucket_ny(b) - 1, -1, -1):
+				var lb := ""
+				var ll := ""
+				var lc := ""
+				for ix in nx:
+					lb += _glyph(baked[iy * nx + ix])
+					ll += _glyph(live[iy * nx + ix])
+					lc += _glyph(live_c[iy * nx + ix])
+				_say("   |%s|  |%s|  |%s|" % [lb, ll, lc])
+		totals[label] = [agree_all, agree_c_all, count_all, agree_r_all]
+		_say("   %s below waterline (y<0): centre agreement %d/%d = %.1f%%   above: %d/%d = %.1f%%" % [
+			label, below_agree, below_count, 100.0 * below_agree / maxi(below_count, 1),
+			agree_c_all - below_agree, count_all - below_count,
+			100.0 * (agree_c_all - below_agree) / maxi(count_all - below_count, 1)])
+		var pr_rows := []
+		for k in below_pairs:
+			pr_rows.append([below_pairs[k], k])
+		pr_rows.sort()
+		pr_rows.reverse()
+		var pr_txt := ""
+		for r in pr_rows.slice(0, 6):
+			pr_txt += "  %s:%d" % [r[1], r[0]]
+		_say("   %s below-waterline disagreements (baked->live):%s" % [label, pr_txt])
+	_say("")
+	for label in totals:
+		var t: Array = totals[label]
+		_say("agreement %s: asked geometry %d/%d = %.1f%%   bucket centre %d/%d = %.1f%%   centre, result only %d/%d = %.1f%%" % [
+			label, t[0], t[2], 100.0 * t[0] / maxf(t[2], 1.0),
+			t[1], t[2], 100.0 * t[1] / maxf(t[2], 1.0),
+			t[3], t[2], 100.0 * t[3] / maxf(t[2], 1.0)])
 	_say("[%d ms] quitting" % _ms())
 	_out.close()
 	get_tree().quit()
@@ -563,7 +1232,7 @@ func _turret_test() -> void:
 				var live := _turret_walk(shell, float(aspect_deg), range_m, aim,
 					get_world_3d().direct_space_state)
 				var surv := _turret_walk(shell, float(aspect_deg), range_m, aim,
-					_gunnery.survey_space_state(_target))
+					GunneryBake.survey_space_state(_target))
 				_say("   %6.0f deg %5.0f m | %-26s | %-26s" % [
 					float(aspect_deg), range_m, _fmt(live), _fmt(surv)])
 
@@ -724,7 +1393,7 @@ func _walk(shell: ShellParams, aspect_deg: float, range_m: float,
 	proj.set_frame_count(1)
 
 	var res: Dictionary = ProjectileManager.get_raw().sim_process_travel(
-		proj, prev_pos, tof, _gunnery.survey_space_state(_target))
+		proj, prev_pos, tof, GunneryBake.survey_space_state(_target))
 	if not bool(res.get("hit", false)):
 		return "null"
 	return _name_of(res["result_type"])
@@ -748,7 +1417,7 @@ func _say(line: String) -> void:
 func _detail(shell: ShellParams, local_aim: Vector3, asp: float, rng: float) -> String:
 	var a := deg_to_rad(asp)
 	var bearing: Vector3 = _target.global_basis * Vector3(sin(a), 0.0, -cos(a))
-	var from: Vector3 = _target.global_position + bearing * rng + Vector3(0.0, 12.0, 0.0)
+	var from: Vector3 = _target.global_position + bearing * rng + Vector3(0.0, GunneryModel.GUN_HEIGHT_M, 0.0)
 	var to: Vector3 = _target.to_global(local_aim)
 	var launch: Array = ProjectilePhysicsWithDragV2.calculate_launch_vector(from, to, shell)
 	if launch.is_empty() or not launch[0]:
@@ -765,14 +1434,17 @@ func _detail(shell: ShellParams, local_aim: Vector3, asp: float, rng: float) -> 
 	# FLAT array of steps, where the old GDScript struct_out nested one array of
 	# steps per ship crossed.
 	var res: Dictionary = ProjectileManager.get_raw().sim_process_travel(proj, prev, launch[1],
-		_gunnery.survey_space_state(_target), true)
+		GunneryBake.survey_space_state(_target), true)
 	if not bool(res.get("hit", false)):
 		return "null"
 	var steps: Array = res.get("log_steps", [])
 	var plate := "?"
 	if not steps.is_empty():
-		plate = "%.0fmm" % float((steps[0] as Dictionary)["armor_mm"])
-	return "%s %s" % [_name_of(res["result_type"]).substr(0, 9), plate]
+		var st: Dictionary = steps[0]
+		plate = "%.0fmm eff %.0f at %.0fdeg pen %.0f -> %s" % [float(st["armor_mm"]),
+			float(st["effective_mm"]), rad_to_deg(float(st["impact_angle"])), float(st["pen"]),
+			["ric", "over", "pen", "partial", "shatter"][int(st["result"])]]
+	return "%s %s (%d steps)" % [_name_of(res["result_type"]).substr(0, 9), plate, steps.size()]
 
 
 func freeboard_min(pts: Array, ss: AABB) -> float:
@@ -795,3 +1467,220 @@ func lateral_max(pts: Array, ss: AABB) -> float:
 		if ss.size.y <= 0.0 or (p as Vector3).y < ss.position.y:
 			v = maxf(v, absf((p as Vector3).x))
 	return v
+
+
+## Vertical aliasing: can the lattice see a short waterline citadel? Each
+## geometry is walked live at the bucket centre on the native grid and on one
+## with DENSE_ROWS times the rows, then the same aim points are scored against
+## both. A gap between the two columns is value the coarse grid cannot see.
+const DENSE_ROWS := 8
+const CIT_GEOMETRIES := [[6000.0, 90.0], [12000.0, 90.0], [18000.0, 90.0], [8000.0, 22.5],
+	[3000.0, 5.0]]
+
+
+func _is_cit(c: int) -> bool:
+	var r := c & BotGunnery.CELL_CODE_MASK
+	return c != BotGunnery.CELL_MISS and (r == 5 or r == 6)
+
+
+func _citadel_test() -> void:
+	var G = load("res://src/ship/bot_behavior/bot_gunnery.gd").new()
+	var table = G._table(_target)
+	if table == null:
+		_say("no gunnery table for %s; run `make bake`" % _target.scene_file_path)
+		_out.close()
+		get_tree().quit()
+		return
+	var pm = ProjectileManager.get_raw()
+	var gp: GunParams = _shooter.artillery_controller.get_params()
+	var shell: ShellParams = gp.shell1 if gp.shell1.type == ShellParams.ShellType.AP else gp.shell2
+	GunneryBake._force_turrets(_target)
+	var space := GunneryBake.survey_space_state(_target)
+	space = GunneryBake.survey_space_state(_target)
+	var box: AABB = _target.aabb
+	_say("target %s  aabb y %.1f..%.1f  shell %.0fmm AP" % [_target.scene_file_path.get_file(),
+		box.position.y, box.position.y + box.size.y, shell.caliber])
+	_say("")
+	_say("geometry           grid  min row m | native: cit cells / hit  rows w/ cit | dense: cit frac  band y m       | best aim y (val)  native -> dense  | native's pick valued dense")
+	for pr in CIT_GEOMETRIES:
+		var range_m: float = pr[0]
+		var a := deg_to_rad(float(pr[1]))
+		var g := Vector3(sin(a), 0.0, -cos(a)) * range_m
+		var aspect_i: int = G._aspect_of(g, Vector3.ZERO)
+		var at: Array = G.shell_at(G.shell_table(shell), range_m)
+		if at.is_empty():
+			_say("%6.0f m %5.1f deg: out of range" % [range_m, pr[1]])
+			continue
+		var di: int = G.descent_index(at[0])
+		var bid: int = G.bucket_id(aspect_i, di)
+		var b = table["buckets"].get(bid)
+		if b == null:
+			_say("%6.0f m %5.1f deg: no bucket" % [range_m, pr[1]])
+			continue
+		var frame: Array = G.lattice_frame(aspect_i)
+		var nx: int = G.bucket_nx(b)
+		var ny: int = G.bucket_ny(b)
+		var ny_d: int = ny * DENSE_ROWS
+		var rect: Vector4 = G.bucket_rect(b)
+		var dir: Vector3 = G.bucket_dir(b)
+		var edges: PackedFloat32Array = G.bucket_edges(b)
+		var edges_d: PackedFloat32Array = G.uniform_edges(rect.y, rect.w, ny_d)
+		var pts_n: PackedVector3Array = G.lattice_points(frame, rect, nx, edges)
+		var pts_d: PackedVector3Array = G.lattice_points(frame, rect, nx, edges_d)
+		var ac := deg_to_rad(G.aspect_center(aspect_i))
+		var rc := _range_for_descent(G, shell, G.descent_center(di))
+		var gc := Vector3(sin(ac), 0.0, -cos(ac)) * rc
+		var from_c: Vector3 = _target.global_position + (_target.global_basis * gc) \
+			+ Vector3(0.0, GunneryModel.GUN_HEIGHT_M, 0.0)
+		_shooter.global_position = Vector3(from_c.x, 0.0, from_c.z)
+		_shooter.force_update_transform()
+		var live_n: PackedByteArray = pm.survey_walk(_target, _shooter, shell, from_c, pts_n, space)
+		var live_d: PackedByteArray = pm.survey_walk(_target, _shooter, shell, from_c, pts_d, space)
+
+		var cit_n := 0
+		var hit_n := 0
+		var rows_cit := {}
+		for i in pts_n.size():
+			if live_n[i] != BotGunnery.CELL_MISS:
+				hit_n += 1
+			if _is_cit(live_n[i]):
+				cit_n += 1
+				rows_cit[i / nx] = true
+		var cit_d := 0
+		var hit_d := 0
+		var band_lo := INF
+		var band_hi := -INF
+		for i in pts_d.size():
+			if live_d[i] != BotGunnery.CELL_MISS:
+				hit_d += 1
+			if _is_cit(live_d[i]):
+				cit_d += 1
+				band_lo = minf(band_lo, pts_d[i].y)
+				band_hi = maxf(band_hi, pts_d[i].y)
+
+		var mounts: Array = G.batteries(_shooter, GunneryModel.KIND_MAIN, rc)
+		if mounts.is_empty():
+			_say("%6.0f m %5.1f deg: no battery in range" % [range_m, pr[1]])
+			continue
+		var m: Dictionary = mounts[0]
+		var aims := PackedVector2Array()
+		aims.resize(pts_n.size())
+		for i in pts_n.size():
+			aims[i] = G.to_plane(pts_n[i], dir, frame)
+		var payouts: PackedFloat64Array = G.live_payouts(_target, shell.damage)
+		var hd: Vector2 = G.half_disp(m, rc)
+		var res_n: PackedFloat64Array = pm.lattice_score(live_n, nx, ny, rect, edges, aims, hd,
+			m["sigma"], m["guarantee"], GunneryModel.CITADEL_ELLIPSE, payouts, GunneryModel.DMG_TURRET, PackedByteArray())
+		var res_d: PackedFloat64Array = pm.lattice_score(live_d, nx, ny_d, rect, edges_d, aims, hd,
+			m["sigma"], m["guarantee"], GunneryModel.CITADEL_ELLIPSE, payouts, GunneryModel.DMG_TURRET, PackedByteArray())
+		var best_n := -1
+		var best_d := -1
+		for i in pts_n.size():
+			if res_n[2 * i] > (res_n[2 * best_n] if best_n >= 0 else -INF):
+				best_n = i
+			if res_d[2 * i] > (res_d[2 * best_d] if best_d >= 0 else -INF):
+				best_d = i
+		var row_m: float = INF
+		for i in ny:
+			row_m = minf(row_m, edges[i + 1] - edges[i])
+		var band := "%.1f..%.1f" % [band_lo, band_hi] if cit_d > 0 else "none"
+		_say("%6.0f m %5.1f deg  %2dx%-2d  %4.1f  | %4d / %4d  %d of %d          | %5.1f%%    %-14s | y=%5.1f (%.3f) -> y=%5.1f (%.3f) | %.3f  (%.0f%% of dense best)" % [
+			range_m, pr[1], nx, ny, row_m, cit_n, hit_n, rows_cit.size(), ny,
+			100.0 * cit_d / maxi(hit_d, 1), band,
+			pts_n[best_n].y, res_n[2 * best_n], pts_n[best_d].y, res_d[2 * best_d],
+			res_d[2 * best_n], 100.0 * res_d[2 * best_n] / maxf(res_d[2 * best_d], 1e-9)])
+		_say("   half-disp %.1f x %.1f m   native cit frac %.1f%%" % [hd.x, hd.y,
+			100.0 * cit_n / maxi(hit_n, 1)])
+		var per_row := ""
+		for iy in range(ny - 1, -1, -1):
+			var line := ""
+			for ix in nx:
+				line += _glyph(live_n[iy * nx + ix])
+			_say("   |%s|  y=%5.1f" % [line, pts_n[iy * nx].y])
+	_out.close()
+	get_tree().quit()
+
+
+## A vertical column of live rays amidships at broadside: which plate each
+## height meets first, and what the walk makes of it. Ground truth for where
+## the belt and the citadel actually are in the armour model.
+const COLUMN_GEOMETRIES := [[6000.0, 90.0], [12000.0, 90.0]]
+const COLUMN_Y_LO := -4.0
+const COLUMN_Y_HI := 10.0
+const COLUMN_STEP := 0.25
+
+
+func _column_test() -> void:
+	var G = load("res://src/ship/bot_behavior/bot_gunnery.gd").new()
+	var pm = ProjectileManager.get_raw()
+	var gp: GunParams = _shooter.artillery_controller.get_params()
+	var shell: ShellParams = gp.shell1 if gp.shell1.type == ShellParams.ShellType.AP else gp.shell2
+	GunneryBake._force_turrets(_target)
+	var space := GunneryBake.survey_space_state(_target)
+	space = GunneryBake.survey_space_state(_target)
+	var box: AABB = _target.aabb
+	_say("target %s  aabb x %.1f..%.1f y %.1f..%.1f  shell %.0fmm AP overmatch %.0f" % [
+		_target.scene_file_path.get_file(), box.position.x, box.position.x + box.size.x,
+		box.position.y, box.position.y + box.size.y, shell.caliber, shell.overmatch])
+	for pr in COLUMN_GEOMETRIES:
+		var range_m: float = pr[0]
+		var at: Array = G.shell_at(G.shell_table(shell), range_m)
+		if at.is_empty():
+			continue
+		_say("")
+		_say("=== %.0f m broadside  descent %.1f deg  pen %.0f mm ===" % [range_m, at[0], at[2]])
+		_say("    y m | first plate                                   | result (section)")
+		var a := deg_to_rad(float(pr[1]))
+		var g := Vector3(sin(a), 0.0, -cos(a)) * range_m
+		var from: Vector3 = _target.global_position + (_target.global_basis * g) \
+			+ Vector3(0.0, GunneryModel.GUN_HEIGHT_M, 0.0)
+		_shooter.global_position = Vector3(from.x, 0.0, from.z)
+		_shooter.force_update_transform()
+		var pts := PackedVector3Array()
+		var y := COLUMN_Y_LO
+		while y <= COLUMN_Y_HI + 1e-6:
+			pts.append(Vector3(0.0, y, 0.0))
+			y += COLUMN_STEP
+		var codes: PackedByteArray = pm.survey_walk(_target, _shooter, shell, from, pts, space)
+		for i in pts.size():
+			var c: int = codes[i]
+			var res := "miss"
+			if c != BotGunnery.CELL_MISS:
+				var sec: int = (c & BotGunnery.CELL_SECTION_MASK) >> BotGunnery.CELL_SECTION_SHIFT
+				res = "%s (%s)" % [NativeArmorInteraction.result_name(c & BotGunnery.CELL_CODE_MASK),
+					SECTION_NAME[sec] if sec < SECTION_NAME.size() else "?"]
+			_say("  %5.2f | %-45s | %s" % [pts[i].y, _first_plate(shell, pts[i], pr[1], range_m), res])
+	_out.close()
+	get_tree().quit()
+
+
+func _first_plate(shell: ShellParams, local_aim: Vector3, asp: float, rng: float) -> String:
+	var a := deg_to_rad(asp)
+	var bearing: Vector3 = _target.global_basis * Vector3(sin(a), 0.0, -cos(a))
+	var from: Vector3 = _target.global_position + bearing * rng + Vector3(0.0, GunneryModel.GUN_HEIGHT_M, 0.0)
+	var to: Vector3 = _target.to_global(local_aim)
+	var launch: Array = ProjectilePhysicsWithDragV2.calculate_launch_vector(from, to, shell)
+	if launch.is_empty() or not launch[0]:
+		return "no-solution"
+	var vel: Vector3 = ProjectilePhysicsWithDragV2.calculate_velocity_at_time(launch[0], launch[1], shell)
+	var dir: Vector3 = vel.normalized()
+	var prev: Vector3 = to - dir * 60.0
+	var proj := ProjectileData.new()
+	proj.initialize(to + dir * 80.0, launch[0], 0.0, shell, _shooter, [])
+	proj.set_frame_count(1)
+	var res: Dictionary = ProjectileManager.get_raw().sim_process_travel(proj, prev, launch[1],
+		GunneryBake.survey_space_state(_target), true)
+	if not bool(res.get("hit", false)):
+		return "water" if prev.y <= 1.0 else "-"
+	var steps: Array = res.get("log_steps", [])
+	if steps.is_empty():
+		return "(no plates)"
+	var out := ""
+	for k in mini(steps.size(), 3):
+		var st: Dictionary = steps[k]
+		out += "%s%.0fmm%s@%.0f\u00b0%s" % ["" if k == 0 else " > ", float(st["armor_mm"]),
+			"C" if bool(st.get("is_citadel", false)) else "", rad_to_deg(float(st["impact_angle"])),
+			["r", "o", "p", "pp", "s"][int(st["result"])]]
+	if steps.size() > 3:
+		out += " +%d" % (steps.size() - 3)
+	return out

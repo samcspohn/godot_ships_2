@@ -1,5 +1,16 @@
+pub mod cover_search;
+pub mod edge_sim;
+pub mod edge_tree;
+pub mod fight_search;
+pub mod forecast;
+pub mod gun_matrix;
 pub mod hpa;
 pub mod map;
 pub mod navigator;
+pub mod reach;
+pub mod sail_table;
+pub mod ships;
+pub mod spot_walk;
 pub mod threat;
 pub mod types;
+pub mod visibility;

@@ -40,7 +40,7 @@ func pick_target(targets: Array[Ship], _last_target: Ship) -> Ship:
 	# is a passing accident for it, not the setup for a torpedo run, and picking
 	# a target it means to hit with tubes it does not really have leaves it
 	# tracking the wrong ship the moment it is seen again.
-	var is_torpedo_boat: bool = not _is_gunboat(_ship)
+	var is_torpedo_boat: bool = not _is_gunboat(_ship) or _gb_stealth
 	var torpedo_range: float = -1.0
 	var proximity_override_dist: float = 2500.0  # DDs are fast, smaller threshold
 	var overextension_weight: float = 0.3
@@ -116,7 +116,10 @@ func pick_target(targets: Array[Ship], _last_target: Ship) -> Ship:
 		if contact.is_lkp:
 			priority *= LKP_TARGET_PRIORITY_MULT
 
-		var shootable = _ship.is_detected() and dist <= gun_range and can_hit_target(ship)
+		# A torpedo boat only counts guns once it is lit; a gunboat shoots from the start,
+		# so a live contact it can actually hit beats any it cannot.
+		var shootable = (_ship.is_detected() if is_torpedo_boat else not contact.is_lkp) \
+			and dist <= gun_range and can_hit_target(ship)
 		candidate_data.append({
 			ship = ship,
 			base_priority = priority,
@@ -205,9 +208,22 @@ func _is_gunboat(ship: Ship) -> bool:
 	return torp_range * TORPEDO_ENGAGE_RATIO \
 		< conceal * SkillSpot.SAFE_MARGIN * GUNBOAT_BAND_RATIO
 
+func _owns_gun_policy() -> bool:
+	return true
+
 func doctrine() -> BotDoctrine:
-	return BotDoctrine.for_gunboat_destroyer() if _is_gunboat(_ship) \
-		else BotDoctrine.for_destroyer()
+	return BotDoctrine.for_gunboat_destroyer() if _gunboating() else BotDoctrine.for_destroyer()
+
+## Below this HP fraction a gun-armed hull fights as a torpedo boat.
+const GUNBOAT_TORPEDO_HP := 0.35
+## Spotting, a gunboat at any HP keeps its guns free below this threat.
+const GUNBOAT_SPOT_FIRE_THREAT := 0.7
+
+func _gunboating() -> bool:
+	if not _is_gunboat(_ship):
+		return false
+	var hc := _ship.health_controller
+	return hc.current_hp >= hc.max_hp * GUNBOAT_TORPEDO_HP
 
 ## Which row _doc() is currently holding, so a flip can be noticed.
 var _doctrine_is_gunboat: bool = false
@@ -218,7 +234,7 @@ var _doctrine_is_gunboat: bool = false
 ## the classifier - two property reads - every call, and rebuild only when the
 ## answer actually changes.
 func _doc() -> BotDoctrine:
-	var gunboat := _is_gunboat(_ship)
+	var gunboat := _gunboating()
 	if _doctrine == null or gunboat != _doctrine_is_gunboat:
 		_doctrine_is_gunboat = gunboat
 		_doctrine = doctrine()
@@ -241,16 +257,19 @@ func _select_engaged_skill(ctx: SkillContext, sit: Dictionary) -> NavIntent:
 	var ship := ctx.ship
 	var intent: NavIntent = null
 
-	if not d.trades_on_concealment:
-		return _select_gunboat_engaged_skill(ctx, sit)
+	# A gunboat's ladder is its committed intent; nothing is left to try here.
+	if _is_gunboat(ship):
+		return null
 
 	# The one case that is not scouting: something is lit, it is the best thing
 	# on offer, and the odds are good. Push, but only to the range our weapons
 	# actually want - for a boat with tubes that is torpedo range, and closing
 	# further would just walk it into gun range for nothing.
-	if sit.threat < d.push_threat and sit.has_spotted and ctx.target != null \
+	if spot_holding(ctx):
+		intent = _run_skill(&"Fight", ctx, {"only": SkillFight.Mode.SPOT, "launch_range": _torpedo_reach(ship)})
+	if intent == null and sit.threat < d.push_threat and sit.has_spotted and ctx.target != null \
 			and not _has_better_unspotted_torp_target(ship, ctx.target, ctx.server):
-		intent = _run_skill(&"Push", ctx, {"desired_range": sit.engagement_range})
+		intent = _fight(ctx, {"desired_range": smoothed_engagement_range(ctx)})
 		if intent != null:
 			wants_stealth = false
 			wants_to_be_concealed = false
@@ -266,121 +285,46 @@ func _select_engaged_skill(ctx: SkillContext, sit: Dictionary) -> NavIntent:
 	# Chase drives at the nearest last-known position at flank speed and arrives
 	# lit up, alone, at a place the contact has already left. Spot goes to where
 	# the contact can be SEEN from, which is the same errand done in a way the
-	# boat survives. Chase stays as the fallback for when there is a position to
-	# run down but no station worth holding, and Hunt below it for when the boat
-	# does not believe in anything at all.
+	# boat survives, and launch_range prefers a station the tubes reach from.
 	if intent == null:
-		intent = _run_skill(&"Spot", ctx)
-	if intent == null:
-		intent = _run_skill(&"Chase", ctx)
-	if intent == null:
-		intent = _run_skill(&"Hunt", ctx)
-
+		intent = _run_skill(&"Fight", ctx, {"only": SkillFight.Mode.SPOT, "launch_range": _torpedo_reach(ship)})
+	if intent == null and sit.has_spotted:
+		churn.dis_why = "dd_no_spot"
+		intent = _run_skill(&"Disengage", ctx)
 	return intent
 
 
-## Minimum seconds a kite leg runs before threat is allowed to turn the boat
-## back in. The hysteresis band alone already stops threshold chatter, but
-## threat can step discontinuously as well as slide - a shooter's window
-## expiring, a contact dying, an enemy passing out of its own gun range - and
-## with no floor on the leg the boat can reverse helm a tick after committing
-## and spend the engagement in a turn. Breaking off is deliberately not damped:
-## a boat that has started taking fire leaves immediately.
-const OPEN_WATER_KITE_DWELL: float = 3.0
+## Nothing spotted and the gunboat skill idle: spot and torpedo rather than gunboat.
+var _gb_stealth: bool = false
 
-## Which way the open-water oscillation is currently swinging, and when this leg
-## began. Persist across ticks; _select_gunboat_engaged_skill() clears them when
-## the picture goes dark.
-var _ow_kiting: bool = false
-var _ow_leg_started: float = 0.0
-
-## True while the boat is on the kite half of the open-water swing.
-##
-## Threat already answers the question this arm is asking. get_threat_score()
-## halves the contribution of every contact that is not in
-## active_shooters_at_me, so the same geometry reads roughly twice as dangerous
-## with shells in the air as without - "am I being shot at" is a term in the
-## score, not a separate flag to go and consult.
-##
-## Two thresholds rather than one, because a single one is not an oscillation,
-## it is a chatter: threat parks on the boundary and the boat alternates
-## destinations every physics tick without ever sailing either leg. Kiting
-## starts at kite_threat and only ends back below push_threat. The gap between
-## them is crossed by range - range_pressure falls as (dist/enemy_range)^3 -
-## which is precisely what the two legs spend, so each leg has to actually be
-## sailed before it can end.
-func _open_water_kiting(sit: Dictionary) -> bool:
-	var d := _doc()
-	var now: float = Time.get_ticks_msec() / 1000.0
-	if _ow_kiting:
-		if sit.threat <= d.push_threat and now - _ow_leg_started >= OPEN_WATER_KITE_DWELL:
-			_ow_kiting = false
-			_ow_leg_started = now
-	elif sit.threat >= d.kite_threat:
-		_ow_kiting = true
-		_ow_leg_started = now
-	return _ow_kiting
-
-
-## The engaged arm for a boat that fights in the open with its guns.
-##
-## A gunboat has no dark water to shoot from, so it trades on manoeuvre instead
-## - and manoeuvre here means the range itself, worked back and forth. It pushes
-## in while nobody is shooting at it, and opens the range once somebody is, then
-## pushes again once that has cost the shooters their accuracy. That swing is
-## the playstyle: the boat is only ever gaining ground or spending it, and the
-## thing it spends it on is being hard to hit.
-##
-## This used to camp a locked firing position below camp_max_threat and hand the
-## navigator a jitter radius to dodge inside. A camp is a stationary answer to a
-## moving problem: the jitter radius is a couple of turning circles, which is
-## room to sidestep one salvo, not room to make a battery re-range. Sitting in
-## it also let the enemy hold a firing solution for as long as it pleased, which
-## is the one thing a boat with a destroyer's plating cannot afford.
-##
-## Cover is still tried first on the kite leg - terrain beats water whenever it
-## is going spare - and open water is simply the case where FindCover declines,
-## which is what makes Kite the answer here rather than a fallback.
-##
-## With nothing spotted the boat falls through to the same errand the torpedo
-## boat runs - go and make vision - because a destroyer that cannot see anything
-## still has the fleet's eyes whatever it is armed with.
-func _select_gunboat_engaged_skill(ctx: SkillContext, sit: Dictionary) -> NavIntent:
+## The gunboat's whole ladder, in every arm: fight from the band whenever a
+## target is in reach, else spot its priorities. Lit, it breaks off at extreme
+## threat or when hurt; hurt and unseen, it spots.
+func _committed_intent(ctx: SkillContext, sit: Dictionary) -> NavIntent:
+	if not _is_gunboat(_ship):
+		return null
+	var hc := _ship.health_controller
+	var hurt: bool = hc.current_hp < hc.max_hp * GUNBOAT_TORPEDO_HP
 	var intent: NavIntent = null
-
-	if sit.has_spotted:
-		if _open_water_kiting(sit):
-			intent = _run_skill(&"FindCover", ctx, _cover_params())
-			if intent == null:
-				intent = _run_skill(&"Kite", ctx)
-		else:
-			# Push stops closing at the engagement range, so this is not a
-			# charge - it is the boat taking back the water it gave up on the
-			# last kite leg and no more.
-			#
-			# line_of_fire because that stop is the whole point of the leg. A
-			# gunboat that pushes back in and parks behind an island has spent
-			# the water and bought nothing: it is not shooting, and the next
-			# kite leg will spend the same water again. Camp never had to ask
-			# because it held a position it was already shooting from.
-			intent = _run_skill(&"Push", ctx, {
-				"desired_range": sit.engagement_range,
-				"line_of_fire": true,
-			})
-	else:
-		# Nothing lit: the swing has nothing to swing against, and a leg left
-		# latched here would decide the first tick of the next engagement on a
-		# threat reading from the last one.
-		_ow_kiting = false
-
+	if _ship.is_detected() and hurt:
+		churn.dis_why = "dd_gunboat_hurt"
+		intent = _run_skill(&"Disengage", ctx)
+	if intent == null and not hurt and spot_holding(ctx):
+		intent = _run_skill(&"Fight", ctx, {"only": SkillFight.Mode.SPOT})
+	if intent == null and not hurt and _has_shootable_contact(ctx):
+		intent = _fight(ctx, _gunboat_params(ctx), false)
 	if intent == null:
-		intent = _run_skill(&"Spot", ctx)
+		intent = _run_skill(&"Fight", ctx, {"only": SkillFight.Mode.SPOT})
 	if intent == null:
-		intent = _run_skill(&"Chase", ctx)
-	if intent == null:
-		intent = _run_skill(&"Hunt", ctx)
-
+		intent = _fight(ctx)
+	if intent != null:
+		sit["arm"] = &"engaged"
 	return intent
+
+
+## Hold FIGHT as a gunboat: a station that sees its target, the bow away from the danger.
+func _gunboat_params(_ctx: SkillContext) -> Dictionary:
+	return {"needs_los": true, "away": true}
 
 
 ## The distance this destroyer wants to fight at.
@@ -393,8 +337,14 @@ func _select_gunboat_engaged_skill(ctx: SkillContext, sit: Dictionary) -> NavInt
 ## engagement range is the closest standoff that keeps us dark, and tube range
 ## only ever acts as a cap.
 ##
-## Shares SkillSpot.SAFE_MARGIN so that closing to engage and holding station to
-## spot put the ship at the same distance rather than fighting each other.
+## Held at SkillSpot.SAFE_MARGIN so closing to engage and holding station to
+## spot land in the same band rather than pulling against each other. Not the
+## identical number any more - Spot now stops on the router's own detection
+## radius (BotBehavior.threat_effective_radius, a concealment radius plus two
+## turning circles) rather than on this multiple of concealment - but the two
+## are within a few hundred metres for any destroyer hull, and this one has to
+## stay a pure function of concealment because _is_gunboat() below classifies on
+## it before the navigator exists.
 ##
 ## The cap is held short of nominal tube range because update_torpedo_aim()
 ## rejects an intercept solved beyond 0.9x of it, so sitting at the nominal
@@ -407,7 +357,20 @@ func _select_gunboat_engaged_skill(ctx: SkillContext, sit: Dictionary) -> NavInt
 ## and takes the shared answer.
 const TORPEDO_ENGAGE_RATIO: float = 0.8
 
+## The band the tubes solve in; 0 without tubes, which SkillSpot reads as "no
+## preference" rather than "nothing reaches".
+func _torpedo_reach(ship: Ship) -> float:
+	if ship.torpedo_controller == null:
+		return 0.0
+	return ship.torpedo_controller.get_params()._range * TORPEDO_ENGAGE_RATIO
+
+
 func engagement_range(ship: Ship, threat: float) -> float:
+	var fixed := threat_free_range(ship)
+	return fixed if not is_nan(fixed) else super(ship, threat)
+
+
+func threat_free_range(ship: Ship) -> float:
 	# Tubes alone are not the test - the band they can be fired from is. Without
 	# one the min() below returns a standoff short of the boat's own guns that it
 	# still cannot launch from, which is the worst of both weapons.
@@ -419,8 +382,12 @@ func engagement_range(ship: Ship, threat: float) -> float:
 			# undetected launch at all, and the boat has to close to tube range
 			# and accept being seen.
 			return minf(conceal * SkillSpot.SAFE_MARGIN, torp_range * TORPEDO_ENGAGE_RATIO)
-	return super(ship, threat)
+	return NAN
 
+
+## Whether the active station skill found a cell the router can reach dark.
+func _stealth_corridor() -> bool:
+	return _skill_fight.spot.stealth_corridor
 
 ## A torpedo boat routes stealth-aware: undetected it keeps out of enemy
 ## detection zones in transit, detected it routes back toward cover so it sheds
@@ -428,6 +395,37 @@ func engagement_range(ship: Ship, threat: float) -> float:
 ## costs it gun time, and it has no dark water to spend that time reaching.
 func _apply_gun_policy(ctx: SkillContext, sit: Dictionary) -> void:
 	var d := _doc()
+	var latched := _dark_hold(ctx)
+	if _active_skill_name == &"Disengage" and _skill_disengage.wants_concealment() and _probe_concealment(ctx.server):
+		_gb_stealth = false
+		wants_stealth = true
+		wants_to_be_concealed = true
+		_suppress_guns = true
+		return
+	if latched:
+		_gb_stealth = false
+		wants_to_be_concealed = true
+		_suppress_guns = true
+		return
+	if not d.trades_on_concealment and _fighting(SkillFight.Mode.STATION):
+		# Overrides the cornered rule too: the band opening is this boat's way out,
+		# and a quiet bait spots nothing.
+		_gb_stealth = false
+		wants_stealth = false
+		wants_to_be_concealed = false
+		_suppress_guns = false
+		return
+	if _is_gunboat(_ship) and _fighting(SkillFight.Mode.SPOT) and sit.threat < GUNBOAT_SPOT_FIRE_THREAT:
+		_gb_stealth = false
+		_suppress_guns = false
+		wants_to_be_concealed = false
+		return
+	_gb_stealth = not d.trades_on_concealment and not sit.has_spotted
+	if _gb_stealth:
+		wants_stealth = _stealth_corridor()
+		_suppress_guns = _hold_fire_hidden(ctx, sit)
+		wants_to_be_concealed = _suppress_guns
+		return
 	if not d.trades_on_concealment:
 		# One exception, and it is not this arm's to make: the cornered rule in
 		# _nav_core() has already fired by the time we get here, and it applies
@@ -448,13 +446,13 @@ func _apply_gun_policy(ctx: SkillContext, sit: Dictionary) -> void:
 		# better than we do there is no such route, and subscribing anyway
 		# hands the pathfinder a goal inside its own blocked cells — which is
 		# how a destroyer ends up circling the map instead of spotting.
-		wants_stealth = _skill_spot.stealth_corridor
-		_suppress_guns = true
-	else:
-		_suppress_guns = false
+		wants_stealth = _stealth_corridor()
+	# Never opens up from the dark: the guns join once something has us lit.
+	# Engaging is the exception; it is the aggressive leg and shoots its way in.
+	_suppress_guns = _active_skill_name != &"Engage" and not _fighting(SkillFight.Mode.STATION)
 	# Suppress guns when detected with bloom up and the nearest enemy far enough
 	# that going dark would actually drop us. DDs always take that chance.
-	wants_to_be_concealed = _probe_concealment(ctx.server)
+	wants_to_be_concealed = _suppress_guns and _probe_concealment(ctx.server)
 
 # ============================================================================
 # COMBAT - DD-specific engagement with torpedo logic
@@ -486,12 +484,17 @@ func _has_better_unspotted_torp_target(ship: Ship, current_target: Ship, server:
 			return true
 	return false
 
+## Guns only when already spotted (revealing position is already done), including
+## on a ping or by aircraft, not just LOS; or when not suppressing; never in a stealth gunboat hold.
+func would_fire_guns() -> bool:
+	if _gb_stealth and _suppress_guns:
+		return false
+	return (_ship.is_detected() or (not _suppress_guns and can_fire_guns())) and super()
+
 func engage_target(target: Ship):
-	# Guns only when already spotted (revealing position is already done),
-	# including on a ping or by aircraft, not just LOS.
-	if _ship.is_detected() or (not _suppress_guns and can_fire_guns()):
+	if would_fire_guns():
 		super.engage_target(target)
-		_ship.secondary_controller.enabled = true
+		_ship.secondary_controller.enabled = not wants_to_be_concealed
 	else:
 		_ship.secondary_controller.enabled = false
 		# Aim turrets but don't fire - at the believed position, so a target that
@@ -503,6 +506,7 @@ func engage_target(target: Ship):
 	# Torpedoes are always managed
 	update_torpedo_aim(target)
 	torpedo_fire_timer += 1.0 / Engine.physics_ticks_per_second
-	if torpedo_fire_timer >= torpedo_fire_interval:
+	# Stance turned the hull to bear these tubes: launch the moment they do.
+	if _skill_stance.wants_torpedoes() or torpedo_fire_timer >= torpedo_fire_interval:
 		torpedo_fire_timer = 0.0
 		try_fire_torpedoes(target)

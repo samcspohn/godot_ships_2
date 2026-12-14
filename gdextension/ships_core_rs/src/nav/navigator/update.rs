@@ -4,17 +4,17 @@ use std::time::Instant;
 use godot::prelude::*;
 
 use super::{
-    path_fail_reason, DesiredDirection, ShipNavigator, ALIGN_BOUNCE_RADIUS_DEFAULT,
-    HUG_CLEARANCE_BUFFER, PATH_FAIL_WARN_INTERVAL, PERF_SPIKE_PHASE_COUNT, STUCK_MIN_SECS,
-    STUCK_OVERRIDE_FACTOR, STUCK_OVERRIDE_MIN, STUCK_TCR_FACTOR,
+    path_fail_reason, DesiredDirection, ShipNavigator,
+    HUG_CLEARANCE_BUFFER, PATH_FAIL_WARN_INTERVAL, PERF_SPIKE_PHASE_COUNT,
 };
 use crate::nav::types::{
-    angle_difference, clamp_f, lerp_f, normalize_angle, waypoint_flags, NavState, PathResult,
+    clamp_f, lerp_f, normalize_angle, waypoint_flags, NavState, PathResult,
 };
 
 impl ShipNavigator {
     pub(crate) fn update(&mut self, delta: f32) {
         let t0 = Instant::now();
+        self.steer_clock += delta;
 
         if self.path_fail_warn_cooldown > 0.0 {
             self.path_fail_warn_cooldown = (self.path_fail_warn_cooldown - delta).max(0.0);
@@ -28,7 +28,7 @@ impl ShipNavigator {
 
         // Transition to EMERGENCY if grounded or SDF indicates on land,
         // but NOT if the ship is already at the destination within tolerance.
-        if self.nav_state != NavState::Emergency {
+        if self.nav_state != NavState::Emergency && !self.ramming() {
             let dist_to_dest_check = self.state.position.distance_to(self.target.position);
             let arrived_radius_check = self.target.hold_radius.max(self.params.ship_beam * 2.0);
             let at_destination = dist_to_dest_check < arrived_radius_check;
@@ -49,6 +49,7 @@ impl ShipNavigator {
             if enter_emergency && !at_destination {
                 self.nav_state = NavState::Emergency;
                 self.emergency_initialized = false;
+                self.emergency_touch = true;
             }
         }
 
@@ -227,6 +228,8 @@ impl ShipNavigator {
             }
         }
 
+        self.engine_commit_timer = (self.engine_commit_timer - delta).max(0.0);
+
         // --- 1. Plan bookkeeping only (no replanning here) ---
         // Replanning is event-driven from navigate_to().  This keeps set_state()
         // lightweight and prevents periodic planning spikes in per-frame updates.
@@ -251,14 +254,6 @@ impl ShipNavigator {
         // floor of ship_beam so the ship can actually reach the point.
         let arrived_radius = self.target.hold_radius.max(self.params.ship_beam * 2.0);
 
-        // maneuver_radius: zone around the destination where the ship is allowed
-        // to overshoot and perform multi-point turns to align heading.  The ship
-        // may oscillate forward/reverse within this zone while aligning.
-        // Always extends at least one TCR beyond arrived_radius so the intermediate
-        // moderate-speed zone exists even when hold_radius is large.
-        let maneuver_radius =
-            arrived_radius + self.params.turning_circle_radius.max(self.get_stopping_distance());
-
         // approach_radius: outer zone where deceleration begins.
         // Set to TCR so the ship drives straight at the destination and only
         // begins alignment once it's within one turning circle.
@@ -282,7 +277,7 @@ impl ShipNavigator {
 
         // Determine desired direction: BACKWARD if the steering target is behind
         // the ship and within 3.5 × turning circle radius
-        if self.is_target_behind_within_reverse_zone(steer_target) {
+        if !self.target.forbid_reverse && self.is_target_behind_within_reverse_zone(steer_target) {
             direction = DesiredDirection::Backward;
         }
 
@@ -293,128 +288,24 @@ impl ShipNavigator {
             direction = DesiredDirection::Backward;
         }
 
-        // Heading error to desired heading at destination
-        let heading_error = angle_difference(self.state.heading, self.target.heading).abs();
-        let heading_aligned = heading_error < self.target.heading_tolerance;
-
+        // No arrival heading: the ship sails to the point, astern when it lies
+        // behind, and stops inside the hold radius. Stance owns the angle there.
         if (path_exhausted || on_final_segment) && dist_to_dest < approach_radius_inner {
-            // Approaching / maneuvering at destination.
-            // Triggered on the final waypoint segment OR after path is consumed.
-            //
-            // Three zones (inside → outside):
-            //   1. arrived_radius:   close enough AND heading aligned → stop
-            //   2. maneuver_radius:  multi-point turn zone — overshoot allowed,
-            //                        oscillate fwd/rev to align heading
-            //   3. approach_radius:  decelerate toward destination
-
-            if dist_to_dest < arrived_radius && heading_aligned {
-                // Arrived AND aligned: stop
-                desired_rudder = self.compute_rudder_to_heading(self.target.heading, false);
+            if dist_to_dest < arrived_radius {
                 desired_magnitude = 0;
                 direction = DesiredDirection::Forward;
-                self.align_commit_active = false;
-            } else if dist_to_dest < maneuver_radius {
-                // Inside the maneuver zone — multi-point turn.
-                // Priority: align heading.  Use position only to prevent
-                // drifting too far from the destination.
-                //
-                // Strategy:
-                //   - Always steer toward the desired heading
-                //   - Creep forward/backward to give the rudder water flow
-                //   - If destination is behind, reverse toward it (which also
-                //     turns the ship); if ahead, go forward
-                //   - The ship naturally oscillates: overshoot forward → reverse
-                //     back → overshoot reverse → forward again, each pass
-                //     closing the heading error.
-
-                // Determine which direction moves us back toward the destination
-                let to_dest = self.target.position - self.state.position;
-                let fwd_x = self.state.heading.sin();
-                let fwd_z = self.state.heading.cos();
-                let dest_along = to_dest.x * fwd_x + to_dest.y * fwd_z;
-                let dest_ahead = dest_along >= 0.0;
-
-                if dist_to_dest < arrived_radius {
-                    // Inside arrived zone but heading not aligned — scale throttle to
-                    // heading error so the rudder has enough authority to turn quickly.
-                    // Large misalignment demands more speed; near-aligned ships creep.
-                    if heading_error > (PI / 4.0) as f32 {
-                        desired_magnitude = 3; // >45°: aggressive turn
-                    } else if heading_error > (PI / 8.0) as f32 {
-                        desired_magnitude = 2; // >22.5°: moderate turn
-                    } else {
-                        desired_magnitude = 1; // close to aligned: creep
-                    }
-
-                    // Option A: pick the direction that gives full rudder authority for
-                    // the needed heading correction, ignoring dest_along.  At tiny
-                    // distances dest_along is noise and flipping it inverts the rudder,
-                    // cancelling the turn every frame.
-                    let rudder_fwd = self.compute_rudder_to_heading(self.target.heading, false);
-                    let rudder_rev = self.compute_rudder_to_heading(self.target.heading, true);
-                    let best_dir = if rudder_fwd.abs() >= rudder_rev.abs() {
-                        DesiredDirection::Forward
-                    } else {
-                        DesiredDirection::Backward
-                    };
-
-                    // Option B: commit to that direction until the ship has traveled
-                    // one bounce radius from where the direction was chosen.  Each
-                    // stroke of the multi-point turn completes naturally before the
-                    // direction is reconsidered; sizing to ship_beam gives a distance
-                    // that scales with the vessel.
-                    let bounce_radius =
-                        self.params.turning_circle_radius.max(ALIGN_BOUNCE_RADIUS_DEFAULT);
-                    if !self.align_commit_active
-                        || self.state.position.distance_to(self.align_commit_pos) >= bounce_radius
-                    {
-                        self.align_committed_dir = best_dir;
-                        self.align_commit_pos = self.state.position;
-                        self.align_commit_active = true;
-                    }
-                    direction = self.align_committed_dir;
-                } else {
-                    // Drifted within maneuver zone — head back toward destination
-                    // at moderate speed while turning.  dest_along is reliable here
-                    // (ship is meaningfully displaced from the destination).
-                    desired_magnitude = 2;
-                    direction = if dest_ahead {
-                        DesiredDirection::Forward
-                    } else {
-                        DesiredDirection::Backward
-                    };
-                    self.align_commit_active = false; // reset alignment commit when outside arrived zone
-                }
-
-                let reversing = direction == DesiredDirection::Backward;
-                if dist_to_dest < arrived_radius {
-                    // Inside arrived zone but heading wrong: pure heading alignment.
-                    desired_rudder = self.compute_rudder_to_heading(self.target.heading, reversing);
-                } else {
-                    // Outside arrived zone: steer toward the destination position so a
-                    // perpendicular or lateral offset is corrected.  Heading alignment
-                    // happens naturally once the ship is within arrived_radius.
-                    desired_rudder = self.compute_rudder_to_position(self.target.position, reversing);
-                }
             } else {
-                // Approach zone: decelerate toward destination.
-                // Steer toward the destination position (not just the arrival heading)
-                // so the ship doesn't sail past a destination that is perpendicular
-                // to its current heading.
-                let reversing_approach = self.target.prefer_reverse;
-                desired_rudder =
-                    self.compute_rudder_to_position(self.target.position, reversing_approach);
+                let to_dest = self.target.position - self.state.position;
+                let along = to_dest.x * self.state.heading.sin() + to_dest.y * self.state.heading.cos();
+                let astern = self.target.prefer_reverse || (along < 0.0 && !self.target.forbid_reverse);
+                desired_rudder = self.compute_rudder_to_position(self.target.position, astern);
                 desired_magnitude = self.compute_magnitude_for_approach(dist_to_dest);
-                direction = if reversing_approach {
-                    DesiredDirection::Backward
-                } else {
-                    DesiredDirection::Forward
-                };
+                direction = if astern { DesiredDirection::Backward } else { DesiredDirection::Forward };
             }
         } else if !path_exhausted {
             if direction == DesiredDirection::Backward {
-                // Waypoint behind in reverse zone: reverse toward it at full magnitude
-                desired_rudder = self.compute_rudder_to_position(steer_target, true);
+                let wp = self.current_path.waypoints[self.current_wp_index as usize];
+                desired_rudder = self.compute_rudder_to_position(wp, true);
                 desired_magnitude = 4;
             } else {
                 // Pure pursuit toward next waypoint — full speed forward
@@ -450,7 +341,7 @@ impl ShipNavigator {
                 // Full heading pursuit — keep ship moving so the rudder has authority.
                 if desired_magnitude < 2 {
                     desired_magnitude = 2;
-                    direction = DesiredDirection::Forward;
+                    direction = if self.target.prefer_reverse { DesiredDirection::Backward } else { DesiredDirection::Forward };
                 }
                 desired_throttle = self.resolve_throttle(direction, desired_magnitude);
             }
@@ -467,55 +358,6 @@ impl ShipNavigator {
         self.timing_avoidance_us = avoid_t0.elapsed().as_secs_f64() as f32 * 1.0e6;
         self.timing_steering_us = self.timing_avoidance_us;
 
-        // --- 4.1. Stuck / bow-in detection ---
-        // Detect when the navigator wants to reverse (destination is directly behind)
-        // but incoming shell threats keep overriding to forward candidates, keeping
-        // the ship bow-in toward the target it can't reach.
-        //
-        // Key insight: a forward turn-around does NOT trigger this — during a u-turn
-        // desired_throttle is forward, so nav and steering AGREE.  The conflict only
-        // accumulates when nav explicitly wants reverse AND threats keep choosing forward.
-        //
-        // Once the conflict persists long enough (scaled by the ship's turnaround time),
-        // stuck_override_active_ is set: shell threat budget is zeroed so the ship can
-        // push through the incoming fire to execute the reverse maneuver.  Torpedo
-        // threats still apply — the ship accepts shell risk, not torpedo risk.
-        {
-            let nav_wants_reverse = desired_throttle < 0;
-            let threat_overrode_forward = choice.throttle >= 0 && nav_wants_reverse;
-
-            // Scale threshold and override duration by the ship's turnaround time
-            let turnaround_time =
-                (PI as f32) * self.params.turning_circle_radius / self.params.max_speed.max(1.0);
-            let stuck_threshold = STUCK_MIN_SECS.max(turnaround_time * STUCK_TCR_FACTOR);
-            let override_dur = STUCK_OVERRIDE_MIN.max(turnaround_time * STUCK_OVERRIDE_FACTOR);
-
-            // Tick down active override
-            if self.stuck_override_timer > 0.0 {
-                self.stuck_override_timer -= delta;
-                if self.stuck_override_timer <= 0.0 {
-                    self.stuck_override_timer = 0.0;
-                    self.stuck_override_active = false;
-                }
-            }
-
-            if threat_overrode_forward && !self.stuck_override_active {
-                self.direction_conflict_timer += delta;
-                if self.direction_conflict_timer >= stuck_threshold {
-                    self.direction_conflict_timer = 0.0;
-                    self.stuck_override_active = true;
-                    self.stuck_override_timer = override_dur;
-                    // Clear dodge commitment — we're breaking through, not dodging
-                    self.dodge_committed_rudder = 0.0;
-                    self.dodge_commitment_timer = 0.0;
-                }
-            } else if !threat_overrode_forward {
-                // Progress being made: decay conflict timer at 2× rate
-                self.direction_conflict_timer =
-                    (self.direction_conflict_timer - delta * 2.0).max(0.0);
-            }
-        }
-
         let final_rudder = choice.rudder;
         let mut final_throttle = choice.throttle;
 
@@ -526,7 +368,7 @@ impl ShipNavigator {
         // the rudder discrepancy so the ship slows while the rudder moves into
         // position, giving tighter and more controlled turns.
         // Skip when: reversing or already slow.
-        if final_throttle > 1 {
+        if final_throttle > 1 && !choice.scored {
             let rudder_discrepancy = (final_rudder - self.state.current_rudder).abs();
             let discrepancy_threshold = 0.3f32; // below this, no reduction
             let discrepancy_full = 1.2f32; // at or above this, maximum reduction
@@ -543,6 +385,9 @@ impl ShipNavigator {
             }
         }
 
+        if final_throttle != 0 && self.out_throttle != 0 && (final_throttle < 0) != (self.out_throttle < 0) {
+            self.engine_commit_timer = (0.25 * self.params.acceleration_time).max(3.0);
+        }
         self.set_steering_output(final_rudder, final_throttle, choice.collision_imminent);
     }
 
@@ -550,6 +395,7 @@ impl ShipNavigator {
     // EMERGENCY state — grounded or critical collision
     // ========================================================================
     pub(crate) fn update_emergency(&mut self, _delta: f32) {
+        self.emergency_mode = "escape";
         let map_missing_or_unbuilt = match self.map.as_ref() {
             None => true,
             Some(m) => !m.bind().is_built(),
@@ -718,7 +564,7 @@ impl ShipNavigator {
             let mut min_sdf = f32::INFINITY;
             {
                 let m = self.map.as_ref().unwrap().bind();
-                for pt in &arc {
+                for pt in arc.iter().skip(1) {
                     let sdf = m.get_distance_impl(pt.position.x, pt.position.y);
                     if sdf < min_sdf {
                         min_sdf = sdf;
@@ -730,7 +576,7 @@ impl ShipNavigator {
                 best_min_sdf = min_sdf;
                 best_rudder = candidate_rudder;
                 best_throttle = throttle;
-                self.winning_arc = arc;
+                self.set_winning_arc(arc, candidate_rudder, throttle);
             }
         }
 
@@ -760,16 +606,46 @@ impl ShipNavigator {
             }
         }
 
-        // --- Exit condition: at destination with heading aligned — no need to escape ---
+        // --- Exit condition: at destination — no need to escape ---
         {
             let dist_to_dest_em = self.state.position.distance_to(self.target.position);
             let arrived_radius_em = self.target.hold_radius.max(self.params.ship_beam * 2.0);
-            let heading_error_em =
-                angle_difference(self.state.heading, self.target.heading).abs();
-            if dist_to_dest_em < arrived_radius_em && heading_error_em < self.target.heading_tolerance
-            {
+            if dist_to_dest_em < arrived_radius_em {
                 self.nav_state = NavState::Normal;
                 self.emergency_initialized = false;
+                return;
+            }
+        }
+
+        // Steering plans from a touching start, so off the rock is enough.
+        if self.allow_ram && self.emergency_touch && !self.grounded && sdf_here > 0.0 {
+            self.nav_state = NavState::Normal;
+            self.quick_exited = true;
+            self.emergency_initialized = false;
+            return;
+        }
+
+        // The escape below turns to resume a far route; a near waypoint astern is reached by backing to it.
+        let fwd = Vector2::new(self.state.heading.sin(), self.state.heading.cos());
+        if self.allow_ram && to_dest_len < self.params.turning_circle_radius * 3.0 && to_dest.dot(fwd) < 0.0 {
+            if let Some((r, arc)) = self.astern_to_route() {
+                self.winning_arc = arc;
+                self.emergency_mode = "astern_wp";
+                self.set_steering_output(r, -1, true);
+                return;
+            }
+        }
+        // In land, the way out is the way in: straight off whichever end went deeper.
+        if self.allow_ram && (self.grounded || sdf_here <= 0.0) {
+            let half = fwd * (self.params.ship_length * 0.5);
+            let (bow, stern) = {
+                let m = self.map.as_ref().unwrap().bind();
+                let at = |q: Vector2| m.hull_ground(self.draft, q.x, q.y);
+                (at(self.state.position + half), at(self.state.position - half))
+            };
+            if bow.min(stern) < 0.0 {
+                self.emergency_mode = "backout";
+                self.set_steering_output(0.0, if bow <= stern { -1 } else { 4 }, true);
                 return;
             }
         }
@@ -816,6 +692,34 @@ impl ShipNavigator {
     // Plan management
     // ========================================================================
 
+    /// Stamp the HPA graph from the subscribed detection field. False when
+    /// there is no subscription, so the circle stamp runs instead.
+    fn stamp_detection_field(&mut self) -> bool {
+        let Some(mut field) = self.detect_field.clone() else { return false };
+        if self.detect_team < 0 || self.detect_radius <= 0.0 {
+            return false;
+        }
+        let (cluster_size, ncx, ncz, sub_size, nsubx, nsubz) = {
+            let g = self.hpa_graph.as_ref().unwrap().bind();
+            (g.cluster_size, g.ncx, g.ncz, g.sub_size, g.nsubx, g.nsubz)
+        };
+        let version = field.bind().detect_version(self.detect_team) as i64;
+        self.last_exposure_us = 0.0;
+        if version != self.detect_synced_version || self.detect_exposure.len() != (ncx * ncz) as usize {
+            let t0 = Instant::now();
+            let mut f = field.bind_mut();
+            let (max, mean) = f.cluster_exposure_stats(self.detect_team, self.detect_radius, cluster_size, ncx, ncz, true);
+            self.detect_exposure = max;
+            self.detect_exposure_mean = mean;
+            self.detect_sub_exposure = f.cluster_exposure_stats(self.detect_team, self.detect_radius, sub_size, nsubx, nsubz, false).0;
+            self.detect_synced_version = version;
+            self.last_exposure_us = t0.elapsed().as_secs_f32() * 1.0e6;
+        }
+        let mut g = self.hpa_graph.as_mut().unwrap().bind_mut();
+        g.stamp_threat_costs(&self.detect_exposure, &self.detect_exposure_mean, &self.detect_sub_exposure, self.detect_gain, true);
+        true
+    }
+
     /// Synchronous HPA* planning, called from navigate_to().
     pub(crate) fn run_plan_sync(&mut self) {
         // Search at the hull's true minimum; buy sea room through the hug stand-off
@@ -838,15 +742,24 @@ impl ShipNavigator {
         // immediately before each query so the correct threats are stamped.
         // -----------------------------------------------------------------------
         if planner_ready {
+            let t_stamp = Instant::now();
             self.refresh_threats();
 
-            let threats_empty = self.threats.borrow().is_empty();
-            if !threats_empty {
+            let mode = if self.manual_threats.as_ref().is_some_and(|m| !m.is_empty()) {
                 let circles = self.threats.borrow().clone();
                 self.hpa_graph.as_mut().unwrap().bind_mut().stamp_threats(&circles);
+                "intent"
+            } else if self.stamp_detection_field() {
+                "detection"
+            } else if !self.threats.borrow().is_empty() {
+                let circles = self.threats.borrow().clone();
+                self.hpa_graph.as_mut().unwrap().bind_mut().stamp_threats(&circles);
+                "registry"
             } else {
                 self.hpa_graph.as_mut().unwrap().bind_mut().clear_threats();
-            }
+                "none"
+            };
+            let stamp_us = t_stamp.elapsed().as_secs_f32() * 1.0e6;
 
             // Bias the search toward the near field of the route already being
             // followed.  Two clips, and both matter.  Dropping the legs already
@@ -867,6 +780,7 @@ impl ShipNavigator {
             }
             let bias_opt = if bias_path.len() >= 2 { Some(&bias_path) } else { None };
 
+            let t_find = Instant::now();
             let mut pr = {
                 let g = self.hpa_graph.as_ref().unwrap().bind();
                 g.find_path(
@@ -877,10 +791,34 @@ impl ShipNavigator {
                     bias_opt,
                 )
             };
+            let find_us = t_find.elapsed().as_secs_f32() * 1.0e6;
             self.path_threat_relaxed = pr.valid && {
                 let g = self.hpa_graph.as_ref().unwrap().bind();
                 g.did_last_query_ignore_threats()
             };
+            {
+                let g = self.hpa_graph.as_ref().unwrap().bind();
+                let (queries, grid, local) = g.last_find_stats.get();
+                let d = &mut self.last_plan_breakdown;
+                d.clear();
+                d.set("mode", mode);
+                d.set("circles", self.threats.borrow().len() as i64);
+                d.set("blocked", g.threat_blocked_count as i64);
+                d.set("stamp_us", stamp_us);
+                d.set("exposure_us", if mode == "detection" { self.last_exposure_us } else { 0.0 });
+                d.set("find_us", find_us);
+                d.set("queries", queries as i64);
+                d.set("grid_fallbacks", grid as i64);
+                d.set("local_searches", local as i64);
+                d.set("valid", pr.valid);
+                d.set("relaxed", self.path_threat_relaxed);
+                d.set("fail", &g.get_last_fail_stage_name());
+                d.set("waypoints", pr.waypoints.len() as i64);
+                d.set("dist", self.state.position.distance_to(self.target.position));
+                d.set("stages", &g.stage_dict());
+                d.set("bias", &PackedVector2Array::from(bias_path.as_slice()));
+                d.set("hug_clearance", hug_clearance);
+            }
             if pr.valid && !pr.waypoints.is_empty() {
                 // Always end at the exact destination — HPA* snaps to grid nodes
                 // so the final grid node may not be target.position.

@@ -178,6 +178,9 @@ class Weapon:
 	var last_timer_text: String = ""
 	var last_angle_text: String = ""
 	var last_color: Color = Color(0, 0, 0, 0)
+	var last_pos: Vector2 = Vector2(INF, INF)
+	var last_fill: float = -1.0
+	var last_initial: float = -1.0
 
 # # Gun reload tracking
 # var gun_reload_bars: Array[ProgressBar] = []
@@ -218,12 +221,15 @@ var friendly_team_id: int = -1  # Will be set when camera_controller is availabl
 
 # Battle end screen
 var match_ended: bool = false
+const SCENARIO_EDITOR_SCENE := "res://src/port/scenario_editor/scenario_editor.tscn"
 var _options_menu: Control = null
 
 # Match timer (local countdown, corrected by server sync)
 var _local_time_remaining: float = -1.0  # -1 = not yet initialized
 var _last_seen_match_elapsed: float = -1.0  # last server elapsed we acted on
 const MATCH_TIMER_SYNC_THRESHOLD: float = 1.5  # seconds of drift before snapping
+var _friendly_points_label: Label
+var _enemy_points_label: Label
 
 # Floating damage accumulator (damage dealt, anchored to hit world position)
 const DAMAGE_ACCUM_WINDOW: float = 0.25
@@ -385,6 +391,8 @@ func _ready():
 		# _set_up_skill_indicators.call_deferred()
 
 	setup_team_tracker()
+	_friendly_points_label = _make_points_label(-130.0, Color(0.4, 0.8, 1.0), HORIZONTAL_ALIGNMENT_RIGHT)
+	_enemy_points_label = _make_points_label(50.0, Color(1.0, 0.5, 0.4), HORIZONTAL_ALIGNMENT_LEFT)
 
 	# Setup kill feed
 	_setup_kill_feed()
@@ -398,7 +406,15 @@ func _ready():
 	# Setup options menu
 	_options_menu = $OptionsMenu
 	_options_menu.get_node("Panel/VBox/ResumeButton").pressed.connect(_hide_options_menu)
-	_options_menu.get_node("Panel/VBox/QuitMatchButton").pressed.connect(_on_quit_match_pressed)
+	var quit_btn: Button = _options_menu.get_node("Panel/VBox/QuitMatchButton")
+	quit_btn.pressed.connect(_on_quit_match_pressed)
+	if GameSettings.from_scenario:
+		var scen_btn := Button.new()
+		scen_btn.text = "Return to Scenarios"
+		scen_btn.custom_minimum_size = quit_btn.custom_minimum_size
+		scen_btn.pressed.connect(_on_quit_match_pressed.bind(SCENARIO_EDITOR_SCENE))
+		quit_btn.add_sibling(scen_btn)
+		quit_btn.get_parent().move_child(scen_btn, quit_btn.get_index())
 	var _bw_check: CheckBox = _options_menu.get_node("Panel/VBox/BorderlessWindowCheck")
 	_bw_check.button_pressed = GameSettings.borderless_window
 	_bw_check.toggled.connect(_on_borderless_window_toggled)
@@ -414,9 +430,30 @@ func _unhandled_input(event: InputEvent) -> void:
 				_show_options_menu()
 			get_viewport().set_input_as_handled()
 
+func _make_points_label(offset_left: float, color: Color, align: HorizontalAlignment) -> Label:
+	var label := Label.new()
+	label.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
+	label.offset_left = offset_left
+	label.offset_right = offset_left + 80.0
+	label.offset_top = match_timer_label.offset_top
+	label.offset_bottom = match_timer_label.offset_bottom
+	label.horizontal_alignment = align
+	label.add_theme_font_size_override("font_size", 13)
+	label.add_theme_color_override("font_color", color)
+	top_center_panel.add_child(label)
+	return label
+
+func _update_match_points() -> void:
+	var my_team: int = 0
+	if camera_controller and camera_controller._ship:
+		my_team = camera_controller._ship.team.team_id
+	_friendly_points_label.text = str(server.teams[my_team].points)
+	_enemy_points_label.text = str(server.teams[1 - my_team].points)
+
 func _update_match_timer(delta: float) -> void:
 	if not server:
 		return
+	_update_match_points()
 
 	var server_remaining: float = server.get_match_time_remaining()
 
@@ -482,7 +519,7 @@ func _hide_options_menu() -> void:
 	if player_controller.mouse_captured:
 		Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 
-func _on_quit_match_pressed() -> void:
+func _on_quit_match_pressed(scene: String = "res://src/port/main_menu/main_menu.tscn") -> void:
 	match_ended = true  # Prevent _on_match_ended from redirecting to battle_end_screen
 	if server:
 		server.player_quit_match.rpc_id(1)
@@ -499,7 +536,7 @@ func _on_quit_match_pressed() -> void:
 		camera_controller.queue_free()
 	ProjectileManager.clear_all()
 	(TorpedoManager as _TorpedoManager).clear_all()
-	get_tree().change_scene_to_file.call_deferred("res://src/port/main_menu/main_menu.tscn")
+	get_tree().change_scene_to_file.call_deferred(scene)
 
 func _on_borderless_window_toggled(pressed: bool) -> void:
 	GameSettings.borderless_window = pressed
@@ -1008,6 +1045,7 @@ func setup_ship_ui(ship):
 	var ship_hp_label: Label
 	var target_indicator: ColorRect
 	var status_indicator: HBoxContainer
+	var spot_indicator: ColorRect
 
 	if is_enemy:
 		name_label = ship_container.get_node("EnemyNameLabel")
@@ -1024,6 +1062,17 @@ func setup_ship_ui(ship):
 		target_indicator = ship_container.get_node("FriendlyTargetIndicator")
 		status_indicator = ship_container.get_node("FriendlyStatus")
 		status_indicator.get_child(0).queue_free()
+		spot_indicator = ColorRect.new()
+		spot_indicator.color = SpectatorCamera.SPOT_COLOR
+		spot_indicator.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		spot_indicator.anchor_top = 1.0
+		spot_indicator.anchor_bottom = 1.0
+		spot_indicator.offset_left = -12.0
+		spot_indicator.offset_right = -2.0
+		spot_indicator.offset_top = -25.0
+		spot_indicator.offset_bottom = -15.0
+		spot_indicator.visible = false
+		ship_container.add_child(spot_indicator)
 
 	# Pre-build consumable status widgets once at registration so update_ship_ui
 	# only needs to toggle .visible and write label text — never add/remove nodes.
@@ -1068,8 +1117,9 @@ func setup_ship_ui(ship):
 				"count": widget.get_node("Box/CountLabel") as Label,
 				"timer": widget.get_node("Box/TimerLabel") as Label,
 			})
-		status_indicator.set_meta("consumable_mode", "normal")
 
+	SpectatorCamera.outline(name_label)
+	SpectatorCamera.outline(ship_hp_label)
 	# Set the ship name
 	name_label.text = ship.name
 	ship_hp_label.text = "%d/%d" % [ship.health_controller.current_hp, ship.health_controller.max_hp]
@@ -1093,6 +1143,7 @@ func setup_ship_ui(ship):
 		"hp_label": ship_hp_label,
 		"target_indicator": target_indicator,
 		"status": status_indicator,
+		"spot": spot_indicator,
 		"normal_icons": normal_icons,
 		"alt_widgets": alt_widgets,
 		"alt_refs": alt_refs,
@@ -1110,6 +1161,7 @@ func setup_ship_ui(ship):
 		# an identical string (and re-shaping the Label) every frame.
 		"hp_text_hp": ship.health_controller.current_hp,
 		"hp_text_max": ship.health_controller.max_hp,
+		"consumable_mode": "normal",
 	}
 
 func update_ship_ui(delta: float = 0.0):
@@ -1230,7 +1282,8 @@ func update_ship_ui(delta: float = 0.0):
 						bar.value = max(target, bar.value - DAMAGE_BAR_DROP_RATE * delta)
 
 			if ship.team.team_id == own_team_id: # friendly
-				var current_mode: String = ui.status.get_meta("consumable_mode", "")
+				ui.spot.visible = ship.visible_to_enemy
+				var current_mode: String = ui.get("consumable_mode", "")
 				var normal_icons: Array = ui["normal_icons"]
 				var alt_widgets: Array = ui["alt_widgets"]
 				var alt_refs: Array  = ui["alt_refs"]
@@ -1238,7 +1291,7 @@ func update_ship_ui(delta: float = 0.0):
 
 				# --- Mode switch: flip which widget set is visible, update container height ---
 				if current_mode != desired_mode:
-					ui.status.set_meta("consumable_mode", desired_mode)
+					ui["consumable_mode"] = desired_mode
 					if desired_mode == "alt":
 						ui.status.offset_top    = -52.0
 						ui.status.offset_bottom = -2.0
@@ -1271,7 +1324,9 @@ func update_ship_ui(delta: float = 0.0):
 				var is_targeted = (ship == current_secondary_target)
 				if ui.target_indicator.visible != is_targeted:
 					ui.target_indicator.visible = is_targeted
-				ui.target_indicator.get_child(0).text = target_glyph
+				if ui.get("target_glyph", "") != target_glyph:
+					ui["target_glyph"] = target_glyph
+					ui.target_indicator.get_child(0).text = target_glyph
 
 			# # Add pulsing animation to target indicator if targeted
 			# if is_targeted:
@@ -1283,7 +1338,10 @@ func update_ship_ui(delta: float = 0.0):
 			# the top of the loop, along with the visibility test).
 			ui.container.visible = ship.health_controller.is_alive()
 			var container_size = Vector2(90, 40) # Use template size
-			ui.container.position = screen_pos - Vector2(container_size.x / 2, container_size.y)
+			var container_pos: Vector2 = screen_pos - Vector2(container_size.x / 2, container_size.y)
+			if ui.get("container_pos", Vector2.INF) != container_pos:
+				ui["container_pos"] = container_pos
+				ui.container.position = container_pos
 			# Show lock-on icon when this ship is the active locked target
 			ui.lock_icon.visible = target_lock_enabled and locked_target == ship
 		else:
@@ -1873,13 +1931,12 @@ func update_gun_reload_bars():
 			var angle_rad = aim_dir.signed_angle_to(gun_forw, Vector3.UP)
 			var angle = rad_to_deg(angle_rad)
 
-			indicator.visible = true
 			var angle_text := "%.0f°" % absf(angle) if absf(angle) > 0.9 else ""
 			if angle_text != t.last_angle_text:
 				t.last_angle_text = angle_text
 				t.angle_label.text = angle_text
 
-			indicator.global_position = gun_indicator_pos - Vector2(angle * 4.0, 0)
+			var indicator_pos: Vector2 = gun_indicator_pos - Vector2(angle * 4.0, 0)
 
 			var color_mod: float
 			var color: Color
@@ -1901,21 +1958,20 @@ func update_gun_reload_bars():
 				bar.self_modulate = color
 				progress_tex.tint_progress = color
 
+			# Was set true then false every tick for non-current weapons: two real visibility flips.
+			indicator.visible = is_current
 			if not is_current:
-				indicator.visible = false
 				continue
-
 
 			var closest: Weapon = null
 			# Avoid overlapping indicators
-			var indicator_pos: Vector2 = indicator.global_position
 			for other: Weapon in already_drawn:
-				if indicator_pos.distance_squared_to(other.indicator.global_position) < 36.0:
+				if indicator_pos.distance_squared_to(other.last_pos) < 36.0:
 					closest = other
 					break
 			if closest:
 				t.angle_label.visible = false
-				indicator.global_position = closest.indicator.global_position
+				indicator_pos = closest.last_pos
 				if overlapping.has(closest):
 					overlapping[closest].append(t)
 				else:
@@ -1927,19 +1983,25 @@ func update_gun_reload_bars():
 				var angle_idx = 0
 				var start = gap / 2.0
 				for k: Weapon in cluster:
-					var initial_angle: float = start + angle_idx * (step + gap)
-					k.under_tex.radial_fill_degrees = step
-					k.under_tex.radial_initial_angle = initial_angle
-					k.progress_tex.radial_fill_degrees = step
-					k.progress_tex.radial_initial_angle = initial_angle
+					_set_radial(k, step, start + angle_idx * (step + gap))
 					angle_idx += 1
 			else:
 				t.angle_label.visible = true
-				under_tex.radial_fill_degrees = 360
-				under_tex.radial_initial_angle = 0
-				progress_tex.radial_fill_degrees = 360
-				progress_tex.radial_initial_angle = 0
+				_set_radial(t, 360.0, 0.0)
+			if indicator_pos != t.last_pos:
+				t.last_pos = indicator_pos
+				indicator.global_position = indicator_pos
 			already_drawn.append(t)
+
+func _set_radial(w: Weapon, fill: float, initial: float) -> void:
+	if fill == w.last_fill and initial == w.last_initial:
+		return
+	w.last_fill = fill
+	w.last_initial = initial
+	w.under_tex.radial_fill_degrees = fill
+	w.under_tex.radial_initial_angle = initial
+	w.progress_tex.radial_fill_degrees = fill
+	w.progress_tex.radial_initial_angle = initial
 
 # Property setters to automatically update UI when values change
 func set_time_to_target(value: float):
@@ -2334,7 +2396,7 @@ func _on_sniper_reticle_draw() -> void:
 		return  # Only draw in sniper mode
 
 	# Calculate distance traveled by a target moving at 10 knots during shell flight time
-	var knot_10 = 10.0 * 0.514444 * ShipMovementV2.SHIP_SPEED_MODIFIER  # 10 knots in m/s (scaled)
+	var knot_10 = 10.0 * 0.514444 * ShipMovementV4.SHIP_SPEED_MODIFIER  # 10 knots in m/s (scaled)
 	var _distance_traveled = knot_10 * time_to_target  # Used for reference/debugging
 	var distance_to_target_m = distance_to_target
 
@@ -2368,7 +2430,7 @@ func _on_sniper_reticle_draw() -> void:
 		var speed = 10
 		while true:
 			# Calculate distance traveled at this speed during shell flight time
-			var speed_ms = speed * 0.514444 * ShipMovementV2.SHIP_SPEED_MODIFIER  # knots to m/s with empirical correction
+			var speed_ms = speed * 0.514444 * ShipMovementV4.SHIP_SPEED_MODIFIER  # knots to m/s with empirical correction
 			var lead_distance = speed_ms * time_to_target
 
 			# Convert world distance to screen pixels using FOV and distance

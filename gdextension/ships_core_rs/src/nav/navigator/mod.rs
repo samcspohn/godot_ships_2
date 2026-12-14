@@ -4,15 +4,21 @@ use std::collections::BTreeMap;
 
 use crate::nav::hpa::HpaGraph;
 use crate::nav::map::NavigationMap;
+use crate::nav::reach::ReachField;
+use crate::nav::ships::{ShipList, ShipRegistry, ShipSnap};
 use crate::nav::threat::ThreatRegistry;
 use crate::nav::types::{
-    ArcPoint, DynamicObstacle, IncomingShell, NavState, NavTarget, PathResult, ShipParams,
-    ShipState, ThreatCircle,
+    ArcPoint, DynamicObstacle, NavState, NavTarget, PathResult, ShipParams,
+    ShipState, ThreatCircle, throttle_to_speed_fraction,
 };
 
 mod api;
 mod arc;
+pub(crate) mod hull;
 mod path;
+mod rollout;
+mod search;
+mod ships_avoid;
 mod steering;
 mod update;
 
@@ -28,14 +34,12 @@ pub const PATH_FAIL_WARN_INTERVAL: f32 = 5.0;
 pub const DODGE_COMMITMENT_DURATION: f32 = 0.5;
 pub const DODGE_COMMITMENT_BIAS: f32 = 150.0;
 
-// The shared nav-second budget these two constants used to define is gone.
-// SHELL_NAV_BUDGET (50 s) let a bot throw away a kilometre of travel per salvo,
-// and TORPEDO_NAV_BUDGET (500 s) was added to it whenever ANY torpedo existed
-// anywhere -- harmless or not -- which inflated the shell budget elevenfold and
-// left the optimiser effectively unconstrained.  Torpedoes now hard-override
-// instead of outbidding, so neither budget has a meaning.
-pub const SHELL_TIME_TOLERANCE: f32 = 2.0;
+
 pub const SOFT_TERRAIN_PENALTY: f32 = 15.0;
+pub(crate) fn ram_cost_s() -> f32 {
+    static C: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("SHIPS_RAM_COST").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0))
+}
 
 /// Preferred stand-off on top of hull clearance. The corridor is searched at
 /// the hull's true minimum — padding the *search* does not buy margin, it
@@ -55,18 +59,9 @@ pub const SWITCH_FORK_TCR: f32 = 2.0;
 pub const SWITCH_COMMIT_TCR: f32 = 10.0;
 pub const PATH_CLEAR_MAX_SEGMENTS: i32 = 32;
 
-// --- Stuck / bow-in detection ---
-pub const STUCK_TCR_FACTOR: f32 = 0.25;
-pub const STUCK_MIN_SECS: f32 = 5.0;
-pub const STUCK_OVERRIDE_FACTOR: f32 = 0.20;
-pub const STUCK_OVERRIDE_MIN: f32 = 4.0;
-
-pub const ALIGN_BOUNCE_RADIUS_DEFAULT: f32 = 30.0;
 pub const PARKED_SPEED_THRESHOLD: f32 = 10.0;
 
 pub const TORPEDO_VIRTUAL_CALIBER: f32 = 2000.0;
-pub const GRAZE_MIN_FACTOR: f32 = 0.15;
-pub const BOW_STERN_CLIP_START: f32 = 0.80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -89,6 +84,41 @@ pub mod path_fail_reason {
     pub const NO_ROUTE_BLIND: i32 = 5;
 }
 
+/// A scored plan replayed on later updates while the ship sails it as predicted.
+#[derive(Clone, Copy)]
+pub(crate) struct SteerCache {
+    pub choice: SteeringChoice,
+    pub at: f32,
+    pub commit_t: f32,
+    /// The plan's first end-on touch; it is searched again there.
+    pub ram_t: f32,
+    pub aim: Option<Vector2>,
+    pub follow_throttle: i32,
+    pub desired_throttle: i32,
+    pub wp: Vector2,
+    pub target: Vector2,
+    pub target_heading: f32,
+    pub hold_radius: f32,
+    pub heading_weight: f32,
+    pub prefer_reverse: bool,
+    pub forbid_reverse: bool,
+}
+
+/// What replays need to re-simulate winning_arc: start rudder/speed/drift, then the
+/// arc's commanded rudder and throttle until turn_t, then straight until end_t.
+#[derive(Clone, Copy, Default)]
+pub struct ArcInputs {
+    pub rudder0: f32,
+    pub speed0: f32,
+    pub lateral0: f32,
+    pub rudder: f32,
+    pub throttle: i32,
+    pub turn_t: f32,
+    pub end_t: f32,
+    pub power0: f32,
+    pub yaw0: f32,
+}
+
 /// Output of select_best_steering.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SteeringChoice {
@@ -96,17 +126,13 @@ pub struct SteeringChoice {
     pub throttle: i32,
     /// True if any threat was detected.
     pub collision_imminent: bool,
+    /// Picked by simulated scoring; its throttle is part of the plan.
+    pub scored: bool,
 }
 
-/// Threat score returned by score_arc_shell_threat. Shell and torpedo scores
-/// stay separate because they are now consumed by different mechanisms: the
-/// torpedo score drives a hard override of navigation, while the shell score is
-/// only a tiebreak WITHIN that override (SkillEvade owns shell evasion the rest
-/// of the time).
+/// Torpedo hits along an arc, from score_arc_torpedo_threat; they hard-override navigation.
 #[derive(Clone, Copy, Debug)]
 pub struct ThreatEval {
-    /// Dimensionless: sum of cal_weight * angle_factor for hitting shells.
-    pub shell_score: f32,
     /// Dimensionless: cal_weight for any torpedo intersection.
     pub torpedo_score: f32,
     /// Arc time of the EARLIEST torpedo intersection, `INFINITY` when none.
@@ -118,7 +144,7 @@ pub struct ThreatEval {
 
 impl Default for ThreatEval {
     fn default() -> Self {
-        Self { shell_score: 0.0, torpedo_score: 0.0, torpedo_time: f32::INFINITY }
+        Self { torpedo_score: 0.0, torpedo_time: f32::INFINITY }
     }
 }
 
@@ -164,6 +190,8 @@ pub struct ShipNavigator {
     pub(crate) timing_update_us: f32,
     pub(crate) timing_avoidance_us: f32,
     pub(crate) timing_plan_us: f32,
+    pub(crate) last_plan_breakdown: VarDictionary,
+    pub(crate) last_exposure_us: f32,
     pub(crate) timing_steering_us: f32,
     /// 0 = none (all non-zero codes currently unused).
     pub(crate) timing_replan_reason: i32,
@@ -217,9 +245,10 @@ pub struct ShipNavigator {
 
     /// Debug visualization: the actual simulated arc that won scoring.
     pub(crate) winning_arc: Vec<ArcPoint>,
+    pub(crate) winning_arc_inputs: ArcInputs,
 
     /// BTreeMap, not HashMap: three call sites iterate this and are order-sensitive
-    /// (the torpedo-score float sum in score_arc_shell_threat, the strict `<`
+    /// (the torpedo-score float sum in score_arc_torpedo_threat, the strict `<`
     /// first-wins tie-break in check_arc_obstacles_detailed, and the output order
     /// of get_debug_torpedo_threat_points). Rust's HashMap randomises iteration
     /// order per process, which would make those non-reproducible run to run;
@@ -230,28 +259,54 @@ pub struct ShipNavigator {
     /// when the ship is effectively stationary: a parked ship holding position
     /// should not dodge approaching friendlies — the moving ship gives way.
     pub(crate) skip_ship_obstacles: bool,
+    pub(crate) ship_source: Option<ShipList>,
+    pub(crate) own_ship_id: i64,
+    pub(crate) own_team: i32,
+    /// Ships near and visible this frame (refresh_ships).
+    pub(crate) ships: Vec<ShipSnap>,
 
     /// 0.0 = dead, 1.0 = full HP.
     pub(crate) health_fraction: f32,
 
     pub(crate) dodge_committed_rudder: f32,
     pub(crate) dodge_commitment_timer: f32,
+    /// Heading-change side of a big turn in progress (+1 raises heading), 0 none.
+    pub(crate) steer_cache: Option<SteerCache>,
+    /// Seconds of update() deltas, for steer_cache age.
+    pub(crate) steer_clock: f32,
+    /// Seconds the engine order keeps its direction after reversing.
+    pub(crate) engine_commit_timer: f32,
     /// True on the last `select_best_steering` when a torpedo threatened at
-    /// least one candidate arc, i.e. navigation was hard-overridden.  Read by
-    /// SkillEvade, which stands its speed scalar down while it holds -- the
-    /// navigator has planned a specific arc and scaling its throttle behind its
-    /// back would invalidate the very dodge it just solved for.
+    /// least one candidate arc, i.e. navigation was hard-overridden; stance's
+    /// throttle cap stands down so it cannot spoil the dodge.
     pub(crate) torpedo_override_active: bool,
+    /// Steering may plan through end-on touches of land.
+    pub(crate) allow_ram: bool,
+    pub(crate) rest: Option<Box<search::RestTable>>,
+    pub(crate) last_move: Option<(search::Move, f32)>,
+    pub steer_goal: &'static str,
+    /// Lab A/B: false sends stance headings and at-target stops to the candidate list.
+    pub(crate) search_heading: bool,
+    /// Match A/B: every goal goes to the candidate list.
+    pub search_off: bool,
+    pub trace: bool,
+    /// steer_clock when a plan touching land end-on was last chosen.
+    pub(crate) ram_at: f32,
+    /// The emergency began on land contact (not forced by the behaviour layer).
+    pub(crate) emergency_touch: bool,
+    pub(crate) quick_exited: bool,
+    /// Which emergency driver steered this tick: escape / astern_wp / backout.
+    pub(crate) emergency_mode: &'static str,
+    /// Last steering pass: plans stopped by a side-on touch, plans driving through end-on touches.
+    pub(crate) steer_rejects: (u16, u16),
+    /// Keel depth (m) hull contact is tested at; 0 tests plain land.
+    pub(crate) draft: f32,
+    /// Last steering pass: which path decided, and the best ahead / astern costs it scored.
+    pub(crate) steer_why: &'static str,
+    pub(crate) steer_costs: (f32, f32),
 
-    pub(crate) direction_conflict_timer: f32,
-    pub(crate) stuck_override_active: bool,
-    pub(crate) stuck_override_timer: f32,
 
-    pub(crate) align_committed_dir: DesiredDirection,
-    pub(crate) align_commit_pos: Vector2,
-    pub(crate) align_commit_active: bool,
 
-    pub(crate) incoming_shells: Vec<IncomingShell>,
 
     // --- Enemy threat circles (for stealth pathfinding) ---
     pub(crate) threat_registry: Option<Gd<ThreatRegistry>>,
@@ -263,6 +318,18 @@ pub struct ShipNavigator {
     pub(crate) threats: RefCell<Vec<ThreatCircle>>,
     /// 0 = never synced.
     pub(crate) threat_synced_version: Cell<u64>,
+    /// Circles a skill routes around; replace the registry and the field while set.
+    pub(crate) manual_threats: Option<Vec<ThreatCircle>>,
+    /// Detection field subscription: routes are priced by the team's
+    /// detection distance against this ship's concealment radius.
+    pub(crate) detect_field: Option<Gd<ReachField>>,
+    pub(crate) detect_team: i32,
+    pub(crate) detect_radius: f32,
+    pub(crate) detect_gain: f32,
+    pub(crate) detect_exposure: std::sync::Arc<Vec<f32>>,
+    pub(crate) detect_exposure_mean: std::sync::Arc<Vec<f32>>,
+    pub(crate) detect_sub_exposure: std::sync::Arc<Vec<f32>>,
+    pub(crate) detect_synced_version: i64,
 
     // --- Path stickiness instrumentation ---
     pub(crate) path_switch_count: i32,
@@ -299,6 +366,8 @@ impl IRefCounted for ShipNavigator {
             timing_update_us: 0.0,
             timing_avoidance_us: 0.0,
             timing_plan_us: 0.0,
+            last_plan_breakdown: VarDictionary::new(),
+            last_exposure_us: 0.0,
             timing_steering_us: 0.0,
             timing_replan_reason: 0,
             timing_plan_phase_val: 0,
@@ -339,24 +408,49 @@ impl IRefCounted for ShipNavigator {
             perf_last_steering_short_arc_rejects: 0,
             perf_last_steering_arc_points_simulated: 0,
             winning_arc: Vec::new(),
+            winning_arc_inputs: ArcInputs::default(),
             obstacles: BTreeMap::new(),
             skip_ship_obstacles: false,
+            ship_source: None,
+            own_ship_id: 0,
+            own_team: -1,
+            ships: Vec::new(),
             health_fraction: 1.0,
             dodge_committed_rudder: 0.0,
             dodge_commitment_timer: 0.0,
+            steer_cache: None,
+            steer_clock: 0.0,
+            engine_commit_timer: 0.0,
             torpedo_override_active: false,
-            direction_conflict_timer: 0.0,
-            stuck_override_active: false,
-            stuck_override_timer: 0.0,
-            align_committed_dir: DesiredDirection::Forward,
-            align_commit_pos: Vector2::ZERO,
-            align_commit_active: false,
-            incoming_shells: Vec::new(),
+            allow_ram: false,
+            rest: None,
+            last_move: None,
+            steer_goal: "",
+            search_heading: true,
+            search_off: false,
+            trace: false,
+            ram_at: f32::NEG_INFINITY,
+            emergency_touch: false,
+            quick_exited: false,
+            emergency_mode: "escape",
+            steer_rejects: (0, 0),
+            draft: 0.0,
+            steer_why: "none",
+            steer_costs: (f32::INFINITY, f32::INFINITY),
             threat_registry: None,
             threat_team: -1,
             threat_radius: 0.0,
             threats: RefCell::new(Vec::new()),
             threat_synced_version: Cell::new(0),
+            manual_threats: None,
+            detect_field: None,
+            detect_team: -1,
+            detect_radius: 0.0,
+            detect_gain: 0.0,
+            detect_exposure: std::sync::Arc::new(Vec::new()),
+            detect_exposure_mean: std::sync::Arc::new(Vec::new()),
+            detect_sub_exposure: std::sync::Arc::new(Vec::new()),
+            detect_synced_version: -1,
             path_switch_count: 0,
             path_switch_rejected: 0,
             path_last_divergence: 0.0,
@@ -397,6 +491,23 @@ impl ShipNavigator {
     }
 
     #[func]
+    fn get_clearance(&self) -> f32 {
+        self.get_ship_clearance()
+    }
+
+    /// Builds the graph's water regions for this hull's clearance now, at
+    /// load, instead of inside its first plan. Needs the graph and ship params.
+    #[func]
+    fn prepare_regions(&self) {
+        if let Some(g) = &self.hpa_graph {
+            let g = g.bind();
+            if g.is_built() {
+                g.region_labels(self.get_ship_clearance());
+            }
+        }
+    }
+
+    #[func]
     fn get_hpa_graph(&self) -> Option<Gd<HpaGraph>> {
         self.hpa_graph.clone()
     }
@@ -416,6 +527,43 @@ impl ShipNavigator {
     }
 
     #[func]
+    fn set_allow_ram(&mut self, on: bool) {
+        self.allow_ram = on;
+    }
+
+    /// Closed loop: this navigator steers its own hull model against its map for `seconds` from the fed state.
+    /// Per tick: x, z, heading, speed, grounded, rudder, throttle, bouncing, emergency.
+    #[func]
+    fn drive_check(&mut self, seconds: f32, trace: bool) -> PackedFloat32Array {
+        let mut out = Vec::new();
+        let Some(map) = self.map.clone() else { return PackedFloat32Array::new() };
+        let mut h = self.hull_now();
+        let mut grounded = self.grounded;
+        let dt = hull::PHYSICS_DT;
+        let mut t = 0.0;
+        while t < seconds {
+            let power = throttle_to_speed_fraction(self.out_throttle);
+            {
+                let m = map.bind();
+                h.step_land(&self.params, self.out_rudder, power, dt, &mut grounded, &|q: Vector2| m.hull_land(self.draft, q.x, q.y));
+            }
+            self.grounded = grounded;
+            self.state = ShipState { position: h.pos, velocity: h.vel, heading: h.heading, angular_velocity_y: h.yaw,
+                current_rudder: h.rudder, current_speed: h.speed(), engine_power: h.power };
+            self.update(dt);
+            t += dt;
+            if trace && !matches!(self.steer_why, "cached" | "safe") {
+                let wp = self.current_path.waypoints.get(self.current_wp_index.max(0) as usize).copied().unwrap_or(self.target.position);
+                godot_print!("  t={t:5.1} why={} side/ram={:?} wp=({:.0},{:.0}) out=({:.2},{}) costs=({:.0},{:.0})", self.steer_why, self.steer_rejects,
+                    wp.x, wp.y, self.out_rudder, self.out_throttle, self.steer_costs.0, self.steer_costs.1);
+            }
+            out.extend_from_slice(&[h.pos.x, h.pos.y, h.heading, h.speed(), grounded as u8 as f32, self.out_rudder,
+                self.out_throttle as f32, self.ramming() as u8 as f32, (self.nav_state == NavState::Emergency) as u8 as f32]);
+        }
+        PackedFloat32Array::from(&out[..])
+    }
+
+    #[func]
     fn get_rudder(&self) -> f32 {
         self.out_rudder
     }
@@ -426,7 +574,7 @@ impl ShipNavigator {
     }
 
     #[func]
-    fn get_nav_state(&self) -> i32 {
+    pub fn get_nav_state(&self) -> i32 {
         self.nav_state as i32
     }
 
@@ -447,7 +595,7 @@ impl ShipNavigator {
     }
 
     #[func]
-    fn get_path_failure_count(&self) -> i32 {
+    pub fn get_path_failure_count(&self) -> i32 {
         self.path_fail_count
     }
 
@@ -457,7 +605,7 @@ impl ShipNavigator {
     }
 
     #[func]
-    fn get_last_path_failure_reason_name(&self) -> GString {
+    pub fn get_last_path_failure_reason_name(&self) -> GString {
         GString::from(Self::path_fail_reason_name(self.path_fail_reason))
     }
 
@@ -484,6 +632,12 @@ impl ShipNavigator {
     #[func]
     fn get_timing_plan_us(&self) -> f32 {
         self.timing_plan_us
+    }
+
+    /// Where the last navigate_to's time went.
+    #[func]
+    fn get_last_plan_breakdown(&self) -> VarDictionary {
+        self.last_plan_breakdown.clone()
     }
 
     #[func]
@@ -529,6 +683,7 @@ impl ShipNavigator {
         ship_beam: f32,
         turn_speed_loss: f32,
         linear_drag: f32,
+        #[opt(default = 0.8)] turn_tightening: f32,
     ) {
         self.set_ship_params_impl(
             turning_circle_radius,
@@ -541,6 +696,7 @@ impl ShipNavigator {
             ship_beam,
             turn_speed_loss,
             linear_drag,
+            turn_tightening,
         );
     }
 
@@ -554,6 +710,7 @@ impl ShipNavigator {
         current_rudder: f32,
         current_speed: f32,
         delta: f32,
+        #[opt(default = f32::NAN)] engine_power: f32,
     ) {
         self.set_state_impl(
             position,
@@ -562,8 +719,14 @@ impl ShipNavigator {
             angular_velocity_y,
             current_rudder,
             current_speed,
+            engine_power,
             delta,
         );
+    }
+
+    #[func]
+    fn set_search_heading(&mut self, on: bool) {
+        self.search_heading = on;
     }
 
     #[func]
@@ -575,6 +738,7 @@ impl ShipNavigator {
         #[opt(default = 0.2618)] heading_tolerance: f32,
         #[opt(default = 0.0)] heading_weight: f32,
         #[opt(default = false)] prefer_reverse: bool,
+        #[opt(default = false)] forbid_reverse: bool,
     ) {
         self.navigate_to_impl(
             target,
@@ -583,6 +747,7 @@ impl ShipNavigator {
             heading_tolerance,
             heading_weight,
             prefer_reverse,
+            forbid_reverse,
         );
     }
 
@@ -624,29 +789,12 @@ impl ShipNavigator {
         self.clear_obstacles_impl();
     }
 
+    /// Every ship in the match; this navigator avoids those near it, friendly or spotted.
     #[func]
-    fn clear_incoming_shells(&mut self) {
-        self.incoming_shells.clear();
-    }
-
-    #[func]
-    fn add_incoming_shell(
-        &mut self,
-        id: i64,
-        landing_pos: Vector2,
-        time_remaining: f32,
-        caliber: f32,
-        landing_dir: Vector2,
-        threat_half_len: f32,
-    ) {
-        self.incoming_shells.push(IncomingShell::new(
-            id as i32,
-            landing_pos,
-            time_remaining,
-            caliber,
-            landing_dir,
-            threat_half_len,
-        ));
+    fn set_ship_registry(&mut self, registry: Option<Gd<ShipRegistry>>, own_id: i64, team: i32) {
+        self.ship_source = registry.map(|r| r.bind().ships.clone());
+        self.own_ship_id = own_id;
+        self.own_team = team;
     }
 
     #[func]
@@ -659,13 +807,55 @@ impl ShipNavigator {
         self.clear_threat_source_impl();
     }
 
+    /// Walls the route out of these circles (with line of sight to their
+    /// centre) until cleared; the registry and field sources stand aside.
+    #[func]
+    fn set_threat_circles(&mut self, origins: PackedVector2Array, radii: PackedFloat32Array) {
+        let circles: Vec<ThreatCircle> = origins.as_slice().iter().zip(radii.as_slice())
+            .filter(|(_, &r)| r > 0.0)
+            .enumerate()
+            .map(|(i, (&o, &r))| ThreatCircle::new(i as i32, o, r))
+            .collect();
+        *self.threats.borrow_mut() = circles.clone();
+        self.manual_threats = Some(circles);
+    }
+
+    #[func]
+    fn clear_threat_circles(&mut self) {
+        if self.manual_threats.take().is_some() {
+            self.threats.borrow_mut().clear();
+            self.threat_synced_version.set(0);
+        }
+    }
+
+    /// Route against `field`'s detection grid for `team_id`, spotted below
+    /// `radius`. `gain` prices a threatened cluster step (0 or INF walls it).
+    #[func]
+    fn set_detection_source(&mut self, field: Option<Gd<ReachField>>, team_id: i32, radius: f32, gain: f32) {
+        self.detect_field = field;
+        self.detect_team = team_id;
+        self.detect_radius = radius;
+        self.detect_gain = gain;
+        self.detect_synced_version = -1;
+    }
+
+    #[func]
+    fn clear_detection_source(&mut self) {
+        self.detect_field = None;
+        self.detect_team = -1;
+        self.detect_synced_version = -1;
+        self.detect_exposure = std::sync::Arc::new(Vec::new());
+        self.detect_exposure_mean = std::sync::Arc::new(Vec::new());
+        self.detect_sub_exposure = std::sync::Arc::new(Vec::new());
+    }
+
     #[func]
     fn clear_path_failures(&mut self) {
         self.clear_path_failures_impl();
     }
 
     #[func]
-    fn get_current_path(&self) -> PackedVector3Array {
+    pub fn get_current_path(&self) -> PackedVector3Array {
         self.get_current_path_impl()
     }
 
@@ -675,7 +865,7 @@ impl ShipNavigator {
     }
 
     #[func]
-    fn get_current_waypoint(&self) -> Vector3 {
+    pub fn get_current_waypoint(&self) -> Vector3 {
         self.get_current_waypoint_impl()
     }
 
@@ -694,6 +884,84 @@ impl ShipNavigator {
         self.get_debug_threat_clusters_impl()
     }
 
+    /// Ship params then ArcInputs, for simulate_debug_arc.
+    #[func]
+    fn get_debug_arc_inputs(&self) -> PackedFloat32Array {
+        let (p, a) = (&self.params, &self.winning_arc_inputs);
+        PackedFloat32Array::from(&[
+            p.turning_circle_radius, p.rudder_response_time, p.acceleration_time, p.max_speed,
+            p.reverse_speed_ratio, p.ship_length, p.ship_beam, p.turn_speed_loss,
+            a.rudder0, a.speed0, a.lateral0, a.rudder, a.throttle as f32, a.turn_t, a.end_t,
+            a.power0, a.yaw0, p.turn_tightening, p.linear_drag,
+        ][..])
+    }
+
+    /// Rebuilds get_predicted_trajectory from get_debug_arc_inputs at a given pose.
+    #[func]
+    fn simulate_debug_arc(inputs: PackedFloat32Array, position: Vector3, heading: f32) -> PackedVector3Array {
+        let mut out = PackedVector3Array::new();
+        let v = inputs.as_slice();
+        if v.len() < 15 || v[14] <= 0.0 {
+            return out;
+        }
+        let p = ShipParams {
+            turning_circle_radius: v[0], rudder_response_time: v[1], acceleration_time: v[2], max_speed: v[3],
+            reverse_speed_ratio: v[4], ship_length: v[5], ship_beam: v[6], turn_speed_loss: v[7],
+            ..ShipParams::default()
+        };
+        let opt = |i: usize, d: f32| v.get(i).copied().unwrap_or(d);
+        let p = ShipParams { turn_tightening: opt(17, 0.8), linear_drag: opt(18, 0.1), ..p };
+        let fwd = Vector2::new(heading.sin(), heading.cos());
+        let start = hull::Hull {
+            pos: Vector2::new(position.x, position.z),
+            vel: fwd * v[9] + Vector2::new(fwd.y, -fwd.x) * v[10],
+            heading,
+            yaw: opt(16, 0.0),
+            rudder: v[8],
+            power: opt(15, v[9] / p.max_speed.max(0.1)),
+        };
+        let clearance = (p.ship_length as f64 / 2.0 + p.ship_beam as f64) as f32;
+        let arc = arc::integrate_arc(&p, start, v[11], throttle_to_speed_fraction(v[12] as i32), clearance, f32::MAX, v[13]);
+        for pt in &arc {
+            out.push(Vector3::new(pt.position.x, 0.0, pt.position.y));
+        }
+        if let Some(last) = arc.last().copied() {
+            let fwd = Vector2::new(last.heading.sin(), last.heading.cos());
+            let mut t = last.time;
+            while t + ships_avoid::EXTEND_DT <= v[14] + 1e-3 {
+                t += ships_avoid::EXTEND_DT;
+                let q = last.position + fwd * (last.speed * (t - last.time));
+                out.push(Vector3::new(q.x, 0.0, q.y));
+            }
+        }
+        out
+    }
+
+    /// Hull model check: params [tcr, rudder_t, accel_t, max_speed, length, turn_loss, linear_drag, tightening],
+    /// start [x, z, vx, vz, heading, yaw, rudder, power], commands (rudder, power) per physics tick.
+    /// Returns (x, z, heading, speed) per tick.
+    #[func]
+    fn simulate_hull(params: PackedFloat32Array, start: PackedFloat32Array, commands: PackedFloat32Array) -> PackedFloat32Array {
+        let (q, s) = (params.as_slice(), start.as_slice());
+        let mut out = PackedFloat32Array::new();
+        if q.len() < 8 || s.len() < 8 {
+            return out;
+        }
+        let p = ShipParams {
+            turning_circle_radius: q[0], rudder_response_time: q[1], acceleration_time: q[2], max_speed: q[3],
+            ship_length: q[4], turn_speed_loss: q[5], linear_drag: q[6], turn_tightening: q[7],
+            ..ShipParams::default()
+        };
+        let mut h = hull::Hull {
+            pos: Vector2::new(s[0], s[1]), vel: Vector2::new(s[2], s[3]), heading: s[4], yaw: s[5], rudder: s[6], power: s[7],
+        };
+        for c in commands.as_slice().chunks_exact(2) {
+            h.step(&p, c[0], c[1], hull::PHYSICS_DT);
+            out.extend_array(&PackedFloat32Array::from(&[h.pos.x, h.pos.y, h.heading, h.speed()][..]));
+        }
+        out
+    }
+
     #[func]
     fn get_debug_torpedo_threat_points(&self) -> VarArray {
         self.get_debug_torpedo_threat_points_impl()
@@ -705,6 +973,11 @@ impl ShipNavigator {
     }
 
     #[func]
+    fn get_threat_circles(&self) -> PackedVector3Array {
+        self.get_threat_circles_impl()
+    }
+
+    #[func]
     fn debug_stamp_threats(&mut self) {
         self.debug_stamp_threats_impl();
     }
@@ -712,6 +985,31 @@ impl ShipNavigator {
     #[func]
     fn adjust_destination_for_threats(&self, ship_pos: Vector2, dest: Vector2) -> VarDictionary {
         self.adjust_destination_for_threats_impl(ship_pos, dest)
+    }
+
+    /// True when `point` is unusable as a destination: inside terrain at
+    /// `clearance` (the hull clearance when 0), or inside a cluster this
+    /// navigator's threat layer blocks. Off-map points read as terrain.
+    #[func]
+    fn is_point_blocked(&self, point: Vector2, #[opt(default = 0.0)] clearance: f32) -> bool {
+        let (in_terrain, threatened) = self.point_blocking_impl(point, clearance);
+        in_terrain || threatened
+    }
+
+    /// is_point_blocked with the reason kept apart:
+    /// `{in_terrain, threatened, blocked}`.
+    #[func]
+    fn get_point_blocking(
+        &self,
+        point: Vector2,
+        #[opt(default = 0.0)] clearance: f32,
+    ) -> VarDictionary {
+        let (in_terrain, threatened) = self.point_blocking_impl(point, clearance);
+        let mut d = VarDictionary::new();
+        d.set("in_terrain", in_terrain);
+        d.set("threatened", threatened);
+        d.set("blocked", in_terrain || threatened);
+        d
     }
 
     #[func]

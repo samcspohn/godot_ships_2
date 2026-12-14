@@ -39,7 +39,7 @@ enum DrawType {
 # LINE:   from(3) + to(3) + color(4) = 10 floats = 40 bytes
 # PATH:   variable — header: color(4) + sphere_interval(1) + sphere_radius(1) + point_count(1) = 7 floats, then point_count * 3 floats
 # SQUARE: pos(3) + width(1) + height(1) + color(4) + filled(1 as float) = 10 floats = 40 bytes
-# LABEL:  variable — pos(3) + color(4) + font_size(1) + text_byte_count(1i) = 36 bytes header, then text bytes (padded to 4)
+# LABEL:  variable — pos(3) + color(4) + font_size(1) + screen_up(1) + text_byte_count(1i) = 40 bytes header, then text bytes (padded to 4)
 # CONE:   pos(3) + rot(3) + cone_height(1) + top_radius(1) + bottom_radius(1) + color(4) + radial_segments(1) = 14 floats = 56 bytes
 # ARC:    pos(3) + bearing(1) + half_angle(1) + length(1) + color(4) + segments(1 int as float) = 11 floats = 44 bytes
 # SDF:    center(3) + clearance(1) + half_range(1) + draw_y(1) = 6 floats = 24 bytes
@@ -66,6 +66,9 @@ var follow_ship: Ship = null
 # a ship, so autoload draws (OBB wireframes, etc.) are visible.
 var debug_enabled: bool = false
 
+# Replay viewer feeds recorded buffers through show_buffers(); no server to talk to.
+var replay_mode: bool = false
+
 # Per-type byte buffers: Dictionary[int, PackedByteArray]
 # IMPORTANT: PackedByteArray is a value type (copy-on-write) in GDScript.
 # We must NEVER extract it into a local var and mutate the local — the
@@ -85,7 +88,7 @@ var _is_debug_receiver: bool = false
 # ============================================================================
 
 # Reference to the player's camera (set by BattleCamera).
-var battle_camera: BattleCamera = null
+var battle_camera: Camera3D = null
 
 # Mesh pool keyed by "type:index_within_type" → Node3D.
 # This means adding/removing squares won't invalidate arrow meshes, etc.
@@ -191,6 +194,9 @@ func _ready() -> void:
 var _signals_connected: bool = false
 
 func _process(_delta: float) -> void:
+	if replay_mode:
+		_update_mesh_pool()
+		return
 	if not _Utils.authority():
 		if not _signals_connected:
 			_signals_connected = true
@@ -199,6 +205,7 @@ func _process(_delta: float) -> void:
 
 		_poll_connection_state()
 		_update_mesh_pool()
+		_reach_client_tick()
 
 func _unhandled_key_input(event: InputEvent) -> void:
 	if _Utils.authority():
@@ -207,7 +214,10 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		if event.keycode == KEY_QUOTELEFT and event.ctrl_pressed:
 			debug_enabled = not debug_enabled
 			print("[Debug] Debug overlay %s" % ("ON" if debug_enabled else "OFF"))
-			if debug_enabled:
+			if replay_mode:
+				if not debug_enabled:
+					_clear_mesh_pool()
+			elif debug_enabled:
 				_register_debug_receiver.rpc_id(1, true)
 				_debug_registered = true
 				# Also enable OBB wireframes on the server
@@ -221,16 +231,25 @@ func _unhandled_key_input(event: InputEvent) -> void:
 					_register_debug_receiver.rpc_id(1, false)
 					_debug_registered = false
 			get_viewport().set_input_as_handled()
+		elif event.keycode == KEY_R and event.ctrl_pressed:
+			reach_mode = (reach_mode + 1) % ReachMode.size()
+			print("[Debug] Reach overlay: %s" % ReachMode.keys()[reach_mode])
+			_clear_reach_overlay()
+			if reach_mode == ReachMode.OFF:
+				_set_reach_overlay.rpc_id(1, ReachMode.OFF, NodePath(""))
+			get_viewport().set_input_as_handled()
 
 func _physics_process(_delta: float) -> void:
 	if _Utils.authority():
+		_reach_server_tick()
+		_reach_server_draw()
 		_server_flush()
 
 # ============================================================================
 # Camera / follow registration (called by BattleCamera)
 # ============================================================================
 
-func register_camera(camera: BattleCamera) -> void:
+func register_camera(camera: Camera3D) -> void:
 	battle_camera = camera
 
 ## Called by BattleCamera each frame to update which ship we're following.
@@ -483,13 +502,15 @@ func draw_sdf_tiles(center: Vector3, clearance: float, half_range: float = 1000.
 	_buf_f32(dt, draw_y)
 
 ## 3D label (billboard text) at position.
-## Variable layout: pos(3f) + color(4f) + font_size(1f) + text_byte_len(1i) = 36 bytes header, then text bytes (padded to 4-byte boundary)
-func draw_label(position: Vector3, text: String, color: Color = Color.WHITE, font_size: int = 16) -> void:
+## Variable layout: pos(3f) + color(4f) + font_size(1f) + screen_up(1f) + text_byte_len(1i) = 40 bytes header, then text bytes (padded to 4-byte boundary)
+## `screen_up` > 0 lifts the text that many screen pixels above `position`, growing upward.
+func draw_label(position: Vector3, text: String, color: Color = Color.WHITE, font_size: int = 16, screen_up: float = 0.0) -> void:
 	var dt := DrawType.LABEL
 	_ensure_buffer(dt)
 	_buf_vec3(dt, position)
 	_buf_color(dt, color)
 	_buf_f32(dt, float(font_size))
+	_buf_f32(dt, screen_up)
 	var text_bytes := text.to_utf8_buffer()
 	_buf_i32(dt, text_bytes.size())
 	_buf_bytes(dt, text_bytes)
@@ -553,6 +574,28 @@ func _server_flush() -> void:
 
 	_receive_draw_buffers.rpc_id(_follower_peer_id, payload)
 	_clear_buffers()
+
+## Runs fn with empty buffers and returns what it drew, leaving the live buffers untouched.
+func capture(fn: Callable) -> Dictionary:
+	var live := _draw_buffers
+	_draw_buffers = {}
+	fn.call()
+	var out := {}
+	for draw_type in _draw_buffers:
+		if _draw_buffers[draw_type].size() > 0:
+			out[draw_type] = _draw_buffers[draw_type]
+	_draw_buffers = live
+	return out
+
+func show_buffers(payload: Dictionary) -> void:
+	_client_buffers = payload
+	_decode_client_buffers()
+
+func set_replay_mode(on: bool) -> void:
+	replay_mode = on
+	_client_buffers = {}
+	_client_type_commands.clear()
+	_clear_mesh_pool()
 
 # ============================================================================
 # Client: receive + decode
@@ -691,14 +734,15 @@ func _decode_labels(buf: PackedByteArray) -> void:
 
 	var offset := 0
 	while offset < buf.size():
-		# Header: pos(3f) + color(4f) + font_size(1f) + text_byte_len(1i) = 36 bytes
-		if offset + 36 > buf.size():
+		# Header: pos(3f) + color(4f) + font_size(1f) + screen_up(1f) + text_byte_len(1i) = 40 bytes
+		if offset + 40 > buf.size():
 			break
 		var pos := Vector3(buf.decode_float(offset), buf.decode_float(offset + 4), buf.decode_float(offset + 8))
 		var color := Color(buf.decode_float(offset + 12), buf.decode_float(offset + 16), buf.decode_float(offset + 20), buf.decode_float(offset + 24))
 		var font_size := int(buf.decode_float(offset + 28))
-		var text_len := buf.decode_s32(offset + 32)
-		offset += 36
+		var screen_up := buf.decode_float(offset + 32)
+		var text_len := buf.decode_s32(offset + 36)
+		offset += 40
 		if offset + text_len > buf.size():
 			break
 		var text_bytes := buf.slice(offset, offset + text_len)
@@ -709,7 +753,7 @@ func _decode_labels(buf: PackedByteArray) -> void:
 		if remainder != 0:
 			padded_len += 4 - remainder
 		offset += padded_len
-		cmds.append([pos, text, color, font_size])
+		cmds.append([pos, text, color, font_size, screen_up])
 
 # ============================================================================
 # Client: mesh pool management
@@ -804,23 +848,16 @@ func _build_key(draw_type: int, cmd: Array) -> String:
 			# cmd: [pos, radius, color, segments]
 			return "circle:%.1f:%d" % [cmd[1], cmd[3]]
 		DrawType.LINE:
-			# cmd: [from, to, color]
-			var f: Vector3 = cmd[0]
-			var t: Vector3 = cmd[1]
-			return "line:%.0f,%.0f,%.0f:%.0f,%.0f,%.0f" % [f.x, f.y, f.z, t.x, t.y, t.z]
+			return "line"
 		DrawType.PATH:
 			# cmd: [points, color, sphere_interval, sphere_radius]
-			var pts: PackedVector3Array = cmd[0]
-			var pc := pts.size()
-			if pc >= 2:
-				return "path:%d:%.0f,%.0f:%.0f,%.0f:%d:%.1f" % [pc, pts[0].x, pts[0].z, pts[pc-1].x, pts[pc-1].z, cmd[2], cmd[3]]
-			return "path:%d" % pc
+			return "path:%d:%d:%.1f" % [cmd[0].size(), cmd[2], cmd[3]]
 		DrawType.SQUARE:
 			# cmd: [pos, width, height, color, filled]
 			return "square:%.1f:%.1f:%s" % [cmd[1], cmd[2], "f" if cmd[4] else "o"]
 		DrawType.LABEL:
 			# cmd: [pos, text, color, font_size]
-			return "label:%s:%d" % [cmd[1], cmd[3]]
+			return "label:%d" % cmd[3]
 		DrawType.CONE:
 			# cmd: [pos, rot, cone_height, top_radius, bottom_radius, color, radial_segments]
 			return "cone:%.1f:%.1f:%.1f:%d" % [cmd[2], cmd[3], cmd[4], cmd[6]]
@@ -1118,7 +1155,7 @@ func _build_sdf_tiles_node(cmd: Array, idx: int) -> MeshInstance3D:
 	return node
 
 func _build_label_node(cmd: Array, idx: int) -> Label3D:
-	# cmd: [pos, text, color, font_size]
+	# cmd: [pos, text, color, font_size, screen_up]
 	var color: Color = cmd[2]
 	var font_size: int = cmd[3]
 	var text: String = cmd[1]
@@ -1135,8 +1172,17 @@ func _build_label_node(cmd: Array, idx: int) -> Label3D:
 	label.outline_size = 4
 	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
 	label.vertical_alignment = VERTICAL_ALIGNMENT_TOP
+	_lift_label(label, cmd[4])
 	label.text = text
 	return label
+
+## Fixed-size labels measure offset in screen pixels: lifted, centred and growing up from the anchor.
+func _lift_label(label: Label3D, screen_up: float) -> void:
+	if screen_up <= 0.0:
+		return
+	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	label.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
+	label.offset = Vector2(0.0, screen_up)
 
 func _build_cone_node(cmd: Array, idx: int) -> MeshInstance3D:
 	# cmd: [pos, rot, cone_height, top_radius, bottom_radius, color, radial_segments]
@@ -1172,9 +1218,9 @@ func _update_node(draw_type: int, cmd: Array, node: Node3D) -> void:
 		DrawType.CIRCLE:
 			_update_circle_node(cmd, node)
 		DrawType.LINE:
-			_update_color_only(cmd, node, 2)  # color at index 2
+			_update_line_node(cmd, node)
 		DrawType.PATH:
-			pass  # Paths are baked in world space
+			_update_path_node(cmd, node)
 		DrawType.SQUARE:
 			_update_square_node(cmd, node)
 		DrawType.LABEL:
@@ -1245,11 +1291,44 @@ func _update_sdf_tiles_node(cmd: Array, node: Node3D) -> void:
 	var center: Vector3 = cmd[0]
 	node.global_position = _get_sdf_snapped_origin(center)
 
+## Lines and paths keep their node and refill its mesh: rebuilding nodes every frame for moving geometry is the cost.
+func _update_line_node(cmd: Array, node: Node3D) -> void:
+	_update_color_only(cmd, node, 2)
+	var im := (node as MeshInstance3D).mesh as ImmediateMesh
+	if node.get_meta(&"ends", []) == [cmd[0], cmd[1]]:
+		return
+	node.set_meta(&"ends", [cmd[0], cmd[1]])
+	im.clear_surfaces()
+	im.surface_begin(Mesh.PRIMITIVE_LINE_STRIP)
+	im.surface_add_vertex(cmd[0])
+	im.surface_add_vertex(cmd[1])
+	im.surface_end()
+
+func _update_path_node(cmd: Array, node: Node3D) -> void:
+	var points: PackedVector3Array = cmd[0]
+	if node.get_meta(&"points", PackedVector3Array()) == points:
+		return
+	node.set_meta(&"points", points)
+	var k := 0
+	for child in node.get_children():
+		if child.name == &"PathLine":
+			var im := (child as MeshInstance3D).mesh as ImmediateMesh
+			im.clear_surfaces()
+			im.surface_begin(Mesh.PRIMITIVE_LINE_STRIP)
+			for pt in points:
+				im.surface_add_vertex(pt)
+			im.surface_end()
+		else:
+			child.position = points[k * int(cmd[2])]
+			k += 1
+
 func _update_label_node(cmd: Array, node: Node3D) -> void:
-	# cmd: [pos, text, color, font_size]
+	# cmd: [pos, text, color, font_size, screen_up]
 	node.global_position = cmd[0]
 	if node is Label3D:
 		var lbl := node as Label3D
+		if lbl.offset.y != float(cmd[4]):
+			_lift_label(lbl, cmd[4])
 		var text: String = cmd[1]
 		var color: Color = cmd[2]
 		if lbl.text != text:
@@ -1370,3 +1449,374 @@ func _attach_oneshot_lifetime(node: Node3D, duration: float) -> void:
 	t.autostart = true
 	t.timeout.connect(func(): node.queue_free())
 	node.add_child(t)
+
+# ============================================================================
+# Reach overlay (Ctrl+R cycles). The client names a mode and the ship the
+# camera is on; the server answers with that ship's field every half second,
+# so the picture is exactly what the bots route and position on.
+#   REACH          where that ship's shells can land
+#   EXPOSURE       per cell, how many believed enemies can land shells there
+#   REACH_ENEMIES  per cell, how many enemies that ship's guns could hit from there
+#   COVER          that ship's last cover sweep, per 300 m cell: red seen, dark red
+#                  seen through the shadow margin, orange radar/hydro, blue hidden,
+#                  green hidden with a target in reach, yellow hard cover; plus each
+#                  enemy's sight ring and the best / held / dark cells
+#   DETECT         the stealth router's per-cell exposure for that ship's concealment
+#   SHADOW         what the priority (else nearest contact) sees within our bloom
+#                  range: pale in sight, blue island shadow
+#   FIELD5         v5 team field at firing bloom: yellow seen not shot, cyan shot not seen, red both
+#   FIELD5_DARK    the same at our concealment
+#   FEATURES5      v5 station features: green island berths, magenta gaps, white lattice
+# ============================================================================
+
+enum ReachMode { OFF, REACH, EXPOSURE, REACH_ENEMIES, COVER, DETECT, SHADOW, FIELD5, FIELD5_DARK, FEATURES5 }
+
+const REACH_REFRESH_SECONDS: float = 0.5
+const REACH_DRAW_Y: float = 2.5
+const REACH_SHADER := """
+shader_type spatial;
+render_mode unshaded, blend_mix, cull_disabled, depth_draw_never, depth_test_disabled;
+uniform sampler2D mask : filter_nearest, repeat_disable;
+uniform int mode = 1;
+// Shooters per cell: 1 .. 8, past that white.
+const vec3 HOT[8] = vec3[8](vec3(1.0, 0.95, 0.3), vec3(1.0, 0.75, 0.15), vec3(1.0, 0.5, 0.05), vec3(1.0, 0.25, 0.05),
+	vec3(0.9, 0.05, 0.05), vec3(0.75, 0.0, 0.35), vec3(0.6, 0.0, 0.6), vec3(0.35, 0.0, 0.7));
+const vec3 COLD[8] = vec3[8](vec3(0.3, 1.0, 0.9), vec3(0.3, 0.8, 1.0), vec3(0.3, 0.55, 1.0), vec3(0.3, 0.3, 1.0),
+	vec3(0.5, 0.25, 1.0), vec3(0.75, 0.25, 1.0), vec3(1.0, 0.3, 0.85), vec3(1.0, 0.45, 0.6));
+void fragment() {
+	int c = int(round(texture(mask, UV).r * 255.0));
+	if (c == 0) {
+		discard;
+	}
+	vec3 col;
+	if (mode == 1) {
+		col = vec3(0.15, 1.0, 0.45);
+	} else if (mode == 2) {
+		col = c > 8 ? vec3(1.0) : HOT[c - 1];
+	} else if (mode == 3) {
+		col = c > 8 ? vec3(1.0) : COLD[c - 1];
+	} else if (mode == 4) {
+		col = c == 1 ? vec3(1.0, 0.15, 0.1) : c == 2 ? vec3(0.5, 0.05, 0.05) : c == 3 ? vec3(1.0, 0.55, 0.0)
+			: c == 4 ? vec3(0.2, 0.35, 1.0) : c == 5 ? vec3(0.1, 1.0, 0.3) : vec3(1.0, 0.95, 0.2);
+	} else if (mode == 5) {
+		col = mix(vec3(1.0, 0.95, 0.3), vec3(1.0, 0.05, 0.05), float(c) / 255.0);
+	} else if (mode == 6) {
+		col = c == 1 ? vec3(1.0, 1.0, 0.65) : vec3(0.15, 0.2, 0.7);
+	} else if (mode == 9) {
+		if (c == 4) {
+			discard;
+		}
+		col = c == 1 ? vec3(0.1, 1.0, 0.3) : c == 2 ? vec3(1.0, 0.2, 0.9) : vec3(1.0);
+	} else {
+		col = c == 1 ? vec3(1.0, 0.9, 0.2) : c == 2 ? vec3(0.2, 0.8, 1.0) : vec3(1.0, 0.15, 0.1);
+	}
+	ALBEDO = col;
+	ALPHA = 0.35;
+}
+"""
+
+var reach_mode: int = ReachMode.OFF
+var _reach_mesh: MeshInstance3D = null
+var _reach_material: ShaderMaterial = null
+var _reach_texture: ImageTexture = null
+var _reach_sent_path: NodePath = NodePath("")
+var _reach_refreshes: int = 0
+# Server side.
+var _reach_peer_id: int = 0
+var _reach_srv_mode: int = ReachMode.OFF
+var _reach_srv_ship: Ship = null
+var _reach_srv_next: float = 0.0
+## Grid the overlay mesh was built for; a mode on another grid rebuilds it.
+var _reach_grid_key: String = ""
+## Server: rings, markers and cones redrawn every frame for COVER / SHADOW.
+var _reach_srv_draws: Dictionary = {}
+
+func _reach_target_ship() -> Ship:
+	if battle_camera == null or not is_instance_valid(battle_camera):
+		return null
+	var ship: Ship = battle_camera.get("follow_ship")
+	if ship == null or not is_instance_valid(ship):
+		return null
+	return ship
+
+func _reach_client_tick() -> void:
+	if reach_mode == ReachMode.OFF:
+		return
+	var ship := _reach_target_ship()
+	var path: NodePath = ship.get_path() if ship != null else NodePath("")
+	if path == _reach_sent_path:
+		return
+	_reach_sent_path = path
+	_set_reach_overlay.rpc_id(1, reach_mode, path)
+
+@rpc("any_peer", "call_remote", "reliable")
+func _set_reach_overlay(mode: int, ship_path: NodePath) -> void:
+	_reach_peer_id = multiplayer.get_remote_sender_id()
+	_reach_srv_mode = mode
+	_reach_srv_ship = get_node_or_null(ship_path) as Ship if ship_path != NodePath("") else null
+	_reach_srv_next = 0.0
+	_reach_srv_draws = {}
+
+func _reach_server_tick() -> void:
+	if _reach_srv_mode == ReachMode.OFF or _reach_peer_id <= 0:
+		return
+	if _reach_peer_id not in multiplayer.get_peers():
+		_reach_srv_mode = ReachMode.OFF
+		_reach_peer_id = 0
+		return
+	var now: float = Time.get_ticks_msec() / 1000.0
+	if now < _reach_srv_next:
+		return
+	_reach_srv_next = now + REACH_REFRESH_SECONDS
+	var ship := _reach_srv_ship
+	if ship == null or not is_instance_valid(ship) or not ship.is_alive() or ship.team == null:
+		_reach_srv_draws = {}
+		_clear_reach_client.rpc_id(_reach_peer_id)
+		return
+	if NavigationMapManager == null or not NavigationMapManager.is_map_ready():
+		return
+	var field: ReachField = NavigationMapManager.get_reach_field()
+	if field == null or not field.is_built():
+		return
+	var team_id: int = ship.team.team_id
+	var pos: Vector3 = ship.global_position
+	var here := Vector2(pos.x, pos.z)
+	var g: Dictionary = NavigationMapManager.reach_gun(ship)
+	var bytes := PackedByteArray()
+	var note := ""
+	var info: Dictionary = field.get_field_info()
+	var vis: VisibilityGrid = NavigationMapManager.get_visibility()
+	var vis_info: Dictionary = {}
+	if vis != null:
+		var vi: Dictionary = vis.get_info()
+		vis_info = {"w": int(vi.width), "h": int(vi.height), "cell": float(vi.cell), "min_x": float(vi.min_x), "min_z": float(vi.min_z)}
+	_reach_srv_draws = {}
+	match _reach_srv_mode:
+		ReachMode.COVER:
+			var cov := _cover_snapshot(ship)
+			if cov.is_empty() or vis == null:
+				_clear_reach_client.rpc_id(_reach_peer_id)
+				return
+			var opts: Dictionary = cov.sweep.opts
+			bytes = vis.cover_debug_bytes(cov.sweep.here, float(cov.sweep.axis), opts.pos, opts)
+			info = vis_info
+			var counts := PackedInt32Array([0, 0, 0, 0, 0, 0, 0])
+			for b in bytes:
+				counts[b] += 1
+			note = "%s search %.1fs old | unsafe %d, dark %d, hidden %d, hidden with target %d, shielded %d" % [cov.name,
+				(Time.get_ticks_msec() - int(cov.sweep.ms)) / 1000.0, counts[1], counts[3], counts[4], counts[5], counts[6]]
+			_reach_srv_draws = {"opts": opts, "cover": cov.skill, "team": team_id, "ms": int(cov.sweep.ms), "ship": ship}
+		ReachMode.DETECT:
+			var radius: float = NavigationMapManager.reach_conceal_radius(ship)
+			bytes = field.get_detect_bytes(team_id, radius)
+			note = "concealment %.0f m" % radius
+		ReachMode.SHADOW:
+			if vis == null:
+				return
+			var eye := _shadow_eye(ship)
+			if not eye.is_finite():
+				return
+			var sight: float = maxf(NavigationMapManager.reach_conceal_radius(ship), float(g.get("range", 0.0)))
+			bytes = vis.shadow_bytes(Vector2(eye.x, eye.z), sight)
+			info = vis_info
+			note = "eye at %s, range %.0f m" % [str(Vector2(eye.x, eye.z).round()), sight]
+			_reach_srv_draws = {"eye": eye, "sight": sight}
+		ReachMode.FIELD5, ReachMode.FIELD5_DARK:
+			var hub: Bot5Hub = get_node_or_null("/root/Server/Bot5Hub") as Bot5Hub
+			if hub == null or vis == null or not hub.is_v5(ship):
+				return
+			bytes = hub.field_bytes(ship, _reach_srv_mode == ReachMode.FIELD5_DARK)
+			info = vis_info
+			note = "v5 field, %s" % ("concealment" if _reach_srv_mode == ReachMode.FIELD5_DARK else "firing bloom")
+		ReachMode.FEATURES5:
+			var hub5: Bot5Hub = get_node_or_null("/root/Server/Bot5Hub") as Bot5Hub
+			if hub5 == null or vis == null:
+				return
+			bytes = hub5.feature_bytes()
+			info = vis_info
+			note = "v5 station features"
+		ReachMode.REACH:
+			if g.is_empty():
+				return
+			var t0 := Time.get_ticks_usec()
+			bytes = field.get_reach_bytes_from(here, g.gun_h, g.speed, g.drag, g.range)
+			note = "%.2f ms, gun height %.0f m" % [(Time.get_ticks_usec() - t0) / 1000.0, g.gun_h]
+		ReachMode.EXPOSURE:
+			bytes = field.get_exposure_count_bytes(team_id)
+			note = "%d believed enemies, here exposed by %d" % [
+				field.get_team_enemy_ids(team_id).size(), _popcount(field.exposure_mask(team_id, here))]
+		ReachMode.REACH_ENEMIES:
+			if g.is_empty():
+				return
+			var key: int = NavigationMapManager.reach_hull_key(g)
+			bytes = field.get_reach_count_bytes(team_id, key)
+			note = "here can hit %d of %d" % [
+				_popcount(field.reach_mask(team_id, key, here)), field.get_team_enemy_ids(team_id).size()]
+	if bytes.is_empty():
+		return
+	var payload := {
+		"mode": _reach_srv_mode, "w": int(info.w), "h": int(info.h), "cell": float(info.cell),
+		"min_x": float(info.min_x), "min_z": float(info.min_z), "raw": bytes.size(),
+		"data": bytes.compress(FileAccess.COMPRESSION_ZSTD), "note": note,
+	}
+	_receive_reach_field.rpc_id(_reach_peer_id, payload)
+
+@rpc("authority", "call_remote", "reliable")
+func _receive_reach_field(payload: Dictionary) -> void:
+	if reach_mode == ReachMode.OFF or int(payload.mode) != reach_mode:
+		return
+	var w: int = payload.w
+	var h: int = payload.h
+	var bytes: PackedByteArray = (payload.data as PackedByteArray).decompress(int(payload.raw), FileAccess.COMPRESSION_ZSTD)
+	if bytes.size() != w * h:
+		return
+	var img := Image.create_from_data(w, h, false, Image.FORMAT_L8, bytes)
+	var grid_key := "%d,%d,%.1f,%.1f,%.1f" % [w, h, float(payload.cell), float(payload.min_x), float(payload.min_z)]
+	if _reach_texture == null or grid_key != _reach_grid_key:
+		_reach_grid_key = grid_key
+		_reach_texture = ImageTexture.create_from_image(img)
+		if _reach_mesh != null and is_instance_valid(_reach_mesh):
+			_reach_mesh.queue_free()
+		_reach_mesh = null
+	else:
+		_reach_texture.update(img)
+	if _reach_mesh == null:
+		_reach_mesh = _build_reach_mesh(payload)
+		get_tree().root.add_child(_reach_mesh)
+	_reach_material.set_shader_parameter("mode", reach_mode)
+	_reach_refreshes += 1
+	if _reach_refreshes % 10 == 1:
+		print("[ReachOverlay] %s: %s" % [ReachMode.keys()[reach_mode], payload.note])
+
+@rpc("authority", "call_remote", "reliable")
+func _clear_reach_client() -> void:
+	var path := _reach_sent_path
+	_clear_reach_overlay()
+	_reach_sent_path = path
+
+## The cover search to show for `ship`: its freshest sweep (hold or disengage).
+func _cover_snapshot(ship: Ship) -> Dictionary:
+	var bc = ship.get_node_or_null("Modules/BotController")
+	if bc == null or bc.behavior == null:
+		return {}
+	var b: BotBehavior = bc.behavior
+	var best: Dictionary = {}
+	for pair in [["fight", b._skill_fight.cover], ["disengage", b._skill_disengage.cover()]]:
+		var sk: SkillCover = pair[1]
+		if sk != null and not sk.last_sweep.is_empty() and (best.is_empty() or int(sk.last_sweep.ms) > int(best.sweep.ms)):
+			best = {"name": pair[0], "skill": sk, "sweep": sk.last_sweep}
+	return best
+
+## Whose sight SHADOW shows: the priority, else the nearest believed enemy.
+func _shadow_eye(ship: Ship) -> Vector3:
+	var bc = ship.get_node_or_null("Modules/BotController")
+	if bc != null and bc.behavior != null:
+		var p: Vector3 = bc.behavior.priority_point()
+		if p.is_finite():
+			return p
+	var server: GameServer = get_node_or_null("/root/Server")
+	if server == null or ship.team == null:
+		return Vector3.INF
+	var here := Vector2(ship.global_position.x, ship.global_position.z)
+	var best := Vector3.INF
+	for e in server._team_belief(ship.team.team_id):
+		var at: Vector2 = e.pos
+		if not best.is_finite() or here.distance_to(at) < Vector2(best.x, best.z).distance_to(here):
+			best = Vector3(at.x, 0.0, at.y)
+	return best
+
+## Sweeps run once a second only while a cover search is active; older is a frozen picture.
+const COVER_STALE_S: float = 2.0
+
+## Every frame while COVER or SHADOW is on: rings and markers to read the cells by.
+func _reach_server_draw() -> void:
+	if _reach_srv_draws.is_empty() or _reach_srv_ship == null or not is_instance_valid(_reach_srv_ship):
+		return
+	if _reach_srv_draws.has("eye"):
+		var eye: Vector3 = _reach_srv_draws.eye
+		draw_im_sphere(eye + Vector3(0, 30, 0), 60.0, Color(1.0, 1.0, 0.6))
+		draw_circle(eye + Vector3(0, 6, 0), float(_reach_srv_draws.sight), Color(1.0, 1.0, 0.6, 0.9), 96)
+		return
+	var opts: Dictionary = _reach_srv_draws.opts
+	var pos: PackedVector2Array = opts.pos
+	var age: float = (Time.get_ticks_msec() - int(_reach_srv_draws.ms)) / 1000.0
+	var stale: bool = age > COVER_STALE_S
+	var a: float = 0.3 if stale else 1.0
+	for i in pos.size():
+		var at := Vector3(pos[i].x, 6.0, pos[i].y)
+		draw_im_sphere(at + Vector3(0, 24, 0), 40.0, Color(1.0, 0.2, 0.2, a))
+		if float(opts.los_r[i]) > 0.0:
+			draw_circle(at, float(opts.los_r[i]), Color(1.0, 0.2, 0.2, 0.8 * a), 96)
+		if float(opts.det_r[i]) > 0.0:
+			draw_circle(at, float(opts.det_r[i]), Color(1.0, 0.55, 0.0, 0.9 * a), 64)
+	if stale:
+		var sh: Ship = _reach_srv_draws.ship
+		draw_label(sh.global_position + Vector3(0, 260, 0), "cover search %.0fs old" % age, Color(1.0, 0.55, 0.0), 16)
+	var cov: SkillCover = _reach_srv_draws.cover
+	var field: ReachField = NavigationMapManager.get_reach_field()
+	if cov.has_station():
+		var st: Vector3 = cov.station_position()
+		_draw_fire_cone(field, int(_reach_srv_draws.team), Vector2(st.x, st.z), Color(1.0, 1.0, 1.0))
+
+## The arc of bearings enemy shells land at `p` from (ReachField.cone_at), 3 km out.
+func _draw_fire_cone(field: ReachField, team_id: int, p: Vector2, color: Color) -> void:
+	if field == null:
+		return
+	var cone: Dictionary = field.cone_at(team_id, p)
+	var half: float = float(cone.get("half", -1.0))
+	if half < 0.0:
+		return
+	var mid: float = float(cone.heading)
+	var at := Vector3(p.x, 10.0, p.y)
+	for a in [mid - half, mid, mid + half]:
+		draw_line(at, at + Vector3(sin(a), 0.0, cos(a)) * 3000.0, Color(color, 0.9 if a == mid else 0.5))
+	draw_label(at + Vector3(0, 200, 0), "fire cone %d guns, %.0f°" % [int(cone.count), rad_to_deg(2.0 * half)], color, 13)
+
+static func _popcount(mask: int) -> int:
+	var n := 0
+	while mask != 0:
+		mask &= mask - 1
+		n += 1
+	return n
+
+func _build_reach_mesh(info: Dictionary) -> MeshInstance3D:
+	var x0: float = info.min_x
+	var z0: float = info.min_z
+	var x1: float = x0 + float(info.w) * float(info.cell)
+	var z1: float = z0 + float(info.h) * float(info.cell)
+	var y := REACH_DRAW_Y
+	var verts := PackedVector3Array([
+		Vector3(x0, y, z0), Vector3(x1, y, z0), Vector3(x1, y, z1),
+		Vector3(x0, y, z0), Vector3(x1, y, z1), Vector3(x0, y, z1),
+	])
+	var uvs := PackedVector2Array([
+		Vector2(0, 0), Vector2(1, 0), Vector2(1, 1),
+		Vector2(0, 0), Vector2(1, 1), Vector2(0, 1),
+	])
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_TEX_UV] = uvs
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var shader := Shader.new()
+	shader.code = REACH_SHADER
+	_reach_material = ShaderMaterial.new()
+	_reach_material.shader = shader
+	_reach_material.set_shader_parameter("mask", _reach_texture)
+	_reach_material.set_shader_parameter("mode", reach_mode)
+	var node := MeshInstance3D.new()
+	node.name = "DebugReachOverlay"
+	node.mesh = mesh
+	node.material_override = _reach_material
+	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	return node
+
+func _clear_reach_overlay() -> void:
+	if _reach_mesh != null and is_instance_valid(_reach_mesh):
+		_reach_mesh.queue_free()
+	_reach_mesh = null
+	_reach_material = null
+	_reach_texture = null
+	_reach_grid_key = ""
+	_reach_sent_path = NodePath("")

@@ -1,419 +1,210 @@
 class_name SkillSpot
-extends BotSkill
+extends SkillPosition
 
-## Reveal enemies for teammates while staying concealed.
-##
-## Phase 1 — Spotted enemies exist:
-##   Generate a ring of candidate positions around the spotted-enemy centroid.
-##   Score each candidate by how many enemies it keeps detected, how well it
-##   preserves our own concealment, and how close it is to our current position.
-##
-## Phase 2 — Nothing is spotted:
-##   Approach the nearest unspotted enemy (within pursuit range) to the
-##   sweet-spot distance so we can light them up.
+## Outside detection (an island's shadow counts), lighting this ship's own
+## nearest dark priorities, spawn references included, or for one that may hide
+## better than we do, just outside the ring it would see us from; with none or
+## no such station, the enemies
+## only it would light (no friend holds them, no other spotter claimed them);
+## with none such, any enemy. Refine budget halves per target already held.
 
-const CANDIDATE_COUNT := 16
-
-## True when the last execute() found a standoff that spots the enemy without
-## exposing us, false when it had to accept being seen to make vision. Read by
-## the behavior to decide whether stealth routing is even achievable — asking
-## the navigator to avoid detection zones while sending it to a destination
-## inside one produces an unreachable goal.  Mirrors SkillFindCover.can_shoot.
+## Kept for DDBehavior.engagement_range and _is_gunboat, which band on it.
+const SAFE_MARGIN := 1.15
+const SPOT_CLAIM_TTL_MS := 6000
+## At zero HP the detection and radar/hydro zones a spotter keeps out of are this much wider.
+const HURT_MARGIN := 0.25
+## A dark contact counts as looked at from this far outside the ring it would see us from.
+const LOOK_M := 1000.0
+## A hider is looked for from this far inside the ring it is found in: on the ring, a grid cell's width decides it.
+const FIND_INSIDE_M := 500.0
+## A lit enemy's rings are placed where it will be this many seconds on: the station keeps ahead of it.
+const LEAD_S := 10.0
+## The destination is run out past the station this many seconds of a lit enemy's closing speed: near it, the boat would slow to arrive.
+const RUN_OUT_S := 30.0
+## Kept this far outside an enemy's radar or hydro, charged or not; its secondaries are open-water gun stations' concern.
+const SENSOR_MARGIN_M := 500.0
+## team_id -> enemy instance id -> [spotter instance id, ms].
+static var _spot_claims: Dictionary = {}
 var stealth_corridor: bool = true
 
-## Fraction of enemy concealment radius to stay inside (detection margin).
-const SPOT_MARGIN            := 1.0
-## How far outside our own concealment radius to sit, as a multiple of it.
-## Since the ring is placed at exactly this distance, this constant IS the
-## spotting standoff: 1.0 would ride the detection boundary itself, and the
-## margin above 1.0 is the cushion that absorbs a contact closing on us, our
-## own bloom, and the error in a presumed contact's position.  Keep it small —
-## every metre of cushion is a metre further from the enemy than we need to be.
-const SAFE_MARGIN            := 1.15
+func reset() -> void:
+	super()
+	stealth_corridor = true
 
-## How far across the gap between the fleets a scout will go on presumption
-## alone, as a fraction of the current separation (FleetFrame.depth_of).
-##
-## A budget rather than a distance so it stays meaningful as the fight closes:
-## the fleets converge, the gap shrinks, and the same fraction keeps a scout
-## ahead of its own line without ever putting it on the far side of the middle.
-## It also frees up on its own - as our fleet advances the friendly pole moves
-## up with it, so a ship that has spent its budget gets more without deciding
-## anything.
-const STAGING_MAX_DEPTH: float = 0.35
-
-## The same budget once there is something real to go and look at. Looser than
-## STAGING_MAX_DEPTH because the errand is no longer speculative - but still
-## short of 1.0, which is the enemy fleet's own centre. A spotting station past
-## that is not a station, it is a boat that has driven through them.
-const COMMITTED_MAX_DEPTH: float = 0.75
-
-## How many times our own concealment radius we're willing to travel to reach
-## an unspotted enemy.  Keeps ships from hunting targets across the whole map.
-## Overridable via params key "max_target_distance".
-const MAX_TARGET_DIST_FACTOR := 5.0
-
-## Scoring weights — must sum to 1.0.
-const W_COVERAGE := 0.45   # how many spotted enemies are kept detected
-const W_STEALTH  := 0.30   # how well we stay hidden from all enemies
-const W_DISTANCE := 0.25   # prefer candidates closer to our current position
-
-# ── Station commitment ──────────────────────────────────────────────────────
-# Re-solving the ring from scratch every tick is unstable in exactly the
-# situation spotting matters most.  With an island between us and a contact the
-# two ways around it score almost identically, the winner alternates on noise,
-# and because the two destinations are on opposite sides of the island the
-# ship splits the difference and drives straight down the middle at the enemy.
-# The threat push-out then amplifies it, since it shoves each side further out.
-#
-# So the station is COMMITTED and then tracked, rather than re-chosen.  It is
-# stored as an angle around the enemy centroid rather than as a world point,
-# which means it follows the enemy for free: they sail away, the centroid moves
-# with them, and the station moves forward without any decision being taken.
-# A decision is only needed when the shape of the problem changes, and then it
-# has to clear a margin before the ship is allowed to swap sides of an island.
-
-## Held station, as a world angle around the enemy centroid.
-var _station_valid: bool = false
-var _station_angle: float = 0.0
-
-## How much better a different station must score before we abandon the held
-## one.  This is what stops the two sides of an island trading places.
-const SWITCH_MARGIN := 0.12
-
-## How many ring samples away a better station may be and still count as the
-## held one sliding along rather than jumping.  Lets the station track a
-## gradual change in the picture without needing to clear SWITCH_MARGIN.
-const DRIFT_STEPS := 1
-
+func _label() -> String:
+	return "Spot"
 
 func execute(ctx: SkillContext, params: Dictionary) -> NavIntent:
-	var ship           := ctx.ship
-	var my_concealment: float = (ship.concealment.params.p() as ConcealmentParams).radius
+	var vis: VisibilityGrid = NavigationMapManager.get_visibility()
+	var field: ReachField = NavigationMapManager.get_reach_field()
+	var ship: Ship = ctx.ship
+	if vis == null or field == null or not field.is_built() or ship.team == null or ctx.server == null:
+		return _decline()
+	var team_id: int = ship.team.team_id
+	var belief: Array[Dictionary] = ctx.server._team_belief(team_id)
+	var refs: Array[Dictionary] = ctx.server.anonymous_refs(team_id)
+	if belief.is_empty() and refs.is_empty():
+		return _decline()
 
-	var spot_margin: float      = params.get("spot_margin",        SPOT_MARGIN)
-	var safe_margin: float      = params.get("safe_margin",        SAFE_MARGIN)
-	# Maximum distance we'll travel to reach any target.  Falls back to a
-	# multiple of our own concealment radius so it scales with ship class.
-	var max_target_dist: float = params.get(
-		"max_target_distance", my_concealment * MAX_TARGET_DIST_FACTOR)
-
-	var spotted: Array[Ship]  = ctx.server.get_valid_targets(ship.team.team_id)
-	var unspotted: Dictionary = ctx.server.get_unspotted_enemies(ship.team.team_id)
-
-	# ── Build target list ────────────────────────────────────────────────────
-	# Each entry: { pos: Vector3, concealment: float, dist: float }
-	var targets: Array[Dictionary] = []
-
-	if spotted.size() > 0:
-		# Only include spotted enemies within pursuit range so distant contacts
-		# don't drag the centroid (and therefore the ring) far across the map.
-		for s: Ship in spotted:
-			if not is_instance_valid(s):
-				continue
-			var d := s.global_position.distance_to(ship.global_position)
-			if d > max_target_dist:
-				continue
-			# Below COMMIT_COVERAGE a sighting on the far flank says nothing
-			# about where the rest of them are, and chasing it is how a screen
-			# abandons the flank it was holding. The gate lifts on its own once
-			# the picture is good enough to read. See BotBehavior.flank_permits.
-			if not ctx.behavior.flank_permits(s.global_position):
-				continue
-			targets.append({
-				pos         = s.global_position,
-				concealment = (s.concealment.params.p() as ConcealmentParams).radius,
-				dist        = d,
-			})
-		# If every spotted enemy was out of range, fall through to Phase 2 so
-		# we don't try to navigate across the map to maintain contact.
-
-	if targets.is_empty():
-		# Phase 2: approach the nearest unspotted enemy that is within range.
-		var best_dist := INF
-		var best_entry: Dictionary = {}
-		for s in unspotted.keys():
-			var pos: Vector3 = unspotted[s]
-			var d := pos.distance_to(ship.global_position)
-			if d >= best_dist or d > max_target_dist:
-				continue
-			if not ctx.behavior.flank_permits(pos):
-				continue
-			best_dist = d
-			var ec: float = (s.concealment.params.p() as ConcealmentParams).radius \
-				if is_instance_valid(s) else my_concealment * 2.0
-			best_entry = { pos = pos, concealment = ec, dist = d }
-		if not best_entry.is_empty():
-			targets.append(best_entry)
-
-	if targets.is_empty():
-		# STAGING. Nothing is lit and nothing is held, so there is no station to
-		# compute - a ring around a contact nobody has seen is a ring around a
-		# rumour, and placing one puts the destination wherever the rumour is,
-		# which is how a scout ends up alone in enemy water.
-		#
-		# The honest question at this intel level is not "where do I stand to
-		# see X" but "which way do I go to find out", so take ground along the
-		# bearing to the nearest thing believed to be on our flank and stop
-		# where the budget runs out.
-		_station_valid = false
-		return _staging_intent(ctx, my_concealment, safe_margin)
-
-	# ── Compute distance-weighted centroid and sweet-spot ring radius ─────────
-	# Inverse-distance weighting ensures nearby enemies dominate the centroid
-	# instead of being averaged equally with far-away contacts.
-	var centroid              := Vector3.ZERO
-	var avg_enemy_concealment := 0.0
-	var total_weight          := 0.0
-	for t: Dictionary in targets:
-		var w := 1.0 / maxf(t.dist as float, 1.0)
-		centroid              += (t.pos as Vector3) * w
-		avg_enemy_concealment += (t.concealment as float) * w
-		total_weight          += w
-	centroid              /= total_weight
-	avg_enemy_concealment /= total_weight
-
-	var outer_edge := avg_enemy_concealment * spot_margin
-	var inner_edge := my_concealment        * safe_margin
-
-	var ring_radius: float
-	if outer_edge > inner_edge:
-		# A stealth corridor exists: anywhere between inner_edge and outer_edge
-		# spots them without showing us.  Sit at the INNER edge, not in the
-		# middle of it.  Detection is symmetric-ish and one-sided in our favour
-		# here — an enemy must come inside OUR concealment radius to see us, so
-		# the closest safe standoff is just outside that radius, and everything
-		# a spotter wants is better there: shorter torpedo flight times, a
-		# tighter reaction loop, and contacts held at the near edge of their
-		# detection ring rather than the far one where they slip in and out.
-		ring_radius = inner_edge
-		stealth_corridor = true
-	else:
-		# They conceal better than we do, so no standoff both spots them and
-		# hides us.  Accept exposure at the farthest range that still spots.
-		ring_radius = outer_edge
-		stealth_corridor = false
-
-	# ── Generate and score candidates ────────────────────────────────────────
-	var ship_2d     := Vector2(ship.global_position.x, ship.global_position.z)
-	var centroid_2d := Vector2(centroid.x, centroid.z)
-
-	# Span used to normalise the proximity term below.
-	var dist_scale := maxf(ship_2d.distance_to(centroid_2d) + ring_radius, 1.0)
-
-	var env := {
-		centroid_2d    = centroid_2d,
-		ring_radius    = ring_radius,
-		ship_2d        = ship_2d,
-		dist_scale     = dist_scale,
-		targets        = targets,
-		my_concealment = my_concealment,
-		spot_margin    = spot_margin,
-		safe_margin    = safe_margin,
-	}
-
-	# Sample a 180° arc on the side of the centroid facing our ship so the
-	# chosen position is always between us and the enemy, not behind them.
-	# Note this arc is anchored on OUR position, so it rotates as we move —
-	# another reason the choice has to be committed rather than re-taken every
-	# tick, since the candidate set itself is not stable.
-	var to_ship_dir := ship_2d - centroid_2d
-	var base_angle: float = atan2(to_ship_dir.y, to_ship_dir.x) if to_ship_dir.length_squared() > 1.0 else 0.0
-	var arc_step: float = PI / float(CANDIDATE_COUNT - 1) if CANDIDATE_COUNT > 1 else PI
-
-	var best: Dictionary = {}
-	var best_angle: float = base_angle
-	for i in CANDIDATE_COUNT:
-		var t_frac := float(i) / (CANDIDATE_COUNT - 1) if CANDIDATE_COUNT > 1 else 0.5
-		var angle := base_angle - PI * 0.5 + PI * t_frac
-		var cand := _score_station(ctx, angle, env)
-		if best.is_empty() or float(cand.score) > float(best.score):
-			best = cand
-			best_angle = angle
-
-	if best.is_empty() or (best.pos as Vector3) == Vector3.ZERO:
-		_station_valid = false
-		return null
-
-	var chosen: Dictionary = best
-	var chosen_angle: float = best_angle
-
-	if _station_valid:
-		# The held station, re-scored against the picture as it is NOW.  It has
-		# already tracked the enemy since last tick — the angle is theirs, not
-		# the world's — so this is asking whether it is still a good station,
-		# not whether the enemy moved.
-		var held := _score_station(ctx, _station_angle, env)
-
-		# Give it up without argument when it has stopped being a station at
-		# all: the enemy has sailed past it, or it now sees nothing.
-		var behind: bool = absf(angle_difference(_station_angle, base_angle)) > PI * 0.5
-		var blind: bool = int(held.covered) == 0 and int(best.covered) > 0
-
-		# Otherwise it takes either a small slide along the ring, or a clearly
-		# better station elsewhere, to move us.  Both require an improvement:
-		# the held station is not necessarily one of the sampled candidates, so
-		# it can outscore every one of them and must be allowed to.
-		var better: bool = float(best.score) > float(held.score)
-		var slide: bool = better \
-			and absf(angle_difference(best_angle, _station_angle)) <= arc_step * float(DRIFT_STEPS) + 0.001
-		var decisive: bool = float(best.score) > float(held.score) + SWITCH_MARGIN
-
-		if not (behind or blind or slide or decisive):
-			chosen = held
-			chosen_angle = _station_angle
-
-	_station_angle = chosen_angle
-	_station_valid = true
-	var best_pos: Vector3 = ctx.behavior._get_valid_nav_point(
-		_clamp_to_budget(ctx.behavior, ship.global_position, chosen.pos, COMMITTED_MAX_DEPTH))
-
-	# ── Build NavIntent ──────────────────────────────────────────────────────
-	var to_dest := best_pos - ship.global_position
-	to_dest.y = 0.0
-	var heading := atan2(to_dest.x, to_dest.z) \
-		if to_dest.length_squared() > 1.0 \
-		else ctx.behavior._get_ship_heading()
-
-	var intent := NavIntent.create(best_pos, heading)
-	# With no corridor the destination is inside enemy detection by definition.
-	# Let it stand rather than have the threat BFS walk it out to some cell on
-	# the far side of the contact we are trying to spot.
-	intent.skip_threat_adjustment = not stealth_corridor
+	var inp := _inputs(ctx, team_id, belief, refs)
+	var pos: PackedVector2Array = inp.pos
+	var opts := {"det_r": inp.det, "los_r": inp.always, "spot_r": inp.spot, "shootable": inp.shoot}
+	var here := Vector2(ship.global_position.x, ship.global_position.z)
+	var pp: Vector3 = ctx.behavior.priority_point()
+	var danger := Vector2(pp.x, pp.z) if pp.is_finite() else _belief_centre(ctx, belief, here)
+	opts.merge({"clearance": ctx.behavior._get_ship_clearance(),
+		"avoid": VisibilityGrid.AVOID_DET | VisibilityGrid.AVOID_DET_SEEN,
+		"flank": _flank_dir(ctx)}, true)
+	var team: PackedByteArray = _team_wanted(team_id, ship, belief, refs.size()) if inp.mine else inp.shoot
+	# A held station stands while it lights anything wanted; only a fresh search puts our priorities first.
+	if _has_station:
+		var any := PackedByteArray(inp.shoot)
+		for i in any.size():
+			any[i] = any[i] | team[i]
+		opts.shootable = any
+		var ev: Dictionary = vis.hold_eval(Vector2(_station.x, _station.z), pos, opts)
+		if bool(ev.free) and int(ev.count) > 0:
+			_walk_station(vis, danger, here, pos, opts)
+		else:
+			_drop()
+	if not _has_station:
+		opts.shootable = inp.shoot
+		_walk_station(vis, danger, here, pos, opts)
+	if not _has_station and inp.mine:
+		opts.shootable = team
+		_walk_station(vis, danger, here, pos, opts)
+	if not _has_station:
+		return _decline()
+	stealth_corridor = true
+	_claim(team_id, ship.get_instance_id(), SimClock.now_ms())
+	_claim_spots(team_id, ship, belief)
+	# Bow out: lit, the boat sprints straight away; torpedoes from the threat meet its stern.
+	var intent := _intent(ctx, field, team_id, params.merged({"away_from": danger}))
+	var run := _run_out(belief, Vector2(_station.x, _station.z))
+	if run != Vector2.ZERO:
+		var to: Vector3 = intent.target_position + Vector3(run.x, 0.0, run.y)
+		intent.target_position = ctx.behavior._get_valid_nav_point(to)
 	return intent
 
-
-## Score one candidate station sitting at `angle` around the enemy centroid.
-## Factored out of the candidate sweep so the held station can be re-scored by
-## exactly the same rules as its challengers — scoring them differently is how
-## a commitment scheme ends up either never moving or never holding.
-##
-## Returns { pos: Vector3, score: float, covered: int }.
-func _score_station(ctx: SkillContext, angle: float, env: Dictionary) -> Dictionary:
-	var targets: Array = env.targets
-	var my_concealment: float = env.my_concealment
-	var spot_margin: float = env.spot_margin
-	var safe_margin: float = env.safe_margin
-
-	var dir := Vector2(cos(angle), sin(angle))
-	var c2d: Vector2 = (env.centroid_2d as Vector2) + dir * float(env.ring_radius)
-	var c3d: Vector3 = ctx.behavior._get_valid_nav_point(Vector3(c2d.x, 0.0, c2d.y))
-	c2d = Vector2(c3d.x, c3d.z)
-
-	# Coverage and stealth in one pass over the contacts.
-	var covered := 0
-	var stealth := 1.0
-	for t: Dictionary in targets:
-		var t2d := Vector2((t.pos as Vector3).x, (t.pos as Vector3).z)
-		var dist := c2d.distance_to(t2d)
-		var los_blocked := NavigationMapManager.is_los_blocked_2d(c2d, t2d)
-		if dist <= (t.concealment as float) * spot_margin and not los_blocked:
-			covered += 1
-		if dist < my_concealment * safe_margin and not los_blocked:
-			stealth -= 1.0 / targets.size()
-
-	var score := W_COVERAGE * (float(covered) / targets.size())
-	score += W_STEALTH * clampf(stealth, 0.0, 1.0)
-
-	# Proximity: prefer candidates close to our current position.  Normalised
-	# against the full span a candidate can sit at (our distance to the
-	# centroid, plus the ring we are placing them on).  Normalising against
-	# ring_radius alone saturates to zero for every candidate as soon as we are
-	# further out than one ring, which silently removes this term exactly when
-	# it matters most.
-	var dist_to_us := c2d.distance_to(env.ship_2d as Vector2)
-	score += W_DISTANCE * clampf(1.0 - dist_to_us / float(env.dist_scale), 0.0, 1.0)
-
-	return { pos = c3d, score = score, covered = covered }
-
-
-## Ground worth taking when nothing at all has been seen. See STAGING_MAX_DEPTH.
-##
-## Returns a hold rather than null once the budget is spent: the alternative in
-## the destroyer ladder is Chase, which runs at the nearest last-known position
-## at flank speed, and arriving lit up and alone somewhere the contact has
-## already left is worse than holding the ground we came for.
-##
-## Null only when this bot believes in nothing on its own flank - which for a
-## low-aptitude bot is the normal case, since it does not credit ships nobody
-## has seen at all (EnemyPresumption.use_spawn_line). Those fall through to Hunt
-## as they always did.
-func _staging_intent(ctx: SkillContext, my_concealment: float, safe_margin: float) -> NavIntent:
-	var behavior = ctx.behavior
-	var ship: Ship = ctx.ship
-	var here: Vector3 = ship.global_position
-
-	var best: Dictionary = {}
-	var best_dist: float = INF
-	for guess in behavior.get_presumed_contacts():
-		var gp: Vector3 = guess.position
-		# The flank gate, not a distance gate. Below COMMIT_COVERAGE this is
-		# what stops the whole screen sliding across the map onto one flank.
-		if not behavior.flank_permits(gp):
+## Past the station, away from the lit enemy closing on it fastest.
+static func _run_out(belief: Array[Dictionary], st: Vector2) -> Vector2:
+	var out := Vector2.ZERO
+	for b in belief:
+		if int(b.source) != 0:
 			continue
-		var d: float = gp.distance_to(here)
-		if d < best_dist:
-			best_dist = d
-			best = guess
-	if best.is_empty():
-		return null
-
-	var bearing: Vector3 = (best.position as Vector3) - here
-	bearing.y = 0.0
-	if bearing.length_squared() < 1.0:
-		return null
-	bearing = bearing.normalized()
-
-	# Stop short by our own detection radius: the errand is to see it, not to
-	# meet it, and the contact is a disc rather than a point anyway.
-	var travel: float = maxf(best_dist - my_concealment * safe_margin, 0.0)
-
-	# Spend no more of the gap than the budget allows.
-	var dest: Vector3 = _clamp_to_budget(behavior, here, here + bearing * maxf(travel, 0.0),
-		STAGING_MAX_DEPTH)
-	dest.y = 0.0
-	dest = behavior._get_valid_nav_point(dest)
-
-	var to_dest: Vector3 = dest - here
-	to_dest.y = 0.0
-	var heading: float = atan2(to_dest.x, to_dest.z) \
-		if to_dest.length_squared() > 1.0 else behavior._get_ship_heading()
-
-	# Staging never accepts exposure to make vision - that is a decision for a
-	# contact we have actually found.
-	stealth_corridor = true
-	return NavIntent.create(dest, heading)
-
-
-## Pull `dest` back along the line from `here` until it is no deeper into the
-## enemy half than `budget` allows. See FleetFrame.depth_of.
-##
-## Applied to every destination this skill produces, not just the speculative
-## ones. The ring that Phase 1 and Phase 2 place has no opinion about depth at
-## all: it sits at a fixed radius around an inverse-distance-weighted centroid,
-## and a centroid is not the front of the enemy line. With contacts spread
-## through their half, the centroid can be kilometres behind the leading ship,
-## so a ring around it puts the station past that ship even though the arc is
-## sampled on the hemisphere facing us. That is how a spotting destination ends
-## up behind their line while every individual step looks reasonable.
-##
-## A clamp rather than a rejection: the bearing was still the right idea, it was
-## only followed too far.
-func _clamp_to_budget(behavior, here: Vector3, dest: Vector3, budget: float) -> Vector3:
-	var frame: FleetFrame = behavior.fleet_frame()
-	if frame.separation <= FleetFrame.MIN_SEPARATION:
-		return dest
-	var span: Vector3 = dest - here
-	span.y = 0.0
-	if span.length_squared() < 1.0:
-		return dest
-	var here_depth: float = frame.depth_of(here)
-	var dest_depth: float = frame.depth_of(dest)
-	if dest_depth <= budget or dest_depth - here_depth <= 0.001:
-		return dest
-	# Already past the budget before moving: do not advance at all, but do not
-	# reverse either - backing out is a retreat decision, not a spotting one.
-	var scale: float = clampf((budget - here_depth) / (dest_depth - here_depth), 0.0, 1.0)
-	var out: Vector3 = here + span * scale
-	out.y = 0.0
+		var e: Ship = b.ship
+		var away: Vector2 = (st - b.pos).normalized()
+		var closing: float = Vector2(e.linear_velocity.x, e.linear_velocity.z).dot(away)
+		if closing > 0.0 and away.length_squared() > 0.0:
+			var v: Vector2 = away * closing * RUN_OUT_S
+			if v.length() > out.length():
+				out = v
 	return out
+
+func _decline() -> NavIntent:
+	_drop()
+	stealth_corridor = false
+	return null
+
+func _inputs(ctx: SkillContext, team_id: int, belief: Array[Dictionary], refs: Array[Dictionary]) -> Dictionary:
+	var ship: Ship = ctx.ship
+	var conceal: float = NavigationMapManager.reach_conceal_radius(ship)
+	# Hurt, the spotter keeps further out: one more detection is worth less than the hull.
+	var hp_frac: float = clampf(ship.health_controller.current_hp / maxf(ship.health_controller.max_hp, 1.0), 0.0, 1.0)
+	var margin: float = 1.0 + HURT_MARGIN * (1.0 - hp_frac)
+	# Hydro or radar with a charge left sees a hider from further out than its concealment lets us.
+	var ocp: ConcealmentParams = ship.concealment.params.p() if ship.concealment != null and ship.concealment.params != null else null
+	var sensor: float = ctx.server._latent_force_spot_reach(ship)
+	if ocp != null:
+		sensor = maxf(sensor, maxf(ocp.spotting_range_override, ocp.radar_spotting_range_override))
+	var out := {"pos": PackedVector2Array(), "det": PackedFloat32Array(), "always": PackedFloat32Array(),
+		"spot": PackedFloat32Array(), "shoot": PackedByteArray()}
+	var mine := {}
+	for c in ctx.behavior.priorities:
+		if mine.size() >= BotBehavior.PRIORITY_COUNT:
+			break
+		var pe = c.ship
+		if pe == null:
+			mine[c.ref] = true
+		elif is_instance_valid(pe) and not pe.visible_to_enemy:
+			mine[pe] = true
+	for b in belief:
+		var e: Ship = b.ship
+		out.pos.append(b.pos + Vector2(e.linear_velocity.x, e.linear_velocity.z) * LEAD_S if int(b.source) == 0 else b.pos)
+		var cp: ConcealmentParams = e.concealment.params.p() if e.concealment != null and e.concealment.params != null else null
+		# Not out-concealing it, we are seen wherever we spot it from: only its radar and hydro keep us off.
+		var sight: float = conceal if cp == null or conceal <= cp.radius else 0.0
+		var sensor_r: float = maxf(float(b.force_spot), ctx.server._latent_force_spot_reach(e))
+		if sensor_r > 0.0:
+			sensor_r += SENSOR_MARGIN_M
+		out.det.append(maxf(maxf(sight, sensor_r) * margin - float(b.spread), 0.0))
+		# Radar and hydro see through islands.
+		out.always.append(maxf(float(b.force_spot) * margin - float(b.spread), 0.0) if float(b.force_spot) > 0.0 else 0.0)
+		var sr: float = maxf(maxf(cp.radius if cp != null else 0.0, sensor) - FIND_INSIDE_M, 0.0)
+		# It may be anywhere in its spread: only this near the guess is sure to see it.
+		if not e.visible_to_enemy:
+			sr = maxf(sr - float(b.spread), out.det[out.det.size() - 1] + LOOK_M)
+		out.spot.append(sr)
+		out.shoot.append(1 if mine.has(e) else 0)
+	for r in refs:
+		out.pos.append(r.pos)
+		# Only inside the most a dark one of its class could hide in is it found; out-spotted, we are seen there too.
+		var hide: float = ctx.server._class_conceal(1 - team_id, ctx.server.ref_class(team_id, int(r.id)))
+		if hide <= 0.0:
+			out.det.append(conceal * margin)
+			out.spot.append(conceal * margin + LOOK_M)
+		else:
+			var sight: float = conceal * margin if conceal <= hide else 0.0
+			out.det.append(sight)
+			out.spot.append(maxf(maxf(hide, sensor) - FIND_INSIDE_M, sight + LOOK_M))
+		out.always.append(0.0)
+		out.shoot.append(1 if mine.has(r.id) else 0)
+	out.mine = not mine.is_empty()
+	if not out.mine:
+		out.shoot = _team_wanted(team_id, ship, belief, refs.size())
+	return out
+
+
+## Enemies only this ship would light: no friend holds them, no other spotter claimed them; with none, all.
+static func _team_wanted(team_id: int, ship: Ship, belief: Array[Dictionary], n_refs: int) -> PackedByteArray:
+	var now: int = SimClock.now_ms()
+	var out := PackedByteArray()
+	out.resize(belief.size() + n_refs)
+	var any_wanted := false
+	for i in belief.size():
+		var e: Ship = belief[i].ship
+		var claimer := spot_claimer(team_id, e, now)
+		var wanted: bool = not lit_by_other(e, ship) and (claimer == null or claimer == ship)
+		any_wanted = any_wanted or wanted
+		out[i] = 1 if wanted else 0
+	if not any_wanted:
+		out.fill(1)
+	return out
+
+## Held this frame by a friend other than `me`.
+static func lit_by_other(e: Ship, me: Ship) -> bool:
+	if not e.visible_to_enemy or e.concealment == null:
+		return false
+	for f in e.concealment.spotters:
+		if f != me and is_instance_valid(f) and f.is_alive():
+			return true
+	return false
+
+## The live friend whose Spot station is set to light `e`, else null.
+static func spot_claimer(team_id: int, e: Ship, now: int) -> Ship:
+	var c: Array = _spot_claims.get(team_id, {}).get(e.get_instance_id(), [])
+	if c.is_empty() or now - int(c[1]) > SPOT_CLAIM_TTL_MS:
+		return null
+	var f := instance_from_id(int(c[0])) as Ship
+	return f if f != null and f.is_alive() else null
+
+func _claim_spots(team_id: int, ship: Ship, belief: Array[Dictionary]) -> void:
+	var claims: Dictionary = _spot_claims.get_or_add(team_id, {})
+	var now: int = SimClock.now_ms()
+	for i in mini(belief.size(), 64):
+		if _mask & (1 << i) == 0:
+			continue
+		var e: Ship = belief[i].ship
+		var held := spot_claimer(team_id, e, now)
+		if held == null or held == ship:
+			claims[e.get_instance_id()] = [ship.get_instance_id(), now]

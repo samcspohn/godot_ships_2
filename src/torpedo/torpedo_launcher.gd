@@ -21,7 +21,10 @@ func to_bytes(full: bool) -> PackedByteArray:
 func from_bytes(b: PackedByteArray, full: bool) -> void:
 	var reader = StreamPeerBuffer.new()
 	reader.data_array = b
-	rotation.y = reader.get_float()
+	var rot_y = reader.get_float()
+	if rot_y != rotation.y:
+		rotation.y = rot_y
+	# rotation.y = reader.get_float()
 	if full:
 		can_fire = reader.get_u8() == 1
 		_valid_target = reader.get_u8() == 1
@@ -77,6 +80,7 @@ func fire() -> void:
 			reload = 0.0
 			can_fire = false
 			var offset:Vector3 = -muzzles[0].global_basis.x * 0.012 * (float(muzzles.size() -1) / 2.0)
+			var salvo := TorpStats.open(_ship, self, muzzles.size(), get_torp().speed * TorpedoManager.TORPEDO_SPEED_MULTIPLIER, get_params()._range)
 			for m in muzzles:
 				#var dispersion_point = dispersion_calculator.calculate_dispersion_point(_aim_point, self.global_position)
 				#var aim = ProjectilePhysicsWithDrag.calculate_launch_vector(m.global_position, dispersion_point, my_params.shell.speed, my_params.shell.drag)
@@ -84,6 +88,20 @@ func fire() -> void:
 				var t = ProjectileManager.get_current_time()
 				var velocity = -m.global_basis.z + offset
 				var _id = (TorpedoManager as _TorpedoManager).fireTorpedo(velocity, m.global_position, get_torp(), t, _ship, get_params()._range, self)
+				TorpedoManager.torpedos[_id].salvo = salvo
+				var bc := _ship.get_node_or_null("Modules/BotController")
+				if bc != null and bc.behavior != null and bc.behavior.torpedo_target_position.is_finite():
+					TorpedoManager.torpedos[_id].aim_d = m.global_position.distance_to(bc.behavior.torpedo_target_position)
+				elif _aim_point.is_finite():
+					TorpedoManager.torpedos[_id].aim_d = Vector2(m.global_position.x, m.global_position.z).distance_to(Vector2(_aim_point.x, _aim_point.z))
 				(TorpedoManager as _TorpedoManager).notify_fired(_id, m.global_position, velocity, t, get_torp(), _ship, false)
 				offset += muzzles[0].global_basis.x * 0.012
+			_ship.stats.torpedoes_fired += muzzles.size()
+			if SkillStance.duel_trace.has(_ship.ship_name):
+				var bc := _ship.get_node_or_null("Modules/BotController")
+				var aim: Vector3 = bc.behavior.torpedo_target_position if bc != null and bc.behavior != null else Vector3.INF
+				print("TORP ", JSON.stringify({"t": SimClock.now(), "pos": [muzzles[0].global_position.x, muzzles[0].global_position.z],
+					"dirs": muzzles.map(func(m): return [-m.global_basis.z.x, -m.global_basis.z.z]),
+					"spread": muzzles[0].global_basis.x.x * 0.012, "speed": get_torp().speed * TorpedoManager.TORPEDO_SPEED_MULTIPLIER,
+					"aim": [aim.x, aim.z], "lead_target": [_aim_point.x, _aim_point.z]}))
 			reload = 0

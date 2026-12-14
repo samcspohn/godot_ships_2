@@ -10,9 +10,11 @@ impl HpaGraph {
         self.sub_clusters.clear();
         self.cluster_block_count.clear();
         self.cluster_threat_blocked.clear();
+        self.cluster_threat_cost.clear();
         self.threat_blocked_cids.clear();
         self.threat_blocked_count = 0;
         self.obstacles.clear();
+        self.regions.borrow_mut().clear();
 
         // `map.is_valid()` has no Rust equivalent — `Gd<NavigationMap>` is always a
         // valid reference once constructed, so only the `is_built()` check applies.
@@ -80,6 +82,14 @@ impl HpaGraph {
 
         self.build_clusters();
         self.build_sub_clusters();
+        self.cell_scratch.borrow_mut().begin((self.grid_w * self.grid_h) as usize);
+        self.centre_sdf = {
+            let m = map.bind();
+            (0..self.grid_w * self.grid_h).map(|i| {
+                let (wx, wz) = self.grid_to_world(i % self.grid_w, i / self.grid_w);
+                m.get_distance_impl(wx, wz)
+            }).collect()
+        };
 
         let navigable_count = self.clusters.iter().filter(|c| c.navigable).count() as i32;
         let sub_navigable_count = self.sub_clusters.iter().filter(|s| s.navigable).count() as i32;
@@ -100,6 +110,7 @@ impl HpaGraph {
         self.clusters = vec![Cluster::default(); total];
         self.cluster_block_count = vec![0; total];
         self.cluster_threat_blocked = vec![0; total];
+        self.cluster_threat_cost = vec![0.0; total];
 
         const NEG_INF: f32 = f32::NEG_INFINITY;
         const POS_INF: f32 = f32::INFINITY;
@@ -181,6 +192,10 @@ impl HpaGraph {
     pub(crate) fn build_sub_clusters(&mut self) {
         let total = (self.nsubx * self.nsubz) as usize;
         self.sub_clusters = vec![SubCluster::default(); total];
+        self.sub_threat_cost = vec![0.0; total];
+        self.sub_threat_blocked = vec![0; total];
+        self.threat_blocked_sids.clear();
+        self.sub_layer_active.set(false);
 
         const NEG_INF: f32 = f32::NEG_INFINITY;
         const POS_INF: f32 = f32::INFINITY;

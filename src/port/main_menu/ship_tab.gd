@@ -120,6 +120,8 @@ func _create_armor_filter_panel():
 
 	add_child(armor_filter_panel)
 
+
+# todo: get name from ship scene instead of hardcoding
 func _load_ship_buttons():
 	# Only allow selection of Bismarck3 and H44
 	var available_ships = [
@@ -128,11 +130,15 @@ func _load_ship_buttons():
 		{"name": "Kaiser Wilhelm", "path": "res://assets/Ships/H42/H42.tscn"},
 		{"name": "SP1", "path": "res://assets/Ships/SP1/SP1.tscn"},
 		{"name": "Wotan", "path": "res://assets/Ships/H44/H44.2.tscn"},
-		{"name": "Götterdämmarung", "path": "res://assets/Ships/H45/H45.tscn"},
+		{"name": "Jötunn", "path": "res://assets/Ships/SP1_t11.tscn"},
+		# {"name": "Götterdämmarung", "path": "res://assets/Ships/H45/H45.tscn"},
 		{"name": "Yamato", "path": "res://assets/Ships/Yamato/Yamato.tscn"},
 		{"name": "Shimakaze", "path": "res://assets/Ships/Shimakaze/Shimakaze.tscn"},
 		{"name": "Des Moines", "path": "res://assets/Ships/DesMoines/DesMoines.tscn"},
-		{"name" : "Montana", "path": "res://assets/Ships/Montana/Montana.tscn"},
+		{"name": "Montana", "path": "res://assets/Ships/Montana/Montana.tscn"},
+		{"name": "Vermont", "path": "res://assets/Ships/Vermont/Montana_t11.tscn"},
+		{"name": "MLK-16-130", "path": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn"},
+		{"name": "MLK-24-130", "path": "res://assets/Ships/Bigensk.tscn"},
 	]
 
 	for ship_data in available_ships:

@@ -9,12 +9,10 @@ var bulletId: int = 0
 @onready var multi_mesh: MultiMeshInstance3D
 var ray_query = PhysicsRayQueryParameters3D.new()
 var _pd_shape_query := PhysicsShapeQueryParameters3D.new()
-const TORPEDO_SPEED_MULTIPLIER = 3.0
+const TORPEDO_SPEED_MULTIPLIER = 4.0
 var transforms = PackedFloat32Array()
 var camera: Camera3D = null
 
-# Wake particle system
-@export var wake_template: ParticleTemplate
 
 
 # Torpedo indicators UI
@@ -31,10 +29,12 @@ class TorpedoData:
 	var params: TorpedoParams
 	var owner: Ship
 	var visible_to_enemy: bool = false
-	var emitter_id: int = -1  # GPU wake particle emitter ID
 	var launcher: TorpedoLauncher
 	var armed: bool = false
 	var ships_passed: Array[Ship] = []
+	## How far the firing bot's intercept lay at launch; INF unknown.
+	var aim_d: float = INF
+	var salvo: int = -1
 
 	func initialize(pos: Vector3, dir: Vector3, _params: TorpedoParams, _t: float, _owner: Ship, __range: float, tl: TorpedoLauncher, _armed: bool = false) -> void:
 		self.position = pos
@@ -44,7 +44,6 @@ class TorpedoData:
 		self.params = _params
 		self.owner = _owner
 		self._range = __range
-		self.emitter_id = -1
 		self.launcher = tl
 		self.armed = _armed
 		self.ships_passed = []
@@ -86,14 +85,12 @@ func _ready():
 
 func clear_all():
 	"""Clear all torpedoes and reset state for server scene reload."""
-	# Clear visuals and wake particle emitters for each torpedo
 	for idx in torpedos.size():
 		var p = torpedos[idx]
 		if p == null:
 			continue
-		# Free wake particle emitter
-		if p.emitter_id >= 0:
-			ParticleTemplate.free_emitter(p.emitter_id)
+		if is_instance_valid(WaveManager):
+			WaveManager.end_trail(p)
 		# Zero out the multi-mesh transform so it stops rendering
 		_clear_torpedo_transform(idx)
 	torpedos.clear()
@@ -241,11 +238,8 @@ func _process(_delta: float) -> void:
 		#var scale_factor = min(base_scale * (1 + distance * distance_factor), max_scale_factor)
 		#update_transform_scale(id, scale_factor)
 
-		# Update wake particle emitter position
-		if p.emitter_id >= 0:
-			var pos = p.position
-			pos.y = 0.2 # Keep wake on water surface
-			ParticleTemplate.update_emitter_position(p.emitter_id, pos)
+		if is_instance_valid(WaveManager):
+			WaveManager.trail_point(p, p.position)
 
 		id += 1
 		#var offset = p.position - p.trail_pos
@@ -309,8 +303,12 @@ func _physics_process(_delta: float) -> void:
 							notify_armed(id) # Update indicators for enemy teams
 						break
 
+		if p.salvo >= 0:
+			TorpStats.track(p.salvo, p.position, p.visible_to_enemy)
 		if p.position.distance_to(p.start_position) > p._range:
 			# Out of range
+			if p.salvo >= 0:
+				TorpStats.close(p.salvo, "expire")
 			self.destroyTorpedo(id, p.position)
 			id += 1
 			continue
@@ -328,7 +326,7 @@ func _physics_process(_delta: float) -> void:
 				continue
 			if hit_ship.team.team_id == p.owner.team.team_id:
 				continue
-			hit_ship.stats.potential_damage += p.params.damage
+			hit_ship.stats.add_potential(p.params.damage, p.owner)
 			p.ships_passed.append(hit_ship)
 
 		# Perform the raycast
@@ -357,23 +355,33 @@ func _physics_process(_delta: float) -> void:
 
 						if armor_part.type == ArmorPart.Type.CASEMATE or armor_part.type == ArmorPart.Type.CITADEL:
 							damage *= (1.0 - hp.params.p().torpedo_protection)
-							dmg_sunk = hp.apply_damage(damage, p.params.damage, armor_part, true, HPManager.DAMAGE_TYPE.TORPEDO, HPManager.DAMAGE_LEVEL.HEAVY, p.owner)
+							var target_part: ArmorPart = ship.citadel if ship.citadel != null else armor_part
+							dmg_sunk = hp.apply_damage(damage, p.params.damage, target_part, true, HPManager.DAMAGE_TYPE.TORPEDO, HPManager.DAMAGE_LEVEL.HEAVY, p.owner, 1.0)
 						else:
-							dmg_sunk = hp.apply_damage(damage, p.params.damage, armor_part, true, HPManager.DAMAGE_TYPE.TORPEDO, HPManager.DAMAGE_LEVEL.MEDIUM, p.owner)
+							dmg_sunk = hp.apply_damage(damage, p.params.damage, armor_part, true, HPManager.DAMAGE_TYPE.TORPEDO, HPManager.DAMAGE_LEVEL.MEDIUM, p.owner, 1.0)
 
 						# 	damage *= (1.0 - hp.params.p().torpedo_protection)
 						# 	armor_part = ship.citadel
 					# var dmg_sunk = hp.apply_damage(damage, p.params.damage, armor_part, true, 1)
 
-					if dmg_sunk[1]:
-						# Ship sunk
-						if p.owner:
-							p.owner.stats.frags += 1
 					# Track torpedo damage dealt
 					track_torpedo_damage_dealt(p.owner, dmg_sunk[0], collision.position)
 					p.owner.stats.damage_ship(ship, dmg_sunk[0])
+					ship.stats.torpedo_hits_taken += 1
+					ship.stats.torpedo_taken += dmg_sunk[0]
 					# Apply flooding damage
 					apply_flood_damage(p, ship, collision.position)
+					if p.salvo >= 0:
+						TorpStats.close(p.salvo, "hit", ship, dmg_sunk[0])
+				elif p.salvo >= 0:
+					TorpStats.close(p.salvo, "other")
+			elif is_instance_valid(p.owner):
+				if p.salvo >= 0:
+					TorpStats.close(p.salvo, "ground", null, 0.0, collision.position)
+				if p.start_position.distance_to(collision.position) < p.aim_d:
+					p.owner.stats.torpedoes_grounded += 1
+				else:
+					p.owner.stats.torpedoes_grounded_late += 1
 			self.destroyTorpedo(id, collision.position)
 		id += 1
 
@@ -397,6 +405,8 @@ func notify_armed(id: int):
 		for e in enemy_ships:
 			if !e.team.is_bot:
 				arm_torp.rpc_id(e.peer_id, id)
+	for spectator_id in server.spectators:
+		arm_torp.rpc_id(spectator_id, id)
 
 @rpc("call_remote", "reliable", "authority")
 func notify_torpedo_detected(id: int):
@@ -419,6 +429,8 @@ func notify_detected(id: int):
 	for ship in friendly_ships:
 		if !ship.team.is_bot:
 			notify_torpedo_detected.rpc_id(ship.peer_id, id)
+	for spectator_id in server.spectators:
+		notify_torpedo_detected.rpc_id(spectator_id, id)
 
 
 
@@ -489,10 +501,6 @@ func fireTorpedoClient(pos: Vector3, vel: Vector3, t: float, id: int, speed: flo
 
 	torp.initialize(pos, vel, params, t, _owner, 0.0, null, armed)
 
-	# Allocate wake particle emitter
-	if wake_template != null:
-		torp.emitter_id = wake_template.allocate_emitter(pos, 1.0, 0.2, 1.0, 0.0)
-
 	if self.torpedos.get(id) != null:
 		push_error("Torpedo ID already exists")
 	self.torpedos.set(id, torp)
@@ -536,6 +544,8 @@ func notify_fired(id: int, pos: Vector3, vel: Vector3, t: float, params: Torpedo
 	for ship in server._get_team_ships(_owner.team.team_id):
 		if not ship.team.is_bot:
 			fireTorpedoClient.rpc_id(ship.peer_id, pos, vel, t, id, params.speed, params.damage, _owner.get_path(), armed)
+	for spectator_id in server.spectators:
+		fireTorpedoClient.rpc_id(spectator_id, pos, vel, t, id, params.speed, params.damage, _owner.get_path(), armed)
 
 
 func _clear_torpedo_transform(idx: int) -> void:
@@ -566,10 +576,9 @@ func destroyTorpedo_c(id, pos: Vector3) -> void:
 
 	var radius = torp.params.damage * 8 / 20000.0
 
-	# Free wake particle emitter
-	if torp.emitter_id >= 0:
-		ParticleTemplate.free_emitter(torp.emitter_id)
-		torp.emitter_id = -1
+	if is_instance_valid(WaveManager):
+		WaveManager.end_trail(torp)
+		WaveManager.add_muzzle_blast(Vector3(pos.x, 0.0, pos.z), radius)
 
 	HitEffects.he_explosion_effect(pos, radius, Vector3.UP)
 	HitEffects.sparks_effect(pos, radius, Vector3.UP)

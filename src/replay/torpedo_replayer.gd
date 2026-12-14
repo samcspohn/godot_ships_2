@@ -9,9 +9,8 @@ extends Node3D
 # Constants  (mirror torpedo_manager.gd)
 # ---------------------------------------------------------------------------
 
-## Simulation speed multiplier applied to torpedo flight time.
-## Must match _TorpedoManager.TORPEDO_SPEED_MULTIPLIER in the live game.
-const TORPEDO_SPEED_MULTIPLIER: float = 3.0
+## Torpedo flight-time multiplier the match ran at; set from the replay being played.
+var speed_multiplier: float = 3.0
 
 ## Knots → metres-per-second conversion factor.
 const KNOTS_TO_MS: float = 0.514444
@@ -28,7 +27,6 @@ const KNOTS_TO_MS: float = 0.514444
 ##   armed      : bool
 ##   detected   : bool
 ##   fire_timestamp : float          – replay-relative fire time (preamble ts)
-##   emitter_id : int                – GPU wake particle emitter ID (-1 if none)
 var _active_torpedos: Dictionary = {}
 
 ## When true, skip GPU emitter allocation for all active torpedos.
@@ -89,7 +87,6 @@ func spawn_torpedo(event: Dictionary) -> void:
 		"armed"        : false,
 		"detected"     : false,
 		"fire_timestamp" : event.get("timestamp", 0.0),
-		"emitter_id"   : -1,
 	}
 
 
@@ -104,8 +101,7 @@ func update_torpedos(current_time: float) -> void:
 		var event: Dictionary   = entry.event
 		var fire_ts: float      = entry.fire_timestamp
 
-		# t_flight uses the same TORPEDO_SPEED_MULTIPLIER as torpedo_manager.gd.
-		var t_flight: float     = (current_time - fire_ts) * TORPEDO_SPEED_MULTIPLIER
+		var t_flight: float     = (current_time - fire_ts) * speed_multiplier
 
 		# Torpedo hasn't been fired yet in replay time (e.g. after a backward seek).
 		if t_flight < 0.0:
@@ -146,22 +142,13 @@ func update_torpedos(current_time: float) -> void:
 			mesh_inst.global_position = pos
 		mesh_inst.visible = true
 
-		# ---- Wake emitter (lazy allocation) ----
-		# Allocate at the torpedo's current position, not at start_pos.  This
-		# ensures seek-restored torpedoes start their trail where they actually
-		# are rather than dragging a line from the original fire point.
-		# Wake stays on the water surface (y ≈ 0.2) regardless of the torpedo
-		# itself diving to y = -2.0, mirroring torpedo_manager._process().
-		var wake_pos: Vector3 = Vector3(pos.x, 0.2, pos.z)
-		if not is_seeking and entry.emitter_id < 0:
-			if is_instance_valid(HitEffects) and HitEffects.wake_template != null:
-				entry.emitter_id = HitEffects.wake_template.allocate_emitter(
-					wake_pos, 1.0, 0.2, 1.0, 0.0)
-				_active_torpedos[torp_id] = entry
-
-		# Update existing wake emitter position.
-		if entry.emitter_id >= 0:
-			ParticleTemplate.update_emitter_position(entry.emitter_id, wake_pos)
+		# Seeking restarts the trail at the restored position instead of drawing
+		# a line from wherever the torpedo was before the jump.
+		if is_instance_valid(WaveManager):
+			if is_seeking:
+				WaveManager.end_trail(mesh_inst)
+			else:
+				WaveManager.trail_point(mesh_inst, pos)
 
 	# Deferred removal to avoid mutating the dict while iterating.
 	for dead_id in to_remove:
@@ -211,6 +198,8 @@ func destroy_torpedo(torp_id: int, world_pos: Vector3) -> void:
 		HitEffects.he_explosion_effect(world_pos, radius, Vector3.UP)
 		HitEffects.sparks_effect(world_pos, radius, Vector3.UP)
 		HitEffects.splash_effect(Vector3(world_pos.x, 0.0, world_pos.z), radius)
+		if is_instance_valid(WaveManager):
+			WaveManager.add_muzzle_blast(Vector3(world_pos.x, 0.0, world_pos.z), radius)
 
 
 ## Immediately destroy all torpedo visuals.
@@ -220,6 +209,37 @@ func clear_all() -> void:
 		_free_torpedo_entry(_active_torpedos[torp_id])
 	_active_torpedos.clear()
 
+## Same dicts as the navigator's get_debug_torpedo_threat_points, for armed, detected torpedoes from enemy_ids.
+func threat_points(ship_pos: Vector3, enemy_ids: Dictionary, current_time: float, track_range: float = 3000.0) -> Array:
+	const VIS_DIST := 3000.0
+	var out := []
+	for torp_id in _active_torpedos:
+		var entry: Dictionary = _active_torpedos[torp_id]
+		var event: Dictionary = entry.event
+		if not entry.armed or not entry.detected or not enemy_ids.has(event.get("ship_id", -1)):
+			continue
+		var t_flight: float = (current_time - entry.fire_timestamp) * speed_multiplier
+		var dir3: Vector3 = event.get("direction", Vector3.FORWARD)
+		var dir := Vector2(dir3.x, dir3.z)
+		if t_flight < 0.0 or dir.length_squared() < 1e-6:
+			continue
+		dir = dir.normalized()
+		var speed_ms: float = event.get("speed_knts", 30.0) * KNOTS_TO_MS
+		var start: Vector3 = event.get("start_pos", Vector3.ZERO)
+		var pos := Vector2(start.x, start.z) + dir * speed_ms * t_flight
+		var to_ship := Vector2(ship_pos.x, ship_pos.z) - pos
+		if to_ship.length() > track_range:
+			continue
+		var center := pos + dir * VIS_DIST * 0.5
+		var end := pos + dir * VIS_DIST
+		out.append({
+			"landing_x": center.x, "landing_z": center.y,
+			"time_remaining": maxf(to_ship.dot(dir) / (speed_ms * speed_multiplier), 0.0), "caliber": 2000.0,
+			"line_start_x": pos.x, "line_start_z": pos.y, "line_end_x": end.x, "line_end_z": end.y,
+		})
+	return out
+
+
 # ---------------------------------------------------------------------------
 # Private helpers
 # ---------------------------------------------------------------------------
@@ -228,5 +248,5 @@ func clear_all() -> void:
 func _free_torpedo_entry(entry: Dictionary) -> void:
 	if is_instance_valid(entry.get("mesh")):
 		entry.mesh.queue_free()
-	if entry.get("emitter_id", -1) >= 0:
-		ParticleTemplate.free_emitter(entry.emitter_id)
+	if is_instance_valid(WaveManager):
+		WaveManager.end_trail(entry.get("mesh"))

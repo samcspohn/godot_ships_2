@@ -59,9 +59,15 @@ func _ready():
 	else:
 		set_physics_process(false)
 
+## Sim seconds since the last per-second tick; tick counts drift from sim time under --time-scale.
+var _sec_clock := 0.0
+
 func _physics_process(delta: float) -> void:
 	if _Utils.authority():
-		var sec_tic = Engine.get_physics_frames() % Engine.physics_ticks_per_second == 0
+		_sec_clock += delta
+		var sec_tic := _sec_clock >= 1.0
+		if sec_tic:
+			_sec_clock -= 1.0
 		if lifetime > 0:
 			if sec_tic: # tick every second
 				_sync.rpc(lifetime)
@@ -86,13 +92,11 @@ func damage(delta):
 		var dmg_rate = _params.dmg_rate
 		var dmg = max_hp * dmg_rate
 		# var dmg_sunk = hp.apply_light_damage(dmg * delta)
-		var dmg_sunk = hp.apply_damage(dmg * delta, dmg * delta, null, false, HPManager.DAMAGE_TYPE.FLOOD, HPManager.DAMAGE_LEVEL.LIGHT, _owner)
+		var dmg_sunk = hp.apply_damage(dmg * delta, dmg * delta, null, false, HPManager.DAMAGE_TYPE.FLOOD, HPManager.DAMAGE_LEVEL.LIGHT, _owner, 1.0)
 		_owner.stats.flood_damage += dmg_sunk[0]
 		_owner.stats.total_damage += dmg_sunk[0]
-		_ship.stats.potential_damage += dmg_sunk[0]
+		_ship.stats.add_potential(dmg_sunk[0], _owner)
 		_owner.stats.damage_ship(_ship, dmg_sunk[0])
-		if dmg_sunk[1]:
-			_owner.stats.frags += 1
 		# --- replay hook (v4): record the actual damage applied this tick so
 		# the replay HUD can rebuild flood_damage / total_damage bidirectionally.
 		if _Utils.authority() and dmg_sunk[0] > 0.0:

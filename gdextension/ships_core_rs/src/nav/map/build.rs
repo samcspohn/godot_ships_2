@@ -6,6 +6,9 @@ use godot::classes::{
 
 use super::NavigationMap;
 
+/// Below any keel; also keeps bilinear floor samples sane next to open sea.
+pub(crate) const FLOOR_DEEP: f32 = -50.0;
+
 impl NavigationMap {
     pub(crate) fn build_from_collision_shapes_impl(&mut self, island_bodies: Array<Gd<Node3D>>) {
         // Calculate grid dimensions
@@ -29,6 +32,11 @@ impl NavigationMap {
         // inflating island footprints in the SDF.
         let mut land_mask = vec![false; total_usize];
         let mut height_grid = vec![0.0f32; total_usize];
+        let mut height_mid = vec![0.0f32; total_usize];
+        let mut tris: Vec<[Vector3; 3]> = Vec::new();
+        self.floor_grid = vec![FLOOR_DEEP; total_usize];
+        self.ground_grid.clear();
+        self.ground_draft = 0.0;
 
         let island_count = island_bodies.len();
         godot_print!("[NavigationMap] Processing {} island bodies...", island_count);
@@ -63,8 +71,10 @@ impl NavigationMap {
                             // rasterize_triangle now internally filters by Y > 0
                             if v0.y.max(v1.y).max(v2.y) > 0.0 {
                                 above_water_tris += 1;
+                                tris.push([v0, v1, v2]);
                             }
-                            self.rasterize_triangle(v0, v1, v2, &mut land_mask, &mut height_grid);
+                            self.rasterize_triangle(v0, v1, v2, &mut land_mask, &mut height_grid, &mut height_mid);
+                            self.rasterize_floor(v0, v1, v2);
                         }
                         godot_print!(
                             "[NavigationMap]     ConcavePolygon: {} tris, {} above waterline",
@@ -88,7 +98,9 @@ impl NavigationMap {
                                 let v0 = shape_transform * points[0];
                                 let v1 = shape_transform * points[p];
                                 let v2 = shape_transform * points[p + 1];
-                                self.rasterize_triangle(v0, v1, v2, &mut land_mask, &mut height_grid);
+                                tris.push([v0, v1, v2]);
+                                self.rasterize_triangle(v0, v1, v2, &mut land_mask, &mut height_grid, &mut height_mid);
+                                self.rasterize_floor(v0, v1, v2);
                             }
                         }
                         shapes_processed += 1;
@@ -101,6 +113,7 @@ impl NavigationMap {
                 let shape = match shape.try_cast::<BoxShape3D>() {
                     Ok(box_shape) => {
                         let half_extents = box_shape.get_size() * 0.5;
+                        tris.extend(box_tris(shape_transform, half_extents));
                         self.rasterize_box(
                             Vector3::new(0.0, 0.0, 0.0),
                             half_extents,
@@ -118,6 +131,7 @@ impl NavigationMap {
                 let shape = match shape.try_cast::<SphereShape3D>() {
                     Ok(sphere) => {
                         let radius = sphere.get_radius();
+                        tris.extend(box_tris(shape_transform, Vector3::new(radius, radius, radius)));
                         self.rasterize_sphere(
                             Vector3::new(0.0, 0.0, 0.0),
                             radius,
@@ -135,6 +149,7 @@ impl NavigationMap {
                 if let Ok(cylinder) = shape.try_cast::<CylinderShape3D>() {
                     let radius = cylinder.get_radius();
                     let height = cylinder.get_height();
+                    tris.extend(box_tris(shape_transform, Vector3::new(radius, height * 0.5, radius)));
                     self.rasterize_cylinder(
                         Vector3::new(0.0, 0.0, 0.0),
                         radius,
@@ -183,7 +198,19 @@ impl NavigationMap {
         // Step 5: Allocate reusable A* buffers
         self.allocate_search_buffers();
 
+        for (m, &h) in height_mid.iter_mut().zip(height_grid.iter()) {
+            if *m <= 0.0 {
+                *m = h;
+            }
+        }
+        for (f, &h) in self.floor_grid.iter_mut().zip(height_grid.iter()) {
+            if h > 0.0 {
+                *f = f.max(h);
+            }
+        }
+        self.height_mid_grid = height_mid;
         self.height_grid = height_grid;
+        self.collider_tris = tris;
         let mut max_terrain_height = 0.0f32;
         for h in &self.height_grid {
             max_terrain_height = max_terrain_height.max(*h);
@@ -373,6 +400,7 @@ impl NavigationMap {
         // Allocate reusable A* buffers
         self.allocate_search_buffers();
 
+        self.height_mid_grid = height_grid.clone();
         self.height_grid = height_grid;
         let mut max_terrain_height = 0.0f32;
         for h in &self.height_grid {
@@ -388,6 +416,36 @@ impl NavigationMap {
         );
     }
 
+    /// Max collider height at each cell centre the triangle covers, or at its point nearest a centre within the cell.
+    fn rasterize_floor(&mut self, v0: Vector3, v1: Vector3, v2: Vector3) {
+        let g = [self.world_to_grid(v0.x, v0.z), self.world_to_grid(v1.x, v1.z), self.world_to_grid(v2.x, v2.z)];
+        let area = (g[1].0 - g[0].0) * (g[2].1 - g[0].1) - (g[1].1 - g[0].1) * (g[2].0 - g[0].0);
+        if area.abs() < 1.0e-4 {
+            return;
+        }
+        let lo_x = (g.iter().map(|p| p.0).fold(f32::INFINITY, f32::min) - 0.5).floor().max(0.0) as i32;
+        let hi_x = ((g.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max) + 0.5).ceil() as i32).min(self.grid_width - 1);
+        let lo_z = (g.iter().map(|p| p.1).fold(f32::INFINITY, f32::min) - 0.5).floor().max(0.0) as i32;
+        let hi_z = ((g.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max) + 0.5).ceil() as i32).min(self.grid_height - 1);
+        let ys = [v0.y, v1.y, v2.y];
+        for iz in lo_z..=hi_z {
+            for ix in lo_x..=hi_x {
+                let (px, pz) = (ix as f32 + 0.5, iz as f32 + 0.5);
+                let bary = |a: usize, b: usize| ((g[b].0 - g[a].0) * (pz - g[a].1) - (g[b].1 - g[a].1) * (px - g[a].0)) / area;
+                let w = [bary(1, 2), bary(2, 0), bary(0, 1)].map(|x| x.max(0.0));
+                let sum = w[0] + w[1] + w[2];
+                let w = w.map(|x| x / sum.max(1.0e-6));
+                let (qx, qz) = (w[0] * g[0].0 + w[1] * g[1].0 + w[2] * g[2].0, w[0] * g[0].1 + w[1] * g[1].1 + w[2] * g[2].1);
+                if (qx - px).abs() > 0.5 || (qz - pz).abs() > 0.5 {
+                    continue;
+                }
+                let y = w[0] * ys[0] + w[1] * ys[1] + w[2] * ys[2];
+                let i = (iz * self.grid_width + ix) as usize;
+                self.floor_grid[i] = self.floor_grid[i].max(y);
+            }
+        }
+    }
+
     pub(crate) fn rasterize_triangle(
         &mut self,
         v0: Vector3,
@@ -395,6 +453,7 @@ impl NavigationMap {
         v2: Vector3,
         land_mask: &mut [bool],
         height_grid: &mut [f32],
+        height_mid: &mut [f32],
     ) {
         // Project triangle to XZ plane and rasterize onto the grid.
         // AGGRESSIVE rasterization: mark ANY cell that the triangle touches, even partially.
@@ -563,7 +622,24 @@ impl NavigationMap {
                     if all_above {
                         let idx = (iz * self.grid_width + ix) as usize;
                         land_mask[idx] = true;
+                        // Envelope for the terrain-skip tests; a surface sample
+                        // for anything that models a shell arc against the grid.
                         height_grid[idx] = height_grid[idx].max(max_y);
+                        let px = ix as f32 + 0.5;
+                        let pz = iz as f32 + 0.5;
+                        let mut w0 = edge_func(gx1, gz1, gx2, gz2, px, pz) * inv_area;
+                        let mut w1 = edge_func(gx2, gz2, gx0, gz0, px, pz) * inv_area;
+                        let mut w2 = edge_func(gx0, gz0, gx1, gz1, px, pz) * inv_area;
+                        w0 = w0.max(0.0);
+                        w1 = w1.max(0.0);
+                        w2 = w2.max(0.0);
+                        let wsum = w0 + w1 + w2;
+                        let y_mid = if wsum > 0.0 {
+                            (w0 * v0.y + w1 * v1.y + w2 * v2.y) / wsum
+                        } else {
+                            (v0.y + v1.y + v2.y) / 3.0
+                        };
+                        height_mid[idx] = height_mid[idx].max(y_mid);
                     } else {
                         // Mixed triangle: interpolate Y at cell center using barycentric coords.
                         // If center is outside triangle, use nearest-point clamping to be aggressive:
@@ -806,4 +882,15 @@ impl NavigationMap {
             }
         }
     }
+}
+
+/// The 12 triangles of a box of `half` extents under `t`: spheres and cylinders stand in as their bounding box.
+fn box_tris(t: Transform3D, half: Vector3) -> Vec<[Vector3; 3]> {
+    let c = |i: usize| t * Vector3::new(
+        if i & 1 != 0 { half.x } else { -half.x },
+        if i & 2 != 0 { half.y } else { -half.y },
+        if i & 4 != 0 { half.z } else { -half.z },
+    );
+    let faces = [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]];
+    faces.iter().flat_map(|f| [[c(f[0]), c(f[1]), c(f[2])], [c(f[0]), c(f[2]), c(f[3])]]).collect()
 }

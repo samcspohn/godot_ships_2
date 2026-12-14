@@ -1,4 +1,8 @@
 {
+  "res://assets/Ships/Bigensk.tscn": [
+    2.1,
+    2.1
+  ],
   "res://assets/Ships/Bismarck/Bismarck3.tscn": [
     3.8,
     3.8
@@ -10,6 +14,16 @@
   "res://assets/Ships/DesMoines/DesMoines.tscn": [
     2.5,
     2.5
+  ],
+  "res://assets/Ships/GER_150mm_Gerat_60.tres": [
+    2.25,
+    2.25
+  ],
+  "res://assets/Ships/GrafZeppelin/GrafZeppelin.tscn": [
+    2.25,
+    2.25,
+    1.75,
+    1.75
   ],
   "res://assets/Ships/H42/GER_128dp.tres": [
     2.0,
@@ -39,6 +53,16 @@
     2.0,
     2.0
   ],
+  "res://assets/Ships/MLK-16-130/MLK-16-130.tscn": [
+    2.1,
+    2.1
+  ],
+  "res://assets/Ships/Montana/AMER_406_AP.tres": [
+    4.06
+  ],
+  "res://assets/Ships/Montana/AMER_406_HE.tres": [
+    4.06
+  ],
   "res://assets/Ships/Montana/Montana.tscn": [
     4.06,
     4.06
@@ -49,19 +73,29 @@
     1.5,
     1.5
   ],
+  "res://assets/Ships/SP1_t11.tscn": [
+    2.25,
+    2.25,
+    1.5,
+    1.5
+  ],
   "res://assets/Ships/Shimakaze/Shimakaze.tscn": [
     2.0,
     2.0
+  ],
+  "res://assets/Ships/Vermont/Montana_t11.tscn": [
+    4.06,
+    4.06
   ],
   "res://assets/Ships/Yamato/Yamato.tscn": [
     4.6,
     4.6,
     2.0,
     2.0,
-    1.6
+    1.75
   ],
   "res://assets/turrets/Shells/IJN_127mm_type89_HE.tres": [
-    1.6
+    1.75
   ],
   "res://src/artillary/Guns/BB_gun1.tres": [
     3.8

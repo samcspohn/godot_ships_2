@@ -1,0 +1,583 @@
+{
+ "scenario": {
+  "duration_s": 300.0,
+  "elapsed_s": 960.0,
+  "expect": "From 1796923679_0.replay at 16:00: the recorded match was won by team 0.",
+  "log_dt": 5.0,
+  "source": {
+   "at_s": 960.0,
+   "duration_s": 1205.0,
+   "final": {
+    "alive": [
+     8,
+     2
+    ],
+    "hp": [
+     153694.0,
+     22738.0
+    ],
+    "points": [
+     830,
+     325
+    ]
+   },
+   "replay": "1796923679_0.replay",
+   "winning_team": 0
+  },
+  "sunk": [
+   {
+    "class": 0,
+    "team": 1
+   },
+   {
+    "class": 0,
+    "team": 1
+   },
+   {
+    "class": 2,
+    "team": 1
+   },
+   {
+    "class": 1,
+    "team": 1
+   },
+   {
+    "class": 1,
+    "team": 1
+   },
+   {
+    "class": 0,
+    "team": 1
+   },
+   {
+    "class": 2,
+    "team": 1
+   },
+   {
+    "class": 1,
+    "team": 1
+   },
+   {
+    "class": 1,
+    "team": 1
+   },
+   {
+    "class": 0,
+    "team": 0
+   },
+   {
+    "class": 1,
+    "team": 0
+   },
+   {
+    "class": 0,
+    "team": 0
+   },
+   {
+    "class": 0,
+    "team": 0
+   }
+  ],
+  "trace": []
+ },
+ "team": {
+  "p04": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 301.8,
+     "slot": 2,
+     "used": 1
+    },
+    {
+     "last_s": 247.9,
+     "slot": 1,
+     "used": 2
+    }
+   ],
+   "heading_deg": -36.1,
+   "hp": 12980.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 300.9,
+    "pos": [
+     -11126.0,
+     4381.0
+    ],
+    "rot": -0.037,
+    "vel": [
+     -0.05,
+     -26.09
+    ]
+   },
+   "player_id": "p04",
+   "pos": [
+    -2719.6,
+    6000.6
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "speed": 43.49,
+   "team": "1",
+   "throttle": 4,
+   "torp_last_s": {
+    "0": 3.8,
+    "1": 3.4,
+    "2": 2.8
+   }
+  },
+  "p09": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 218.6,
+     "slot": 1,
+     "used": 1
+    }
+   ],
+   "heading_deg": 161.7,
+   "hp": 61638.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 0.0,
+    "pos": [
+     11959.9,
+     3162.8
+    ],
+    "rot": -0.319,
+    "vel": [
+     2.51,
+     -27.32
+    ]
+   },
+   "player_id": "p09",
+   "pos": [
+    11959.9,
+    3162.8
+   ],
+   "reload": [
+    0.497,
+    0.491,
+    0.488,
+    0.482
+   ],
+   "ship": "res://assets/Ships/Montana/Montana.tscn",
+   "speed": 26.73,
+   "team": "1",
+   "throttle": 2
+  },
+  "p10": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 539.9,
+     "slot": 1,
+     "used": 2
+    },
+    {
+     "last_s": 568.8,
+     "slot": 2,
+     "used": 1
+    }
+   ],
+   "heading_deg": -129.8,
+   "hp": 9758.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 567.9,
+    "pos": [
+     12716.0,
+     -1784.0
+    ],
+    "rot": -1.756,
+    "vel": [
+     38.96,
+     -7.55
+    ]
+   },
+   "player_id": "p10",
+   "pos": [
+    10134.9,
+    -8062.7
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "speed": 43.24,
+   "team": "1",
+   "throttle": 4,
+   "torp_last_s": {
+    "0": 287.7,
+    "1": 287.3,
+    "2": 287.0
+   }
+  },
+  "p13": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 754.1,
+     "slot": 2,
+     "used": 1
+    }
+   ],
+   "heading_deg": -30.6,
+   "hp": 14067.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 236.1,
+    "pos": [
+     17448.0,
+     -11411.0
+    ],
+    "rot": 0.352,
+    "vel": [
+     -11.8,
+     -49.21
+    ]
+   },
+   "player_id": "p13",
+   "pos": [
+    15344.2,
+    -4515.1
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "speed": 39.85,
+   "team": "0",
+   "throttle": 3,
+   "torp_last_s": {
+    "0": 5.9,
+    "1": 5.8,
+    "2": 5.8
+   }
+  },
+  "p16": {
+   "aptitude": 1,
+   "heading_deg": -137.5,
+   "hp": 15100.0,
+   "identified": false,
+   "is_bot": true,
+   "player_id": "p16",
+   "pos": [
+    9405.8,
+    -3863.8
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "speed": 39.21,
+   "team": "0",
+   "throttle": 3,
+   "torp_last_s": {
+    "0": 13.6,
+    "1": 485.6,
+    "2": 485.2
+   }
+  },
+  "p17": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 253.8,
+     "slot": 2,
+     "used": 2
+    },
+    {
+     "last_s": 227.1,
+     "slot": 1,
+     "used": 3
+    },
+    {
+     "last_s": 218.3,
+     "slot": 0,
+     "used": 1
+    }
+   ],
+   "heading_deg": 163.2,
+   "hp": 6551.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 173.9,
+    "pos": [
+     -688.0,
+     -2448.0
+    ],
+    "rot": -2.763,
+    "vel": [
+     18.08,
+     42.66
+    ]
+   },
+   "player_id": "p17",
+   "pos": [
+    3806.1,
+    -3691.4
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "speed": 33.13,
+   "team": "0",
+   "throttle": 3,
+   "torp_last_s": {
+    "0": 365.8
+   }
+  },
+  "p19": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 293.9,
+     "slot": 2,
+     "used": 3
+    },
+    {
+     "last_s": 595.9,
+     "slot": 1,
+     "used": 1
+    }
+   ],
+   "heading_deg": 173.6,
+   "hp": 18500.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 175.3,
+    "pos": [
+     -7862.0,
+     945.0
+    ],
+    "rot": -1.253,
+    "vel": [
+     45.51,
+     -14.85
+    ]
+   },
+   "player_id": "p19",
+   "pos": [
+    -4182.8,
+    -750.0
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "speed": 48.32,
+   "team": "0",
+   "throttle": 4
+  },
+  "p20": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 16.3,
+     "slot": 2,
+     "used": 4
+    },
+    {
+     "last_s": 394.6,
+     "slot": 1,
+     "used": 3
+    }
+   ],
+   "heading_deg": 44.9,
+   "hp": 14934.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 0.0,
+    "pos": [
+     -4822.3,
+     -606.9
+    ],
+    "rot": -2.358,
+    "vel": [
+     33.33,
+     30.8
+    ]
+   },
+   "player_id": "p20",
+   "pos": [
+    -4822.3,
+    -606.9
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "speed": 45.34,
+   "team": "0",
+   "throttle": 0
+  },
+  "p21": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 498.8,
+     "slot": 1,
+     "used": 2
+    }
+   ],
+   "heading_deg": -48.7,
+   "hp": 50070.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 193.8,
+    "pos": [
+     -9752.0,
+     -1292.0
+    ],
+    "rot": 1.604,
+    "vel": [
+     -36.88,
+     0.75
+    ]
+   },
+   "player_id": "p21",
+   "pos": [
+    -12247.4,
+    -725.6
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/Montana/Montana.tscn",
+   "speed": 38.65,
+   "team": "0",
+   "throttle": 4
+  },
+  "p22": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 704.9,
+     "slot": 1,
+     "used": 2
+    }
+   ],
+   "heading_deg": 66.4,
+   "hp": 9126.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 300.9,
+    "pos": [
+     -12880.0,
+     2078.0
+    ],
+    "rot": -1.638,
+    "vel": [
+     56.57,
+     1.1
+    ]
+   },
+   "player_id": "p22",
+   "pos": [
+    -11730.1,
+    5191.3
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "speed": 53.5,
+   "team": "0",
+   "throttle": 4,
+   "torp_last_s": {
+    "0": 404.0,
+    "1": 403.8,
+    "2": 402.7
+   }
+  },
+  "p23": {
+   "aptitude": 1,
+   "consumables": [
+    {
+     "last_s": 422.3,
+     "slot": 2,
+     "used": 2
+    },
+    {
+     "last_s": 422.3,
+     "slot": 3,
+     "used": 3
+    },
+    {
+     "last_s": 363.8,
+     "slot": 1,
+     "used": 2
+    },
+    {
+     "last_s": 363.8,
+     "slot": 0,
+     "used": 1
+    }
+   ],
+   "heading_deg": -57.5,
+   "hp": 25346.0,
+   "identified": true,
+   "is_bot": true,
+   "lkp": {
+    "age_s": 300.9,
+    "pos": [
+     -15092.0,
+     20.0
+    ],
+    "rot": -2.31,
+    "vel": [
+     34.48,
+     28.22
+    ]
+   },
+   "player_id": "p23",
+   "pos": [
+    -17302.7,
+    3008.3
+   ],
+   "reload": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "speed": 0.0,
+   "team": "0",
+   "throttle": 0
+  }
+ }
+}

@@ -53,6 +53,7 @@ var _speed_buttons: Array = []
 # ---------------------------------------------------------------------------
 func _ready() -> void:
 	add_child(playback)
+	Debug.set_replay_mode(true)
 
 	# Connect playback signals
 	playback.time_changed.connect(_on_time_changed)
@@ -137,6 +138,8 @@ func _ready() -> void:
 	# Hook up weapon replayers
 	playback.shell_replayer = shell_replayer
 	playback.torpedo_replayer = torpedo_replayer
+	ReplayBallistics.time_multiplier = playback.reader.shell_time_multiplier
+	torpedo_replayer.speed_multiplier = playback.reader.torpedo_speed_multiplier
 	shell_replayer.ghost_ships = ghost_ships
 
 	# Torpedo indicators (chevrons + proximity ring) — lives inside the
@@ -179,7 +182,11 @@ func _ready() -> void:
 	var map_path = "res://src/Maps/map.tscn" if map_id == 0 else "res://src/Maps/map2.tscn"
 	var map_scene = load(map_path)
 	if map_scene:
-		world_3d.add_child(map_scene.instantiate())
+		var map_node: Node = map_scene.instantiate()
+		world_3d.add_child(map_node)
+		# Islands and SDF tiles in the bot overlay sample the nav map, which only the server builds.
+		if not NavigationMapManager.is_map_ready() and map_node.islands.size() > 0:
+			NavigationMapManager.build_map(map_node.islands, Rect2(-17500, -17500, 35000, 35000))
 
 	# Hand the replay camera to the unified particle system so its back-to-front
 	# sort uses the right viewpoint. The system lives in the main viewport, so
@@ -272,6 +279,33 @@ func _input(event: InputEvent) -> void:
 # ---------------------------------------------------------------------------
 func _process(_delta: float) -> void:
 	_update_camera()
+	_update_bot_debug()
+
+func _update_bot_debug() -> void:
+	if playback.reader == null or not Debug.debug_enabled:
+		return
+	var r := playback.reader
+	var t: float = playback.current_time
+	var gs: Node3D = ghost_ships[_follow_ship_id] if _follow_ship_id >= 0 and _follow_ship_id < ghost_ships.size() else null
+	var state: Dictionary = r.bot_debug_record(_follow_ship_id, r.bot_debug_index(_follow_ship_id, t))
+	if state.is_empty() or gs == null:
+		Debug.show_buffers({})
+		return
+	var team_id: int = r.ships[_follow_ship_id].get("team_id", -1)
+	var team_stream: int = BotDebugCodec.TEAM_STREAM + team_id
+	var w := ReplayBotWorld.new()
+	w.ghosts = ghost_ships
+	w.own = gs
+	w.state = state
+	w.time = t
+	w.shells = shell_replayer
+	w.torpedos = torpedo_replayer
+	for e in r.ships:
+		if e.get("team_id", -1) != team_id:
+			w.enemies[e.ship_id] = true
+	var team: Dictionary = r.bot_debug_record(team_stream, r.bot_debug_index(team_stream, t))
+	Debug.show_buffers(Debug.capture(BotDebugView.draw.bind(state, team, w)))
+
 
 func _update_camera() -> void:
 	# Follow a ghost ship if selected
@@ -314,6 +348,7 @@ func _on_ship_follow_selected(index: int) -> void:
 
 func _on_back_pressed() -> void:
 	playback.pause()
+	Debug.set_replay_mode(false)
 	# Detach our overrides from the autoloaded particle system before unloading
 	# this scene, otherwise the system will hold a stale instance id and run
 	# at time_scale=0 forever in the menu.

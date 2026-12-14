@@ -31,6 +31,7 @@ driver/driver="ALSA"
 
 [autoload]
 
+SimClock="*res://src/autoload/sim_clock.gd"
 Debug="*res://src/autoload/debug.gd"
 GameSettings="*res://src/autoload/game_settings.gd"
 NetworkManager="*res://src/autoload/network_manager.gd"
@@ -163,10 +164,9 @@ set_waypoint={
 
 [physics]
 
-3d/run_on_separate_thread=true
-common/physics_ticks_per_second=16
+common/physics_ticks_per_second=12
 common/max_physics_steps_per_frame=1
-3d/physics_engine="Jolt Physics"
+3d/physics_engine="GodotPhysics3D"
 jolt_physics_3d/simulation/velocity_steps=2
 jolt_physics_3d/simulation/position_steps=1
 jolt_physics_3d/queries/enable_ray_cast_face_index=true
@@ -178,3 +178,7 @@ lights_and_shadows/directional_shadow/soft_shadow_filter_quality=3
 lights_and_shadows/directional_shadow/soft_shadow_filter_quality.mobile=2
 lights_and_shadows/directional_shadow/16_bits=false
 anti_aliasing/quality/screen_space_aa=1
+
+[threading]
+
+worker_pool/max_threads=4

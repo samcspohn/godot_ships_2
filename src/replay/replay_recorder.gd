@@ -17,6 +17,9 @@ var _match_active: bool         = false
 var _snapshot_timer: float      = 0.0
 
 const SNAPSHOT_INTERVAL: float  = 0.2   # 5 Hz
+const BOT_DEBUG_INTERVAL: float = 0.5
+var _bot_debug_timer: float     = 0.0
+var _bot_debug: bool            = true
 
 var _ships: Array        = []            # Array[Ship], index = ship_id
 var _ship_to_id: Dictionary = {}         # Ship -> int (ship_id)
@@ -54,12 +57,15 @@ func begin_match(ships: Array, map_id: int) -> void:
 	# --- build ship index -------------------------------------------------
 	_ships = []
 	_ship_to_id = {}
+	_teams = []
 	_ship_gun_counts = []
 	_ship_secondary_gun_counts = []
 	for i in range(ships.size()):
 		var ship: Ship = ships[i]
 		_ships.append(ship)
 		_ship_to_id[ship] = i
+		if ship.team != null and not _teams.has(ship.team.team_id):
+			_teams.append(ship.team.team_id)
 		_ship_gun_counts.append(
 			ship.artillery_controller.guns.size() if ship.artillery_controller else 0
 		)
@@ -72,12 +78,14 @@ func begin_match(ships: Array, map_id: int) -> void:
 	# --- open replay file -------------------------------------------------
 	DirAccess.make_dir_recursive_absolute("user://replays")
 	var ts: int = int(Time.get_unix_time_from_system())
-	var filename: String = "user://replays/%d_%d.replay" % [ts, map_id]
+	var tag: String = CmdArgs.value("--replay-tag", "")
+	var filename: String = "user://replays/%d_%d%s.replay" % [ts, map_id, ("_" + tag) if tag != "" else ""]
 	_file = FileAccess.open(filename, FileAccess.WRITE)
 	if _file == null:
 		push_error("ReplayRecorder: failed to open '%s' (error %d)" % [
 			filename, FileAccess.get_open_error()])
 		return
+	print("ReplayRecorder: writing %s" % filename)
 
 	# --- header -----------------------------------------------------------
 	# Byte layout (must match reader expectations):
@@ -139,11 +147,16 @@ func begin_match(ships: Array, map_id: int) -> void:
 	# --- MATCH_START event ------------------------------------------------
 	_file.store_float(0.0)
 	_file.store_8(ReplayEvent.MATCH_START)
+	_file.store_float(ProjectileManager.get_shell_time_multiplier())
+	_file.store_float(TorpedoManager.TORPEDO_SPEED_MULTIPLIER)
 
 	# --- activate recorder ------------------------------------------------
-	_match_start_time = Time.get_ticks_msec() / 1000.0
+	_match_start_time = SimClock.now()
 	_match_active     = true
 	_snapshot_timer   = 0.0
+	_bot_debug_timer  = 0.0
+	_bot_chunks       = {}
+	_bot_debug        = not CmdArgs.has("--no-replay-bot-debug")
 	_snapshot_index   = []
 	_prev_detection   = {}
 	_prev_visible     = {}
@@ -172,7 +185,7 @@ func begin_match(ships: Array, map_id: int) -> void:
 # Time helpers
 # ---------------------------------------------------------------------------
 func _current_time() -> float:
-	return Time.get_ticks_msec() / 1000.0 - _match_start_time
+	return SimClock.now() - _match_start_time
 
 ## Write the 5-byte event preamble: [f32 timestamp][u8 event_type]
 func _write_preamble(event_type: int) -> void:
@@ -191,6 +204,18 @@ func _physics_process(delta: float) -> void:
 		_write_snapshot()
 		_snapshot_timer = 0.0
 
+	# Bots are staggered across the interval: capturing all of them in one frame hitches.
+	if _bot_debug and not _ships.is_empty():
+		var n: int = _ships.size() + _teams.size()
+		var prev := int(_bot_debug_timer)
+		_bot_debug_timer += delta / BOT_DEBUG_INTERVAL * n
+		for k in range(prev, mini(int(_bot_debug_timer), prev + n)):
+			var slot: int = k % n
+			if slot < _ships.size():
+				_write_bot_debug(slot)
+			else:
+				_write_team_debug(_teams[slot - _ships.size()])
+
 	# Emit DETECTION_CHANGED whenever a ship's detection state changes
 	for ship in _ships:
 		if not is_instance_valid(ship):
@@ -204,6 +229,57 @@ func _physics_process(delta: float) -> void:
 			_file.store_8(_ship_to_id.get(ship, 255))
 			_file.store_8(dt)
 			_file.store_8(1 if ve else 0)
+
+## stream id -> [StreamPeerBuffer records, PackedFloat32Array times, Dictionary prev groups]
+var _bot_chunks: Dictionary = {}
+var _teams: PackedInt32Array = []
+
+func _write_bot_debug(i: int) -> void:
+	var ship: Ship = _ships[i]
+	if not is_instance_valid(ship) or not ship.is_alive():
+		_flush_bot_debug(i)
+		return
+	var bot := ship.get_node_or_null("Modules/BotController") as BotControllerV4
+	if bot != null and bot.behavior != null:
+		_append_debug(i, bot.debug_state(_ship_to_id))
+		return
+	var server: GameServer = get_node_or_null("/root/Server")
+	var hub: Bot5Hub = server.bot5_hub if server != null else null
+	if hub != null and is_instance_valid(hub) and hub.is_v5(ship):
+		_append_debug(i, hub.replay_state(ship, _ship_to_id))
+
+func _write_team_debug(team_id: int) -> void:
+	var server: GameServer = get_node_or_null("/root/Server")
+	if server != null:
+		_append_debug(BotDebugCodec.TEAM_STREAM + team_id, BotDebugView.team_state(server, team_id, _ship_to_id))
+
+func _append_debug(stream: int, state: Dictionary) -> void:
+	if not _bot_chunks.has(stream):
+		_bot_chunks[stream] = [StreamPeerBuffer.new(), PackedFloat32Array(), {}]
+	var c: Array = _bot_chunks[stream]
+	BotDebugCodec.encode_record(c[0], c[2], state, BotDebugCodec.schema(stream))
+	c[1].append(_current_time())
+	if c[1].size() >= BotDebugCodec.CHUNK_RECORDS:
+		_flush_bot_debug(stream)
+
+## [u8 ship_id][u8 n][n × f32 time][u32 raw_len][u32 len][zstd BotDebugCodec records]
+func _flush_bot_debug(ship_id: int) -> void:
+	var c: Array = _bot_chunks.get(ship_id, [])
+	if c.is_empty():
+		return
+	_bot_chunks.erase(ship_id)
+	var times: PackedFloat32Array = c[1]
+	var raw: PackedByteArray = c[0].data_array
+	var packed: PackedByteArray = raw.compress(FileAccess.COMPRESSION_ZSTD)
+	_file.store_float(times[0])
+	_file.store_8(ReplayEvent.BOT_DEBUG)
+	_file.store_8(ship_id)
+	_file.store_8(times.size())
+	for t in times:
+		_file.store_float(t)
+	_file.store_32(raw.size())
+	_file.store_32(packed.size())
+	_file.store_buffer(packed)
 
 # ---------------------------------------------------------------------------
 # _write_snapshot
@@ -619,6 +695,8 @@ func end_match(winning_team: int) -> void:
 	if not _match_active or _file == null:
 		return
 	_match_active = false
+	for ship_id in _bot_chunks.keys():
+		_flush_bot_debug(ship_id)
 
 	# --- MATCH_END event --------------------------------------------------
 	_write_preamble(ReplayEvent.MATCH_END)

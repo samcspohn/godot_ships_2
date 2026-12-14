@@ -3,15 +3,25 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use crate::nav::map::NavigationMap;
+use crate::nav::reach::ReachField;
+use crate::nav::types::ThreatCircle;
+use crate::nav::visibility::VisibilityGrid;
 
 mod astar;
 mod build;
 mod geom;
 mod query;
-mod threats;
+pub(crate) mod threats;
 
 pub const DEFAULT_CLUSTER_SIZE: i32 = 16;
 pub const DEFAULT_SUB_SIZE: i32 = 4;
+/// Cluster rings searched round a same-macro leg with no channel inside its macro.
+pub const SAME_MACRO_RING: i32 = 2;
+pub const SAME_MACRO_RING_WIDE: i32 = 6;
+pub const SNAP_LABEL_RING: i32 = 3;
+/// Cell A* expansions a walled leg may spend before its muted retry.
+pub const WALLED_EXPAND_BASE: u32 = 500;
+pub const WALLED_EXPAND_PER_CELL: u32 = 24;
 
 /// Bisection steps per tangent sweep / relaxation slide. 8 resolves a segment
 /// to 1/256 of its length, well below cell resolution.
@@ -142,6 +152,7 @@ pub struct PerfStats {
     pub avg_connector_los_attempts: f32,
     pub avg_connector_los_hits: f32,
     pub avg_connector_local_search_runs: f32,
+    pub grid_fallbacks: i32,
     pub avg_connector_local_expansions: f32,
     pub avg_connector_portal_candidates: f32,
 
@@ -186,6 +197,7 @@ impl Default for PerfStats {
             avg_connector_los_attempts: 0.0,
             avg_connector_los_hits: 0.0,
             avg_connector_local_search_runs: 0.0,
+            grid_fallbacks: 0,
             avg_connector_local_expansions: 0.0,
             avg_connector_portal_candidates: 0.0,
             spike_threshold_us: 2500.0,
@@ -214,6 +226,14 @@ pub struct HpaGraph {
     base: Base<RefCounted>,
 
     pub(crate) nav_map: Option<Gd<NavigationMap>>,
+    /// Island shadows for threat circles; without it a circle is a full disc.
+    pub(crate) vis: Option<Gd<VisibilityGrid>>,
+    /// The stamped circles, each with its origin's visibility cell, for exact leg tests.
+    pub(crate) circles: Vec<(ThreatCircle, Option<usize>)>,
+    /// Connected water per hull clearance (f32 bits), labelled as the cell A* moves.
+    pub(crate) regions: RefCell<HashMap<u32, std::rc::Rc<Vec<i32>>>>,
+    /// SDF at each cell centre, the value the cell A* tests.
+    pub(crate) centre_sdf: Vec<f32>,
     pub(crate) clearance: f32,
     pub(crate) cluster_size: i32,
     pub(crate) sub_size: i32,
@@ -241,6 +261,18 @@ pub struct HpaGraph {
     /// `cluster_threat_blocked` so clearing iterates only the small subset.
     pub(crate) threat_blocked_cids: Vec<i32>,
     pub(crate) threat_blocked_count: i32,
+    /// Extra step-cost per cluster from the detection field (gain x exposure).
+    /// When `threat_cost_mode` is set, threat-blocked clusters are priced, not
+    /// walled; the blocked flags still steer the string-puller and LOS tests.
+    pub(crate) cluster_threat_cost: Vec<f32>,
+    pub(crate) threat_cost_mode: Cell<bool>,
+    /// Sub-cluster resolution of the same layer, filled only by the detection
+    /// field stamp. When `sub_layer_active`, the refinement search and the
+    /// string-puller read these instead of the parent cluster.
+    pub(crate) sub_threat_cost: Vec<f32>,
+    pub(crate) sub_threat_blocked: Vec<u8>,
+    pub(crate) threat_blocked_sids: Vec<i32>,
+    pub(crate) sub_layer_active: Cell<bool>,
 
     pub(crate) cardinal_step_cost: f32,
     pub(crate) diagonal_step_cost: f32,
@@ -256,8 +288,58 @@ pub struct HpaGraph {
 
     // Per-query state (single-threaded; the graph is stamped per query).
     pub(crate) threats_muted: Cell<bool>,
+    /// Walls off, prices on: the retry for a ship boxed in by its own
+    /// detection bubble, so it climbs out along the cost gradient instead of
+    /// ignoring the layer altogether.
+    pub(crate) walls_muted: Cell<bool>,
     pub(crate) last_query_ignored_threats: Cell<bool>,
     pub(crate) last_fail_stage: Cell<i32>,
+    /// find_path's queries, grid fallbacks and local searches, summed over its retries.
+    pub(crate) last_find_stats: Cell<(i32, i32, i32)>,
+    /// Per find_path: microseconds and calls in each STAGES entry, inclusive.
+    pub(crate) stage_us: Cell<[f32; STAGES.len()]>,
+    pub(crate) stage_n: Cell<[u32; STAGES.len()]>,
+    pub(crate) debug_legs: Cell<bool>,
+    pub(crate) cell_scratch: RefCell<astar::CellScratch>,
+    /// Bumped per stamp; memo entries from older stamps are stale.
+    pub(crate) threat_gen: Cell<u32>,
+    pub(crate) cluster_threat_memo: RefCell<Vec<(u32, bool)>>,
+    pub(crate) sub_threat_memo: RefCell<Vec<(u32, bool)>>,
+}
+
+pub const STAGES: [&str; 5] = ["cluster_astar", "sub_astar", "cell_astar", "string_pull", "region_labels"];
+
+pub(crate) struct StageTimer<'a> {
+    g: &'a HpaGraph,
+    k: usize,
+    t0: std::time::Instant,
+}
+
+impl Drop for StageTimer<'_> {
+    fn drop(&mut self) {
+        let (mut us, mut n) = (self.g.stage_us.get(), self.g.stage_n.get());
+        us[self.k] += self.t0.elapsed().as_secs_f32() * 1.0e6;
+        n[self.k] += 1;
+        self.g.stage_us.set(us);
+        self.g.stage_n.set(n);
+    }
+}
+
+impl HpaGraph {
+    pub(crate) fn stage(&self, k: usize) -> StageTimer<'_> {
+        StageTimer { g: self, k, t0: std::time::Instant::now() }
+    }
+
+    pub(crate) fn stage_dict(&self) -> VarDictionary {
+        let mut d = VarDictionary::new();
+        let (us, n) = (self.stage_us.get(), self.stage_n.get());
+        for k in 0..STAGES.len() {
+            if n[k] > 0 {
+                d.set(STAGES[k], &GString::from(format!("{:.0}us/{}", us[k], n[k]).as_str()));
+            }
+        }
+        d
+    }
 }
 
 #[godot_api]
@@ -266,6 +348,10 @@ impl IRefCounted for HpaGraph {
         Self {
             base,
             nav_map: None,
+            vis: None,
+            circles: Vec::new(),
+            regions: RefCell::new(HashMap::new()),
+            centre_sdf: Vec::new(),
             clearance: 0.0,
             cluster_size: DEFAULT_CLUSTER_SIZE,
             sub_size: DEFAULT_SUB_SIZE,
@@ -285,6 +371,12 @@ impl IRefCounted for HpaGraph {
             cluster_threat_blocked: Vec::new(),
             threat_blocked_cids: Vec::new(),
             threat_blocked_count: 0,
+            cluster_threat_cost: Vec::new(),
+            threat_cost_mode: Cell::new(false),
+            sub_threat_cost: Vec::new(),
+            sub_threat_blocked: Vec::new(),
+            threat_blocked_sids: Vec::new(),
+            sub_layer_active: Cell::new(false),
             cardinal_step_cost: 0.0,
             diagonal_step_cost: 0.0,
             obstacles: HashMap::new(),
@@ -292,8 +384,17 @@ impl IRefCounted for HpaGraph {
             perf: RefCell::new(PerfStats::default()),
             perf_tracking_enabled: false,
             threats_muted: Cell::new(false),
+            walls_muted: Cell::new(false),
             last_query_ignored_threats: Cell::new(false),
             last_fail_stage: Cell::new(fail_stage::FAIL_NONE),
+            last_find_stats: Cell::new((0, 0, 0)),
+            stage_us: Cell::new([0.0; STAGES.len()]),
+            stage_n: Cell::new([0; STAGES.len()]),
+            debug_legs: Cell::new(false),
+            cell_scratch: RefCell::new(Default::default()),
+            threat_gen: Cell::new(1),
+            cluster_threat_memo: RefCell::new(Vec::new()),
+            sub_threat_memo: RefCell::new(Vec::new()),
         }
     }
 }
@@ -335,11 +436,69 @@ impl HpaGraph {
     /// Step-cost multiplier for a node, from how much of it is actually water.
     /// Always >= 1, so the Euclidean heuristic stays a lower bound.
     pub(crate) fn cluster_cost_mul(&self, cid: i32) -> f32 {
-        1.0 + CONGESTION_GAIN * (1.0 - self.clusters[cid as usize].nav_frac)
+        1.0 + CONGESTION_GAIN * (1.0 - self.clusters[cid as usize].nav_frac) + self.threat_cost(cid)
     }
 
     pub(crate) fn sub_cost_mul(&self, sid: i32) -> f32 {
-        1.0 + CONGESTION_GAIN * (1.0 - self.sub_clusters[sid as usize].nav_frac)
+        let sub = &self.sub_clusters[sid as usize];
+        let threat = if self.sub_layer_active.get() {
+            self.sub_threat_cost_at(sid)
+        } else {
+            self.threat_cost(sub.parent_cid)
+        };
+        1.0 + CONGESTION_GAIN * (1.0 - sub.nav_frac) + threat
+    }
+
+    pub(crate) fn sub_threat_cost_at(&self, sid: i32) -> f32 {
+        if self.threats_muted.get() || sid < 0 || sid as usize >= self.sub_threat_cost.len() {
+            return 0.0;
+        }
+        self.sub_threat_cost[sid as usize]
+    }
+
+    /// Sub-level wall test: the parent's obstacles, plus the threat flag at
+    /// whichever resolution is stamped, when threats are walls.
+    pub(crate) fn sub_impassable(&self, sid: i32) -> bool {
+        if sid < 0 || sid as usize >= self.sub_clusters.len() {
+            return false;
+        }
+        let parent = self.sub_clusters[sid as usize].parent_cid;
+        if parent >= 0 && (parent as usize) < self.cluster_block_count.len()
+            && self.cluster_block_count[parent as usize] > 0
+        {
+            return true;
+        }
+        if self.threats_muted.get() || self.walls_muted.get() {
+            return false;
+        }
+        if !self.circles.is_empty() {
+            return self.sub_threatened(sid);
+        }
+        if self.sub_layer_active.get() {
+            self.sub_threat_blocked[sid as usize] != 0
+        } else {
+            parent >= 0 && self.cluster_threat_blocked[parent as usize] != 0
+        }
+    }
+
+    pub(crate) fn threat_cost(&self, cid: i32) -> f32 {
+        if self.threats_muted.get() || cid < 0 || cid as usize >= self.cluster_threat_cost.len() {
+            return 0.0;
+        }
+        self.cluster_threat_cost[cid as usize]
+    }
+
+    /// A wall for the search: an obstacle, or a threat wall flag. The flag
+    /// already encodes the mode (every exposed node, or only deep ones when
+    /// exposure is priced), so this is the same test the segment walk uses.
+    pub(crate) fn cluster_impassable(&self, cid: i32) -> bool {
+        if cid < 0 || cid >= self.cluster_block_count.len() as i32 {
+            return false;
+        }
+        if self.cluster_block_count[cid as usize] > 0 {
+            return true;
+        }
+        !self.threats_muted.get() && !self.walls_muted.get() && self.cluster_walled(cid)
     }
 
     pub(crate) fn cluster_blocked(&self, cid: i32) -> bool {
@@ -350,7 +509,51 @@ impl HpaGraph {
             return true;
         }
         // threats_muted is set for the relaxed retry in find_path().
-        !self.threats_muted.get() && self.cluster_threat_blocked[cid as usize] != 0
+        !self.threats_muted.get() && !self.walls_muted.get() && self.cluster_walled(cid)
+    }
+
+    fn cluster_walled(&self, cid: i32) -> bool {
+        if self.circles.is_empty() {
+            return self.cluster_threat_blocked[cid as usize] != 0;
+        }
+        // Only a cluster threatened throughout: the corridor needs some safe
+        // water in it, and the sub and cell searches hold the exact circles.
+        self.memo(&self.cluster_threat_memo, self.clusters.len(), cid as usize, || {
+            let c = self.clusters[cid as usize];
+            let vis = self.vis.as_ref().map(|v| v.bind());
+            let vis = vis.as_deref().filter(|v| v.is_ready());
+            [(c.x0, c.z0), (c.x1, c.z0), (c.x0, c.z1), (c.x1, c.z1), ((c.x0 + c.x1) / 2, (c.z0 + c.z1) / 2)]
+                .iter()
+                .all(|&(gx, gz)| {
+                    let (wx, wz) = self.grid_to_world(gx, gz);
+                    self.point_threatened(Vector2::new(wx, wz), vis)
+                })
+        })
+    }
+
+    fn sub_threatened(&self, sid: i32) -> bool {
+        self.memo(&self.sub_threat_memo, self.sub_clusters.len(), sid as usize, || {
+            let s = self.sub_clusters[sid as usize];
+            let vis = self.vis.as_ref().map(|v| v.bind());
+            let vis = vis.as_deref().filter(|v| v.is_ready());
+            self.point_threatened(Vector2::new(s.wx_center, s.wz_center), vis)
+        })
+    }
+
+    fn memo(&self, cache: &RefCell<Vec<(u32, bool)>>, n: usize, i: usize, f: impl FnOnce() -> bool) -> bool {
+        let gen = self.threat_gen.get();
+        {
+            let mut c = cache.borrow_mut();
+            if c.len() != n {
+                *c = vec![(0, false); n];
+            }
+            if c[i].0 == gen {
+                return c[i].1;
+            }
+        }
+        let v = f();
+        cache.borrow_mut()[i] = (gen, v);
+        v
     }
 
     pub(crate) fn fail_stage_name(stage: i32) -> &'static str {
@@ -390,6 +593,47 @@ impl HpaGraph {
     #[func]
     pub(crate) fn is_built(&self) -> bool {
         self.built
+    }
+
+    /// Debug: stamp the graph from a detection field exactly as a navigator
+    /// subscribed with (team, radius, gain) would, so a probe can run
+    /// find_path_packed against it. Stays until the next stamp or clear.
+    #[func]
+    fn debug_stamp_detection(&mut self, field: Option<Gd<ReachField>>, team_id: i32, radius: f32, gain: f32) {
+        let Some(mut field) = field else { return };
+        let (max, mean) = field.bind_mut().cluster_exposure_stats(team_id, radius, self.cluster_size, self.ncx, self.ncz, true);
+        let sub = field.bind_mut().cluster_exposure_stats(team_id, radius, self.sub_size, self.nsubx, self.nsubz, false).0;
+        self.stamp_threat_costs(&max, &mean, &sub, gain, true);
+    }
+
+    #[func]
+    fn set_visibility(&mut self, vis: Option<Gd<VisibilityGrid>>) {
+        self.vis = vis;
+    }
+
+    /// Debug: stamp (x, z, radius) circles as a navigator with intent circles would.
+    #[func]
+    fn debug_stamp_circles(&mut self, circles: PackedVector3Array) {
+        let c: Vec<ThreatCircle> = circles.as_slice().iter()
+            .map(|v| ThreatCircle { origin: Vector2::new(v.x, v.y), radius: v.z, ..Default::default() })
+            .collect();
+        self.stamp_threats(&c);
+    }
+
+    #[func]
+    fn set_debug_legs(&self, on: bool) {
+        self.debug_legs.set(on);
+    }
+
+    /// Stage timings of the last find_path.
+    #[func]
+    fn get_last_find_stages(&self) -> VarDictionary {
+        self.stage_dict()
+    }
+
+    #[func]
+    fn debug_clear_threats(&mut self) {
+        self.clear_threats();
     }
 
     #[func]

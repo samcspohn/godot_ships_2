@@ -50,6 +50,12 @@ var tracked_orbits: Array = []  # {center, radius, color} - one per airborne squ
 ## flipping it off mid-match; nothing but the draw calls reads it.
 var draw_circles: bool = true
 
+# F10 A/B: Rust MinimapCanvas vs the GDScript draw path below.
+var use_native: bool = true
+var native_canvas: MinimapCanvas
+## No own ship: both teams drawn as friendlies, the followed ship as the player.
+var spectator: bool = false
+
 # Scaling factor between world coordinates and minimap coordinates
 var scale_factor: Vector2
 var aim_point: Vector3
@@ -96,6 +102,22 @@ func setup_minimap():
 	ship_markers_canvas.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	ship_markers_canvas.clip_contents = true
 	add_child(ship_markers_canvas)
+
+	native_canvas = MinimapCanvas.new()
+	native_canvas.size = ship_markers_canvas.size
+	native_canvas.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	native_canvas.clip_contents = true
+	native_canvas.map_size = minimap_sizes[mm_idx]
+	native_canvas.max_size = minimap_sizes.back()
+	native_canvas.world_rect = world_rect
+	native_canvas.spectator = spectator
+	add_child(native_canvas)
+	if is_instance_valid(player_ship):
+		native_canvas.set_player_ship(player_ship)
+	for d in tracked_ships:
+		if is_instance_valid(d.ship):
+			native_canvas.register_ship(d.ship)
+	_apply_native_toggle()
 
 	# Calculate scale factor (ensure x and y scales are the same)
 	var minimap_scale = min(
@@ -179,7 +201,7 @@ func take_map_snapshot(viewport: Viewport) -> void:
 	# Only take a snapshot if we're on the server and don't have one already
 	if map_texture == null:
 		server_take_map_snapshot(viewport)
-		background.texture = map_texture
+	background.texture = map_texture
 
 # Update world_to_minimap_position to ensure correct scaling
 func world_to_minimap_position(world_pos: Vector3) -> Vector2:
@@ -198,12 +220,18 @@ func world_to_minimap_position(world_pos: Vector3) -> Vector2:
 
 func register_player_ship(ship: Node3D) -> void:
 	player_ship = ship
+	native_canvas.set_player_ship(ship)
 	print("Player ship registered at: ", ship.global_position) # Debug info
+
+func set_followed(ship: Node3D) -> void:
+	player_ship = ship
+	native_canvas.set_player_ship(ship)
 
 func register_ship(ship: Node3D) -> void:
 	if tracked_ships.find_custom(func (a): return a.ship == ship) == -1:
 		var a = {"ship": ship, "init": null, "pos": ship.global_position, "rot": ship.rotation.y }
 		tracked_ships.append(a)
+		native_canvas.register_ship(ship)
 		# Connect to ship's tree_exiting signal to remove it when destroyed
 		if not ship.is_connected("tree_exiting", _on_ship_destroyed):
 			ship.connect("tree_exiting", _on_ship_destroyed.bind(ship))
@@ -215,8 +243,18 @@ func _on_ship_destroyed(ship: Node3D) -> void:
 func clear_ships() -> void:
 	tracked_ships.clear()
 	player_ship = null
+	native_canvas.clear_ships()
+
+func _apply_native_toggle() -> void:
+	native_canvas.visible = use_native
+	ship_markers_canvas.visible = not use_native
 
 func _physics_process(_delta: float) -> void:
+	if use_native:
+		native_canvas.aim_point = aim_point
+		native_canvas.draw_circles = draw_circles
+		native_canvas.tick()
+		return
 	# Clear previous drawing
 	ship_markers_canvas.queue_redraw()
 
@@ -310,6 +348,15 @@ func _input(_event: InputEvent) -> void:
 		if ship_markers_canvas:
 			ship_markers_canvas.queue_redraw()
 		return
+	if key != null and key.pressed and not key.echo and key.keycode == KEY_F7:
+		Ship.native_sync = not Ship.native_sync
+		print("[sync] parser: %s" % ("rust" if Ship.native_sync else "gdscript"))
+		return
+	if key != null and key.pressed and not key.echo and key.keycode == KEY_F10 and not spectator:
+		use_native = not use_native
+		print("[minimap] renderer: %s" % ("rust" if use_native else "gdscript"))
+		_apply_native_toggle()
+		return
 
 	var prev_mmidx = mm_idx
 	if _event.is_action_pressed("map_up"):
@@ -357,8 +404,9 @@ func _on_canvas_draw() -> void:
 	ship_markers_canvas.draw_rect(Rect2(Vector2.ZERO, Vector2(minimap_sizes[mm_idx], minimap_sizes[mm_idx])), Color(1, 1, 1, 0.5), false, 2.0)
 
 	var ship = player_ship as Ship
-	# Draw camera FOV arc
-	draw_camera_fov_arc(ship.artillery_controller.get_params()._range)
+	var bc := battle_camera as BattleCamera
+	var arc_ship: Ship = bc.follow_ship if bc != null and is_instance_valid(bc.follow_ship) else ship
+	draw_camera_fov_arc(arc_ship.artillery_controller.get_params()._range)
 
 	var ships_to_draw: Array = []
 	var ship_auras_to_draw: Array = []
@@ -549,6 +597,8 @@ func _on_canvas_draw() -> void:
 	# Draw torpedo indicators
 	draw_torpedoes_on_minimap()
 
+	if bc != null and bc.spectating:
+		return
 	var player_controller: PlayerController = ship.get_node("Modules/PlayerControl")
 
 	var _aim_point
@@ -855,6 +905,9 @@ func draw_camera_fov_arc(range: float) -> void:
 
 	if not is_instance_valid(battle_camera) or not is_instance_valid(player_ship):
 		return
+	var bc := battle_camera as BattleCamera
+	if bc == null or not (bc.spectate_free or is_instance_valid(bc.follow_ship)):
+		return
 
 	# Get camera properties
 	var camera_fov_vertical = battle_camera.fov # Vertical FOV in degrees
@@ -867,7 +920,7 @@ func draw_camera_fov_arc(range: float) -> void:
 	var fov_horizontal_rad = 2.0 * atan(tan(fov_vertical_rad / 2.0) * aspect_ratio)
 
 	# Get player position on minimap (camera follows player ship)
-	var minimap_center = world_to_minimap_position((battle_camera as BattleCamera).follow_ship.global_position)
+	var minimap_center = world_to_minimap_position(bc.global_position if bc.spectate_free else bc.follow_ship.global_position)
 
 	# Calculate arc radius on minimap
 	var arc_radius = range * scale_factor.x

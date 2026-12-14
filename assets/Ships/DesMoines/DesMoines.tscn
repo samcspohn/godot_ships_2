@@ -5,25 +5,19 @@
 [ext_resource type="PackedScene" uid="uid://5qbpr6jjvoj6" path="res://src/modules.tscn" id="2_q1kic"]
 [ext_resource type="PackedScene" uid="uid://vy30mcxy1oat" path="res://assets/turrets/AMER_203mm_3b_auto.tscn" id="3_6vusf"]
 [ext_resource type="Script" uid="uid://bhhhrilvw6s5b" path="res://src/hp_manager/hp_params.gd" id="3_s7tx1"]
-[ext_resource type="Script" uid="uid://8hn5uv3uclbk" path="res://src/hp_manager/hp_part.gd" id="3_seiyl"]
-[ext_resource type="PackedScene" uid="uid://brjx836dkpsi3" path="res://assets/turrets/AMER_127mm_2b.tscn" id="4_4rujh"]
+[ext_resource type="PackedScene" uid="uid://celhxu25dgc5h" path="res://assets/turrets/AMER_127mm_2b.tscn" id="4_4rujh"]
 [ext_resource type="Script" uid="uid://bmckcfm6ohb58" path="res://src/concealment/concealment_params.gd" id="4_seiyl"]
 [ext_resource type="Script" uid="uid://f5a1lbtgbbk7" path="res://src/artillary/Guns/gun_params.gd" id="5_jjc8t"]
-[ext_resource type="Curve" uid="uid://b0pf7bur34d3n" path="res://src/artillary/default_dispersion.tres" id="6_40mw7"]
+[ext_resource type="Resource" uid="uid://bgyjeju48t7qa" path="res://src/artillary/CA_disp.tres" id="6_40mw7"]
 [ext_resource type="Script" uid="uid://d0r4vucnli08f" path="res://src/artillary/Shells/shell_params.gd" id="6_in36t"]
 [ext_resource type="Script" uid="uid://dytt41ol6shn4" path="res://src/artillary/secondary_controller/sec_sub_controller.gd" id="6_t5p80"]
 [ext_resource type="Script" uid="uid://dnb0sat2lxj21" path="res://src/Consumable/consumable_item.gd" id="9_08c6r"]
-[ext_resource type="Curve" uid="uid://comrss3kxqy4s" path="res://src/artillary/default_v_dispersion.tres" id="9_f6wpl"]
 [ext_resource type="Resource" uid="uid://bqvwywgnyh75g" path="res://assets/Ships/DesMoines/127mm_gunparams.tres" id="9_vp8fe"]
 [ext_resource type="Resource" uid="uid://rcvxbov740x0" path="res://src/Fire/default_fire.tres" id="9_xosf1"]
-[ext_resource type="Texture2D" uid="uid://cmv3e3opyj6ni" path="res://icons/auto_repair_inactive.svg" id="10_8wi57"]
 [ext_resource type="Script" uid="uid://kgwonrqfsvxk" path="res://src/Fire/resistance_params.gd" id="10_rqfqd"]
-[ext_resource type="Texture2D" uid="uid://dqy7rro8nk8x4" path="res://icons/auto_repair_active.svg" id="11_1hsc6"]
 [ext_resource type="Script" uid="uid://dr7ents37sxlk" path="res://src/Upgrades/upgrade.gd" id="12_krgon"]
-[ext_resource type="Script" uid="uid://cvrvionelmhv6" path="res://src/Consumable/damage_control.gd" id="12_vfelm"]
-[ext_resource type="Texture2D" uid="uid://u6xx6jrcw23r" path="res://icons/health-normal (1).png" id="13_jxksy"]
-[ext_resource type="Texture2D" uid="uid://buvvj6r1012t4" path="res://icons/health-normal.png" id="14_s7tx1"]
-[ext_resource type="Script" uid="uid://drnfyeps8j1r0" path="res://src/Consumable/repair_party.gd" id="15_xosf1"]
+[ext_resource type="Resource" uid="uid://c4pugpmhy6vjq" path="res://assets/Ships/CA_DC.tres" id="13_o3vdo"]
+[ext_resource type="Resource" uid="uid://db7lct700enw6" path="res://assets/Ships/CA_RP.tres" id="14_t1vng"]
 [ext_resource type="Resource" uid="uid://e664geoln7fd" path="res://src/Consumable/Registry/STD_HYDRO.tres" id="16_e3uhd"]
 [ext_resource type="Resource" uid="uid://6m2xxh0m03s" path="res://src/Consumable/Registry/STD_RADAR.tres" id="17_8wi57"]
 [ext_resource type="Script" uid="uid://c85tkqlgxtug4" path="res://src/ship/wake.gd" id="21_3nwwl"]
@@ -40,40 +34,10 @@ pen_repair = 0.7
 torpedo_protection = 0.2
 metadata/_custom_type_script = "uid://bhhhrilvw6s5b"
 
-[sub_resource type="Resource" id="Resource_6pn0f"]
-script = ExtResource("3_seiyl")
-pool1 = 14430.0
-pool2 = 144300.0
-metadata/_custom_type_script = "uid://8hn5uv3uclbk"
-
-[sub_resource type="Resource" id="Resource_qcn8p"]
-script = ExtResource("3_seiyl")
-pool1 = 8016.666666666667
-pool2 = 16033.333333333334
-metadata/_custom_type_script = "uid://8hn5uv3uclbk"
-
-[sub_resource type="Resource" id="Resource_slang"]
-script = ExtResource("3_seiyl")
-pool1 = 1122.3333333333337
-pool2 = 2244.666666666667
-metadata/_custom_type_script = "uid://8hn5uv3uclbk"
-
-[sub_resource type="Resource" id="Resource_jbscf"]
-script = ExtResource("3_seiyl")
-pool1 = 1122.3333333333337
-pool2 = 2244.666666666667
-metadata/_custom_type_script = "uid://8hn5uv3uclbk"
-
-[sub_resource type="Resource" id="Resource_kqusw"]
-script = ExtResource("3_seiyl")
-pool1 = 4810.0
-pool2 = 9620.0
-metadata/_custom_type_script = "uid://8hn5uv3uclbk"
-
 [sub_resource type="Resource" id="Resource_vpkcl"]
 script = ExtResource("4_seiyl")
-radius = 9500.0
-air_radius = 4750.0
+radius = 9000.0
+air_radius = 4500.0
 bloom_duration = 16.0
 unspotted_bloom_duration = 2.0
 metadata/_custom_type_script = "uid://bmckcfm6ohb58"
@@ -83,7 +47,7 @@ script = ExtResource("6_in36t")
 speed = 762.0
 drag = 3.299999999999999e-05
 damage = 5125.0
-size = 1.5
+size = 2.0
 caliber = 203.0
 mass = 152.0
 auto_bounce = 1.309
@@ -97,7 +61,7 @@ script = ExtResource("6_in36t")
 speed = 823.0
 drag = 4.199999999999999e-05
 damage = 2800.0
-size = 1.5
+size = 2.0
 caliber = 203.0
 mass = 118.0
 fire_buildup = 18.0
@@ -113,43 +77,20 @@ script = ExtResource("5_jjc8t")
 elevation_speed = 8.2
 shell1 = SubResource("Resource_4y4a3")
 shell2 = SubResource("Resource_yupck")
-grouping = 2.25
-max_h_disp = 120.0
-max_v_disp = 60.0
+dispersion = ExtResource("6_40mw7")
 reload_time = 6.0
 traverse_speed = 6.0
-_range = 13800.0
+_range = 12500.0
 metadata/_custom_type_script = "uid://f5a1lbtgbbk7"
 
 [sub_resource type="Resource" id="Resource_mvdm"]
 script = ExtResource("29_movp")
 max_speed_knots = 33.0
-acceleration_time = 15.0
-deceleration_time = 15.0
+acceleration_time = 13.0
+deceleration_time = 13.0
 turning_circle_radius = 300.0
-turn_speed_loss = 0.1
+turn_speed_loss = 0.3
 rudder_response_time = 5.0
-
-[sub_resource type="Resource" id="Resource_wrnye"]
-script = ExtResource("12_vfelm")
-duration_reduction = 0.2
-damage_reduction = 0.45
-icon = ExtResource("11_1hsc6")
-disabled_icon = ExtResource("10_8wi57")
-cooldown_time = 40.0
-duration = 15.0
-max_stack = -1
-metadata/_custom_type_script = "uid://cvrvionelmhv6"
-
-[sub_resource type="Resource" id="Resource_2pjxp"]
-script = ExtResource("15_xosf1")
-heal_per_sec = 0.012
-icon = ExtResource("14_s7tx1")
-disabled_icon = ExtResource("13_jxksy")
-cooldown_time = 40.0
-duration = 20.0
-max_stack = 4
-metadata/_custom_type_script = "uid://drnfyeps8j1r0"
 
 [sub_resource type="Resource" id="Resource_d0r0t"]
 script = ExtResource("10_rqfqd")
@@ -181,13 +122,6 @@ use_hull_collision = true
 [node name="HPManager" parent="Modules" index="0" unique_id=1137121331]
 params = SubResource("Resource_f6wpl")
 _max_hp = 48100.0
-superstructure_percent = 0.3
-casemate_percent = 0.5
-citadel = SubResource("Resource_6pn0f")
-casemate = SubResource("Resource_qcn8p")
-bow = SubResource("Resource_slang")
-stern = SubResource("Resource_jbscf")
-superstructure = SubResource("Resource_kqusw")
 
 [node name="Concealment" parent="Modules" index="1" unique_id=799010002]
 params = SubResource("Resource_vpkcl")
@@ -202,14 +136,14 @@ sub_controllers = [NodePath("SecSubController")]
 [node name="SecSubController" type="Node" parent="Modules/SecondaryController" index="0" unique_id=22273767 node_paths=PackedStringArray("guns")]
 script = ExtResource("6_t5p80")
 params = ExtResource("9_vp8fe")
-guns = [NodePath("../../../TurretMount_AMER_127mm_2b/AMER_127mm_2b"), NodePath("../../../TurretMount_AMER_127mm_2b_001/AMER_127mm_2b_001"), NodePath("../../../TurretMount_AMER_127mm_2b_004/AMER_127mm_2b_004"), NodePath("../../../TurretMount_AMER_127mm_2b_002/AMER_127mm_2b_002"), NodePath("../../../TurretMount_AMER_127mm_2b_005/AMER_127mm_2b_005"), NodePath("../../../TurretMount_AMER_127mm_2b_003/AMER_127mm_2b_003")]
+guns = [NodePath("../../../TurretMount_AMER_127mm_2b/AMER_127mm_2b"), NodePath("../../../TurretMount_AMER_127mm_2b_001/AMER_127mm_2b_001"), NodePath("../../../TurretMount_AMER_127mm_2b_002/AMER_127mm_2b_002"), NodePath("../../../TurretMount_AMER_127mm_2b_003/AMER_127mm_2b_003"), NodePath("../../../TurretMount_AMER_127mm_2b_004/AMER_127mm_2b_004"), NodePath("../../../TurretMount_AMER_127mm_2b_005/AMER_127mm_2b_005")]
 metadata/_custom_type_script = "uid://dytt41ol6shn4"
 
 [node name="MovementController" parent="Modules" index="5" unique_id=1088594109]
 params = SubResource("Resource_mvdm")
 
 [node name="ConsumableManager" parent="Modules" index="6" unique_id=1189768979]
-equipped_consumables = Array[ExtResource("9_08c6r")]([SubResource("Resource_wrnye"), SubResource("Resource_2pjxp"), ExtResource("16_e3uhd"), ExtResource("17_8wi57")])
+equipped_consumables = Array[ExtResource("9_08c6r")]([ExtResource("13_o3vdo"), ExtResource("14_t1vng"), ExtResource("16_e3uhd"), ExtResource("17_8wi57")])
 
 [node name="Upgrades" parent="Modules" index="7" unique_id=151881377]
 upgrades = Array[ExtResource("12_krgon")]([null, null, null, null, null, null])

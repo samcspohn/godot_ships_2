@@ -12,94 +12,18 @@ var team_info = null
 var team_file_path = ""
 var team = {}
 var players_spawned_bots = false  # Track if bots have been spawned for single player
-var team_0_valid_targets: Array[Ship] = []
-var team_1_valid_targets: Array[Ship] = []
-var team_0_ships: Array[Ship] = []
-var team_1_ships: Array[Ship] = []
-# Unspotted enemies with their last known positions (Ship -> Vector3)
-var team_0_unspotted_enemies: Dictionary = {}  # Unspotted enemies of team 0 (i.e., team 1 ships that went dark)
-var team_1_unspotted_enemies: Dictionary = {}  # Unspotted enemies of team 1 (i.e., team 0 ships that went dark)
-# Timestamps (seconds, from Time.get_ticks_msec()/1000) of when each ship went unspotted
-var team_0_unspotted_times: Dictionary = {}  # Ship -> float
-var team_1_unspotted_times: Dictionary = {}  # Ship -> float
-# Motion frozen at the instant of last observation, parallel to the position and
-# time tables above. A contact nobody can see cannot be watched accelerating or
-# turning, so its velocity and heading are captured together with its position
-# and read back from here - reading them live off the Ship instead would hand
-# out exactly the information concealment is supposed to withhold.
-var team_0_unspotted_vels: Dictionary = {}   # Ship -> Vector3 (linear velocity when last seen)
-var team_1_unspotted_vels: Dictionary = {}
-var team_0_unspotted_rots: Dictionary = {}   # Ship -> float (rotation.y when last seen)
-var team_1_unspotted_rots: Dictionary = {}
-# What kind of intel each LKP came from, parallel to the four tables above.
-# Every contact in them is a real observation, but they are not all the same
-# kind of observation, and a gun should not treat them as if they were: a hydro,
-# radar or air contact is a ship being watched right now through a sensor that
-# also paints a 3-D marker for the humans on that team, whereas a muzzle flash
-# is one instant of one salvo from a ship nobody can otherwise find. Behavior
-# reads this to decide how long, and for which bots, a contact stays shootable.
-var team_0_unspotted_sources: Dictionary = {}   # Ship -> String, one of LKP_SOURCE_*
-var team_1_unspotted_sources: Dictionary = {}
+var teams: Array[TeamState] = [TeamState.new(0), TeamState.new(1)]
 ## A ship that was, or is being, directly observed - it went dark in front of
 ## someone, or a sensor is holding it. This is the normal case.
 const LKP_SOURCE_OBSERVED: String = "observed"
 ## A ship located only by the flash of a salvo it fired from concealment. Real
 ## intel, but a single frozen instant rather than a track.
 const LKP_SOURCE_GUNFIRE: String = "gunfire"
-# Inferred contacts: where a team has DEDUCED an enemy is without anyone having
-# seen it. Bloom with nothing in sight means somebody has line of sight to us;
-# a torpedo wake means somebody was on that bearing when it was launched. Both
-# are real information and both belong in the picture - but neither is an
-# observation, and the difference matters enough to keep them out of the four
-# tables above entirely rather than trusting every reader to check a flag.
-# Nothing here can ever reach a gun: Behavior.get_contact_solution() only reads
-# the LKP tables, so an inference is structurally incapable of producing an aim
-# point. EnemyPresumption folds these in as anchors, which is what they are for.
-# Ship -> {position: Vector3, time: float, radius: float, source: String}
-var team_0_inferred_contacts: Dictionary = {}
-var team_1_inferred_contacts: Dictionary = {}
-# Hydro LKP system.
-# hydro_lkp      – frozen last-known position per ship (updated every HYDRO_LKP_INTERVAL s).
-# hydro_lkp_times– server time of the last position refresh.
-# hydro_in_range – ships that were in hydro range THIS physics frame (cleared each frame).
-var team_0_hydro_lkp: Dictionary = {}        # Ship -> Vector3
-var team_1_hydro_lkp: Dictionary = {}
-var team_0_hydro_lkp_times: Dictionary = {}  # Ship -> float
-var team_1_hydro_lkp_times: Dictionary = {}
-var team_0_hydro_in_range: Dictionary = {}   # Ship -> bool  (cleared each frame)
-var team_1_hydro_in_range: Dictionary = {}
 const HYDRO_LKP_INTERVAL: float = 4.0       # Seconds between frozen-position refreshes
 # How long a carrier stays revealed after putting aircraft in the air. Deliberately
 # equal to HYDRO_LKP_INTERVAL so the contact reads as exactly one LKP refresh -
 # it appears, holds frozen for one interval, and goes out, rather than tracking.
 const AIRCRAFT_LAUNCH_REVEAL_TIME: float = 4.0
-# Radar LKP system — mirrors the hydro system but uses radar_spotting_range_override.
-var team_0_radar_lkp: Dictionary = {}        # Ship -> Vector3
-var team_1_radar_lkp: Dictionary = {}
-var team_0_radar_lkp_times: Dictionary = {}  # Ship -> float
-var team_1_radar_lkp_times: Dictionary = {}
-var team_0_radar_in_range: Dictionary = {}   # Ship -> bool  (cleared each frame)
-var team_1_radar_in_range: Dictionary = {}
-# Air LKP system — mirrors the hydro/radar system but is fed by handle_air_spot
-# (a plane with clear LOS to a ship within air_radius). Unlike hydro/radar,
-# refreshing is one-directional only (spotter's team -> spotted ship): there's
-# no physical reason a ship being watched by a distant carrier's aircraft
-# would learn that carrier's position the way active sonar/radar reveal the
-# pinger. Ship-to-ship LOS spotting (handle_spot) still takes priority - see
-# handle_air_spot's `not spotted.visible_to_enemy` guard.
-var team_0_air_lkp: Dictionary = {}          # Ship -> Vector3
-var team_1_air_lkp: Dictionary = {}
-var team_0_air_lkp_times: Dictionary = {}    # Ship -> float
-var team_1_air_lkp_times: Dictionary = {}
-var team_0_air_in_range: Dictionary = {}     # Ship -> bool  (cleared each frame)
-var team_1_air_in_range: Dictionary = {}
-# Carriers currently given away by having put aircraft up, keyed by the team that
-# gets to see them -> the time the reveal lapses. See report_aircraft_launch().
-var team_0_launch_reveals: Dictionary = {}   # Ship -> float (expiry, current_time units)
-var team_1_launch_reveals: Dictionary = {}
-# Known enemy clusters (spotted + last known positions of unspotted)
-var team_0_known_enemy_clusters: Array[Dictionary] = []
-var team_1_known_enemy_clusters: Array[Dictionary] = []
 const CLUSTER_DISTANCE: float = 4000.0
 var players_size = 0
 var team_spawn_counts = {}  # Track how many players have spawned per team for even distribution
@@ -114,12 +38,13 @@ var map: Map = null
 # (team_id, effective_radius); the global tick below republishes enemy
 # positions once per THREAT_UPDATE_INTERVAL frames.
 var threat_registry: ThreatRegistry = ThreatRegistry.new()
-# One per team, so each side's threat picture includes the enemies it has not
-# seen as well as the ones it has (see _publish_team_threats). Deterministic
-# from the spawns, the clock and the team lists - the same model the bots
-# themselves reason with (see EnemyPresumption).
-var _team_presumption: Array[EnemyPresumption] = [
-	EnemyPresumption.new(), EnemyPresumption.new()]
+## Every live ship once a frame, for the bots' navigators to avoid.
+var ship_registry: ShipRegistry = ShipRegistry.new()
+## team_id -> spawn slots of that team's ships the other team has not yet seen:
+## anonymous references, a direction to expect enemies from and nothing more.
+var spawn_refs: Dictionary = {}
+## team_id -> {enemy Ship: true}: every enemy that team has seen.
+var identified: Dictionary = {}
 ## Weight ceiling and floor for a presumed contact in the threat picture. A
 ## guess never pushes a route as hard as a ship somebody is actually looking at,
 ## and never stops counting entirely either - the ship is out there whether or
@@ -127,22 +52,72 @@ var _team_presumption: Array[EnemyPresumption] = [
 const PRESUMED_THREAT_WEIGHT_MAX: float = 0.6
 const PRESUMED_THREAT_WEIGHT_MIN: float = 0.15
 const THREAT_UPDATE_INTERVAL: int = 4
+const REACH_SWEEP_INTERVAL: int = 12
+## The detection grid is redone once an enemy has moved this far: one field cell.
+const REACH_MOVE_THRESHOLD_M: float = 100.0
+var _reach_prebuilt: bool = false
 const THREAT_STALE_DECAY_SECONDS: float = 100.0
+## Stealth routing keeps this many seconds of a seen ship's sailing out of its circle.
+const THREAT_LEAD_S: float = 10.0
+## An unseen ship's circle grows in steps this size, so routers rebuild on whole steps.
+const THREAT_GROW_STEP_M: float = 100.0
+## An inferred spotter's certainty runs out over this long.
+const INFERRED_DECAY_SECONDS: float = 30.0
+## Fraction of a carried-but-inactive radar / hydro range that still gets
+## stamped as a threat circle. Below 1.0 because the bubble is conditional -
+## approaching one should cost a spotter something, but not as much as a
+## consumable that is already lit. See _force_spot_reach.
+const LATENT_FORCE_SPOT_FACTOR: float = 0.9
+## A last-known contact's radar/hydro bubble outlives its concealment circle:
+## it shrinks over RADAR_DECAY_SECONDS to RADAR_DECAY_FLOOR and holds there.
+const RADAR_DECAY_SECONDS: float = 200.0
+const RADAR_DECAY_FLOOR: float = 0.6
 
 # Match state
 var match_active: bool = false
 var match_ended: bool = false
 var match_end_timer: float = 0.0
+## Spotting runs on every Nth physics frame; visibility holds in between.
+const SPOT_EVERY_FRAMES: int = 2
 const MATCH_END_DELAY: float = 5.0  # Seconds to wait after last kill before showing end screen
 const MATCH_DURATION: float = 20.0 * 60.0  # 20 minutes
 var match_elapsed: float = 0.0
 var _match_timer_sync_timer: float = 0.0
 const MATCH_TIMER_SYNC_INTERVAL: float = 5.0
+const POINTS_WIN: int = 1000
+## Every team gains POINTS_TICK every POINTS_TICK_S, standing in for capture points.
+const POINTS_TICK: int = 2
+const POINTS_TICK_S: float = 6.0
+var _points_accrued_s: float = 0.0
+# WoWS Random/Co-op values. CV is unsourced; uses BB.
+const KILL_POINTS_GAINED: Dictionary = {
+	Ship.ShipClass.BB: 40,
+	Ship.ShipClass.CA: 35,
+	Ship.ShipClass.DD: 30,
+	Ship.ShipClass.CV: 40,
+}
+const KILL_POINTS_LOST: Dictionary = {
+	Ship.ShipClass.BB: 60,
+	Ship.ShipClass.CA: 50,
+	Ship.ShipClass.DD: 45,
+	Ship.ShipClass.CV: 60,
+}
 
 var all_players_spawned: bool = false
 # When running the server from the editor, don't end/reset the match on disconnect
 # so a single debugged client leaving doesn't tear everything down.
 var _debug_keep_alive: bool = OS.has_feature("editor")
+var spectators: Dictionary[int, bool] = {}
+## No human plays this match: it ends when its last spectator leaves.
+var _spectated := false
+const SPECTATOR_PARAMS_INTERVAL_MS: int = 250
+var _spectator_params_sent: Dictionary[String, PackedByteArray] = {}
+var _spectator_params_next_ms: int = 0
+var _sync_queue: Dictionary[String, Array] = {}
+var _sync_per_frame: int = 1
+var bot_match: bool = CmdArgs.has("--botmatch")
+var scenario: BotScenario = null
+var _sunk_at: Dictionary[Ship, float] = {}
 const MATCHMAKER_HEARTBEAT_INTERVAL: float = 5.0  # seconds between registration pings
 var matchmaker_heartbeat_timer: float = 0.0
 
@@ -151,6 +126,9 @@ func _ready():
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
 
 	process_physics_priority = 100 # Run after other scripts
+	BotTiming.on = CmdArgs.has("--bot-timing") or CmdArgs.has("--metrics")
+	if CmdArgs.has("--gd-profile"):
+		EngineDebugger.profiler_enable("scripts", true)
 	# Create the game world as a separate entity
 	game_world = preload("res://src/Maps/game_world.tscn").instantiate()
 	add_child(game_world)
@@ -165,6 +143,8 @@ func _ready():
 			map.islands,
 			Rect2(-17500, -17500, 35000, 35000)
 		)
+		if _Utils.authority():
+			NavigationMapManager.build_visibility()
 	else:
 		push_warning("Server: No islands found on map — NavigationMap not built")
 
@@ -186,6 +166,189 @@ func _ready():
 	# ships from that match, and the first contact of this one would walk into
 	# a freed instance.
 	BotGunnery.clear_all()
+	_clear_match_metrics()
+
+	if bot_match and _Utils.authority():
+		_start_bot_match.call_deferred()
+
+var _warm_pending: Array[Ship] = []
+
+var bot5_hub: Bot5Hub = null
+
+## 5 for v5 bots. Per lineup entry "bot_version", else SHIPS_BOT5_TEAMS / --bot5-teams ("1", "0,1", "all").
+func _bot_version(team_data: Dictionary) -> int:
+	if team_data.has("bot_version"):
+		return int(team_data["bot_version"])
+	var teams := CmdArgs.value("--bot5-teams", OS.get_environment("SHIPS_BOT5_TEAMS"))
+	if teams == "":
+		return 4
+	if teams == "all" or str(team_data.get("team", "")) in teams.split(","):
+		return 5
+	return 4
+
+func _bot5() -> Bot5Hub:
+	if bot5_hub == null or not is_instance_valid(bot5_hub):
+		bot5_hub = Bot5Hub.new()
+		bot5_hub.name = "Bot5Hub"
+		bot5_hub.server = self
+		add_child(bot5_hub)
+	return bot5_hub
+
+## Queues `ship` for the start-of-life loads (gunnery tables, damage grids, ray
+## tables, gun-table registration) so none of them lands on the first sighting.
+func _queue_warm(ship: Ship) -> void:
+	_warm_pending.append(ship)
+	if _warm_pending.size() == 1:
+		_warm_gunnery()
+
+func _warm_gunnery() -> void:
+	# Upgrades and skills reach the ship's stats as static mods on its next physics frame.
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+	var ships := _warm_pending.duplicate()
+	_warm_pending.clear()
+	var t0 := Time.get_ticks_msec()
+	var tw := Time.get_ticks_msec()
+	var parts := []
+	for t in teams:
+		t.ships = _get_team(t.id)
+	var all_ships: Array = []
+	for t in teams:
+		all_ships.append_array(t.ships)
+	var v4 := all_ships.any(func(s): return is_instance_valid(s) and s.get_node_or_null("Modules/BotController") != null)
+	GunneryCalibration.model = v4
+	if v4:
+		BotGunnery.warm(all_ships)
+		parts.append("gunnery %d" % (Time.get_ticks_msec() - tw))
+		tw = Time.get_ticks_msec()
+		BotBehavior.warm_dps_curves(all_ships)
+		parts.append("dps_curves %d" % (Time.get_ticks_msec() - tw))
+		tw = Time.get_ticks_msec()
+		BotBehavior.warm_proxy_curves(self, all_ships)
+		parts.append("proxy_curves %d" % (Time.get_ticks_msec() - tw))
+	else:
+		parts.append("no v4 bots")
+	tw = Time.get_ticks_msec()
+	if PointTables.point_tables_on():
+		PointTables.start_runtime_tables(all_ships)
+	parts.append("point_jobs %d" % (Time.get_ticks_msec() - tw))
+	tw = Time.get_ticks_msec()
+	var brawlers := []
+	for s in all_ships:
+		var bc = s.get_node_or_null("Modules/BotController")
+		if bc != null and bc.behavior != null and bc.behavior.brawler():
+			brawlers.append(s.ship_name)
+	parts.append("brawler %d %s" % [Time.get_ticks_msec() - tw, brawlers])
+	tw = Time.get_ticks_msec()
+	_sweep_reach_fields()
+	parts.append("reach %d" % (Time.get_ticks_msec() - tw))
+	if bot5_hub != null:
+		tw = Time.get_ticks_msec()
+		var ready := bot5_hub.prepare()
+		parts.append("bot5 %d%s" % [Time.get_ticks_msec() - tw, "" if ready else " (map not ready)"])
+	print("Warmed %d ships' gunnery and reach tables in %d ms (%s)" % [ships.size(), Time.get_ticks_msec() - t0, ", ".join(parts)])
+
+func _start_bot_match() -> void:
+	var path := CmdArgs.value("--botmatch", "user://team_info.json")
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		push_error("botmatch: cannot open lineup " + path)
+		get_tree().quit(1)
+		return
+	team_info = JSON.parse_string(file.get_as_text())
+	if not team_info is Dictionary or not team_info.has("team"):
+		push_error("botmatch: lineup has no \"team\" key: " + path)
+		get_tree().quit(1)
+		return
+	var seed_arg := CmdArgs.value("--seed")
+	if seed_arg != "":
+		seed(int(seed_arg))
+	_spawn_lineup()
+	print("botmatch: %d bots from %s" % [players.size(), path])
+	for p_name in players:
+		var p: Ship = players[p_name][0]
+		print("botmatch: spawn %s %s %s team %d slot %d" % [p_name, p.ship_name, Ship.ShipClass.keys()[p.ship_class],
+			p.team.team_id, team_info["team"][p_name].get("spawn_position", -1)])
+
+## The matchmaker's all-bot lineup, watched by the spectator who asked for it.
+func _start_spectated_match() -> void:
+	var file := FileAccess.open("user://team_info.json", FileAccess.READ)
+	team_info = JSON.parse_string(file.get_as_text()) if file != null else null
+	if not team_info is Dictionary or not team_info.has("team"):
+		push_error("spectated match: no lineup in user://team_info.json")
+		return
+	_spectated = true
+	_spawn_lineup()
+
+func _spawn_lineup() -> void:
+	_assign_matchmaker_spawns(team_info["team"])
+	for p_name in team_info["team"]:
+		team_info["team"][p_name]["is_bot"] = true
+		spawn_player(ship_id, p_name)
+	players_spawned_bots = true
+	_begin_replay()
+	if team_info.has("scenario"):
+		scenario = BotScenario.new(team_info["scenario"])
+		scenario.start(self)
+
+## The matchmaker's deal (classes shuffled, each class shuffled), but every
+## class is spread evenly down the line with a random phase, so unequal class
+## counts do not bunch the leftovers at one end. One seed for both teams so a
+## mirrored lineup spawns mirrored.
+func _assign_matchmaker_spawns(roster: Dictionary) -> void:
+	var by_team: Dictionary = {}
+	for p_name in roster:
+		if roster[p_name].has("spawn_position"):
+			return
+		by_team.get_or_add(str(roster[p_name]["team"]), []).append(p_name)
+	var shuffle_seed := randi()
+	for t in by_team:
+		var rng := RandomNumberGenerator.new()
+		rng.seed = shuffle_seed
+		var classes: Array = [[], [], [], []]
+		for p_name in by_team[t]:
+			classes[_scene_ship_class(roster[p_name]["ship"])].append(p_name)
+		var keyed: Array = []
+		for c in classes:
+			_rng_shuffle(c, rng)
+			var phase := rng.randf()
+			for k in c.size():
+				keyed.append([(k + phase) / c.size(), rng.randf(), c[k]])
+		keyed.sort()
+		for slot in keyed.size():
+			roster[keyed[slot][2]]["spawn_position"] = slot
+
+static func _rng_shuffle(a: Array, rng: RandomNumberGenerator) -> void:
+	for i in range(a.size() - 1, 0, -1):
+		var j := rng.randi_range(0, i)
+		var tmp = a[i]
+		a[i] = a[j]
+		a[j] = tmp
+
+static func _scene_ship_class(path: String) -> int:
+	var scene: PackedScene = load(path)
+	while scene != null:
+		var state := scene.get_state()
+		for i in state.get_node_property_count(0):
+			if state.get_node_property_name(0, i) == &"ship_class":
+				return state.get_node_property_value(0, i)
+		scene = state.get_node_instance(0)
+	return Ship.ShipClass.CA
+
+@rpc("any_peer", "call_remote", "reliable")
+func request_spectate() -> void:
+	var id := multiplayer.get_remote_sender_id()
+	spectators[id] = true
+	if players.is_empty() and not bot_match:
+		_start_spectated_match()
+	for p_name in players:
+		var p: Ship = players[p_name][0]
+		spawn_players_client.rpc_id(id, players[p_name][2], p.name, p.global_position,
+			p.global_rotation.y, p.team.team_id, players[p_name][1], true)
+		sync_skills.rpc_id(id, p.name, p.skills.ids())
+	_sync_match_timer.rpc_id(id, match_elapsed)
+	_spectator_params_sent.clear()
+	print("Spectator joined: ", id)
 
 func _on_peer_connected(id):
 	print("Peer connected: ", id)
@@ -196,6 +359,14 @@ func _on_peer_connected(id):
 
 func _on_peer_disconnected(id):
 	print("Peer disconnected: ", id)
+	if spectators.erase(id):
+		if _spectated and spectators.is_empty() and not _debug_keep_alive:
+			if not match_complete:
+				match_ended = true
+				_end_match_abandoned()
+				match_complete = true
+			_reset_server()
+		return
 	if _debug_keep_alive:
 		print("Editor/debug build: keeping match alive despite disconnect")
 		return
@@ -308,7 +479,7 @@ func spawn_player(id, player_name):
 		_ensure_bot_ship_config_file(player_name)
 
 	# Load and apply saved upgrades/skills for humans and bots.
-	call_deferred("_load_and_apply_player_config", player, player_name, ship, is_bot)
+	call_deferred("_apply_config_and_sync_skills", player, player_name, ship, is_bot)
 
 
 	if !team.has(team_data["team"]):
@@ -326,7 +497,9 @@ func spawn_player(id, player_name):
 
 
 	# If it's a bot, add bot AI controller instead of player controller
-	if is_bot:
+	if is_bot and _bot_version(team_data) == 5:
+		_bot5().add_ship(player, team_data)
+	elif is_bot:
 		var bot_controller = preload("res://src/ship/bot_controller_v4.tscn").instantiate()
 		bot_controller.name = "BotController"
 		match player.ship_class:
@@ -412,8 +585,13 @@ func spawn_player(id, player_name):
 	var spawn_pos = right_of_spawn * spawn_offset + team_spawn_point
 	spawn_pos.y = 0
 	spawn_point.add_child(player)
+	if _Utils.authority():
+		_queue_warm(player)
 	player.position = spawn_pos
 	spawn_pos = player.global_position
+	var refs: PackedVector2Array = spawn_refs.get(team_id, PackedVector2Array())
+	refs.append(Vector2(spawn_pos.x, spawn_pos.z))
+	spawn_refs[team_id] = refs
 	player.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
 	var rot_y = atan2(-team_spawn_point.x, team_spawn_point.z)
 	player.rotation.y = rot_y
@@ -425,7 +603,8 @@ func spawn_player(id, player_name):
 		var pid = players[p_name][2]
 		# notify new client of current players
 		if not is_bot:
-			spawn_players_client.rpc_id(id, pid,p.name, p.global_position, p.global_rotation.y, p.team.team_id, p_ship, p.control is BotControllerV4)
+			spawn_players_client.rpc_id(id, pid,p.name, p.global_position, p.global_rotation.y, p.team.team_id, p_ship, p.team.is_bot)
+			sync_skills.rpc_id(id, p.name, p.skills.ids())
 		#notify current players of new player
 		if not p.team.is_bot:
 			spawn_players_client.rpc_id(pid, id, player.name, spawn_pos, rot_y, team_id, ship, is_bot)
@@ -462,13 +641,21 @@ func spawn_player(id, player_name):
 	# Guard with players_spawned_bots so the hook only fires in the human
 	# player's spawn_player call AFTER the bot-spawning loop completes,
 	# not in each individual bot's spawn_player call.
-	if _Utils.authority() and players_spawned_bots:
-		var _rr = get_node_or_null("/root/ReplayRecorder")
-		if _rr != null and not _rr._match_active:
-			var _all_ships: Array = []
-			for _p_name in players:
-				_all_ships.append(players[_p_name][0])
-			_rr.begin_match(_all_ships, 0)  # map_id 0 = default map
+	if players_spawned_bots:
+		_begin_replay()
+		if scenario == null and not is_bot and team_info.has("scenario"):
+			scenario = BotScenario.new(team_info["scenario"])
+			scenario.start(self)
+
+func _begin_replay() -> void:
+	if not _Utils.authority() or CmdArgs.has("--no-replay"):
+		return
+	var _rr = get_node_or_null("/root/ReplayRecorder")
+	if _rr != null and not _rr._match_active:
+		var _all_ships: Array = []
+		for _p_name in players:
+			_all_ships.append(players[_p_name][0])
+		_rr.begin_match(_all_ships, 0)  # map_id 0 = default map
 
 @rpc("call_remote", "reliable")
 func spawn_players_client(id, _player_name, _pos, rot_y, team_id, ship, is_bot):
@@ -569,6 +756,23 @@ func _load_ship_config_from_file(config_path: String) -> Dictionary:
 	}
 
 
+func _apply_config_and_sync_skills(ship: Ship, player_name: String, ship_path: String, is_bot: bool) -> void:
+	_load_and_apply_player_config(ship, player_name, ship_path, is_bot)
+	if not is_instance_valid(ship):
+		return
+	var ids := ship.skills.ids()
+	for p_name in players:
+		var p: Ship = players[p_name][0]
+		if not p.team.is_bot:
+			sync_skills.rpc_id(players[p_name][2], ship.name, ids)
+	for sid in spectators:
+		sync_skills.rpc_id(sid, ship.name, ids)
+
+@rpc("authority", "call_remote", "reliable")
+func sync_skills(_player_name: String, ids: PackedStringArray) -> void:
+	if players.has(_player_name):
+		(players[_player_name][0] as Ship).skills.set_ids(ids)
+
 # Function to load and apply player or bot config
 func _load_and_apply_player_config(ship: Ship, player_name: String, ship_path: String = "", is_bot: bool = false) -> void:
 	if player_name.is_empty() or not ship:
@@ -636,17 +840,7 @@ func _get_enemy_ships(team_id: int) -> Array:
 	return enemies
 
 func get_team_ships(team_id: int) -> Array[Ship]:
-	# var team_ships: Array = []
-	# for p_name in players:
-	# 	# print("Checking player ID: ", p, " current HP: ", (players[p][0] as Ship).health_controller.current_hp)
-	# 	var ship: Ship = players[p_name][0]
-	# 	if is_instance_valid(ship) and ship.team.team_id == team_id:
-	# 		team_ships.append(ship)
-	# return team_ships
-	if team_id == 0:
-		return team_0_ships
-	else:
-		return team_1_ships
+	return teams[team_id].ships
 
 func _get_team_ships(team_id: int) -> Array[Ship]:
 	var team_ships: Array[Ship] = []
@@ -673,52 +867,27 @@ func _get_valid_targets(team_id: int) -> Array[Ship]:
 	return targets
 
 func get_valid_targets(team_id: int) -> Array[Ship]:
-	if team_id == 0:
-		return team_0_valid_targets
-	else:
-		return team_1_valid_targets
+	return teams[team_id].valid_targets
 
+## Ship -> Vector3 last known position.
 func get_unspotted_enemies(team_id: int) -> Dictionary:
-	"""Returns a dictionary of unspotted enemy ships and their last known positions.
-	Key: Ship, Value: Vector3 (last known position)"""
-	if team_id == 0:
-		return team_0_unspotted_enemies
-	else:
-		return team_1_unspotted_enemies
+	return teams[team_id].contact_positions()
 
+## Ship -> float SimClock time of last observation.
 func get_unspotted_enemy_times(team_id: int) -> Dictionary:
-	"""Returns a dictionary mapping unspotted enemy ships to the timestamp (seconds)
-	when they were last spotted. Key: Ship, Value: float (Time.get_ticks_msec()/1000)."""
-	if team_id == 0:
-		return team_0_unspotted_times
-	else:
-		return team_1_unspotted_times
+	return teams[team_id].contact_times()
 
+## Ship -> Vector3 velocity at last observation.
 func get_unspotted_enemy_velocities(team_id: int) -> Dictionary:
-	"""Returns a dictionary mapping unspotted enemy ships to the linear velocity they
-	had when last observed. Key: Ship, Value: Vector3. Pair this with
-	get_unspotted_enemy_times() to dead-reckon a last-known position forward."""
-	if team_id == 0:
-		return team_0_unspotted_vels
-	else:
-		return team_1_unspotted_vels
+	return teams[team_id].contact_velocities()
 
+## Ship -> float rotation.y at last observation.
 func get_unspotted_enemy_rotations(team_id: int) -> Dictionary:
-	"""Returns a dictionary mapping unspotted enemy ships to the heading (rotation.y)
-	they had when last observed. Key: Ship, Value: float."""
-	if team_id == 0:
-		return team_0_unspotted_rots
-	else:
-		return team_1_unspotted_rots
+	return teams[team_id].contact_rotations()
 
+## Ship -> String, one of LKP_SOURCE_*.
 func get_unspotted_enemy_sources(team_id: int) -> Dictionary:
-	"""Returns a dictionary mapping unspotted enemy ships to the kind of intel their
-	last-known position came from. Key: Ship, Value: String (one of LKP_SOURCE_*).
-	Absent means the contact predates source tracking; treat it as OBSERVED."""
-	if team_id == 0:
-		return team_0_unspotted_sources
-	else:
-		return team_1_unspotted_sources
+	return teams[team_id].contact_sources()
 
 ## Records one complete last-known-contact record in `team_id`'s picture: where
 ## the ship was, when that was observed, and the velocity and heading it had at
@@ -726,16 +895,8 @@ func get_unspotted_enemy_sources(team_id: int) -> Dictionary:
 ## tables can never drift out of step - a position from one observation paired
 ## with a velocity from another would dead-reckon to nonsense.
 func _write_unspotted_lkp(team_id: int, ship: Ship, observed_time: float) -> void:
-	var unspotted := team_0_unspotted_enemies if team_id == 0 else team_1_unspotted_enemies
-	var times     := team_0_unspotted_times   if team_id == 0 else team_1_unspotted_times
-	var vels      := team_0_unspotted_vels    if team_id == 0 else team_1_unspotted_vels
-	var rots      := team_0_unspotted_rots    if team_id == 0 else team_1_unspotted_rots
-	var sources   := team_0_unspotted_sources if team_id == 0 else team_1_unspotted_sources
-	unspotted[ship] = ship.global_position
-	times[ship]     = observed_time
-	vels[ship]      = ship.linear_velocity
-	rots[ship]      = ship.rotation.y
-	sources[ship]   = LKP_SOURCE_OBSERVED
+	teams[team_id].write_contact(ship, ship.global_position, observed_time,
+		ship.linear_velocity, ship.rotation.y, LKP_SOURCE_OBSERVED)
 
 ## Records a last-known contact at an explicitly observed position rather than at
 ## the ship's live one - for intel that pins a ship somewhere it may no longer
@@ -751,16 +912,23 @@ func record_observed_contact_at(team_id: int, ship: Ship, position: Vector3, obs
 		source: String = LKP_SOURCE_GUNFIRE) -> void:
 	if not is_instance_valid(ship) or not ship.is_alive():
 		return
-	var unspotted := team_0_unspotted_enemies if team_id == 0 else team_1_unspotted_enemies
-	var times     := team_0_unspotted_times   if team_id == 0 else team_1_unspotted_times
-	var vels      := team_0_unspotted_vels    if team_id == 0 else team_1_unspotted_vels
-	var rots      := team_0_unspotted_rots    if team_id == 0 else team_1_unspotted_rots
-	var sources   := team_0_unspotted_sources if team_id == 0 else team_1_unspotted_sources
-	unspotted[ship] = Vector3(position.x, 0.0, position.z)
-	times[ship]     = observed_time
-	vels[ship]      = Vector3.ZERO
-	rots[ship]      = float(rots.get(ship, 0.0))
-	sources[ship]   = source
+	var t := teams[team_id]
+	var prev: TeamState.Contact = t.contacts.get(ship)
+	t.write_contact(ship, Vector3(position.x, 0.0, position.z), observed_time,
+		Vector3.ZERO, prev.rot if prev != null else 0.0, source)
+
+## A main-battery salvo shows where its ship is to every team that does not see it.
+func note_gunfire(ship: Ship, at: Vector3) -> void:
+	if not is_instance_valid(ship) or ship.team == null:
+		return
+	var now: float = SimClock.now()
+	for t in teams:
+		if t.id == ship.team.team_id or t.valid_targets.has(ship):
+			continue
+		var c: TeamState.Contact = t.contacts.get(ship)
+		if c != null and c.time >= now:
+			continue
+		record_observed_contact_at(t.id, ship, at, now, LKP_SOURCE_GUNFIRE)
 
 ## How long a deduction stays in the picture. Generous - an inference is already
 ## weighted by its own uncertainty radius, so an old one fades rather than
@@ -769,7 +937,7 @@ func record_observed_contact_at(team_id: int, ship: Ship, position: Vector3, obs
 const INFERRED_CONTACT_MAX_AGE: float = 60.0
 
 func _prune_inferred_contacts(inferred: Dictionary) -> void:
-	var now: float = Time.get_ticks_msec() / 1000.0
+	var now: float = SimClock.now()
 	for ship in inferred.keys():
 		if not is_instance_valid(ship) or ship.health_controller.is_dead():
 			inferred.erase(ship)
@@ -781,7 +949,7 @@ func _prune_inferred_contacts(inferred: Dictionary) -> void:
 ## Key: Ship, Value: {position, time, radius, source}. See the table declaration
 ## for why these are kept apart from the LKP tables.
 func get_inferred_contacts(team_id: int) -> Dictionary:
-	return team_0_inferred_contacts if team_id == 0 else team_1_inferred_contacts
+	return teams[team_id].inferred_contacts
 
 ## Records what `team_id` has worked out about where `ship` is without observing
 ## it. `radius` is how wrong the position might be, and is the whole reason this
@@ -794,7 +962,7 @@ func get_inferred_contacts(team_id: int) -> Dictionary:
 func record_inferred_contact(team_id: int, ship: Ship, position: Vector3, observed_time: float, radius: float, source: String) -> void:
 	if not is_instance_valid(ship) or not ship.is_alive():
 		return
-	var inferred := team_0_inferred_contacts if team_id == 0 else team_1_inferred_contacts
+	var inferred := teams[team_id].inferred_contacts
 	if ship.visible_to_enemy:
 		inferred.erase(ship)
 		return
@@ -812,16 +980,7 @@ func record_inferred_contact(team_id: int, ship: Ship, position: Vector3, observ
 
 ## Drops every trace of a ship from `team_id`'s last-known-contact tables.
 func _erase_unspotted_lkp(team_id: int, ship: Ship) -> void:
-	var unspotted := team_0_unspotted_enemies if team_id == 0 else team_1_unspotted_enemies
-	var times     := team_0_unspotted_times   if team_id == 0 else team_1_unspotted_times
-	var vels      := team_0_unspotted_vels    if team_id == 0 else team_1_unspotted_vels
-	var rots      := team_0_unspotted_rots    if team_id == 0 else team_1_unspotted_rots
-	var sources   := team_0_unspotted_sources if team_id == 0 else team_1_unspotted_sources
-	unspotted.erase(ship)
-	times.erase(ship)
-	vels.erase(ship)
-	rots.erase(ship)
-	sources.erase(ship)
+	teams[team_id].erase_contact(ship)
 
 ## Heading to report with an LKP marker. While the ship is genuinely visible the
 ## normal sync governs its heading anyway, so the live value is correct. While it
@@ -831,8 +990,173 @@ func _erase_unspotted_lkp(team_id: int, ship: Ship) -> void:
 func _lkp_marker_rotation(team_id: int, ship: Ship) -> float:
 	if ship.visible_to_enemy:
 		return ship.rotation.y
-	var rots := team_0_unspotted_rots if team_id == 0 else team_1_unspotted_rots
-	return float(rots.get(ship, ship.rotation.y))
+	var c: TeamState.Contact = teams[team_id].contacts.get(ship)
+	return c.rot if c != null else ship.rotation.y
+
+func _update_ship_registry() -> void:
+	var ids := PackedInt64Array()
+	var team_ids := PackedInt32Array()
+	var pos := PackedVector2Array()
+	var heading := PackedFloat32Array()
+	var speed := PackedFloat32Array()
+	var yaw := PackedFloat32Array()
+	var length := PackedFloat32Array()
+	var beam := PackedFloat32Array()
+	var seen := PackedByteArray()
+	for ship: Ship in get_all_ships():
+		if not ship.is_alive() or ship.team == null:
+			continue
+		var fwd: Vector3 = -ship.global_transform.basis.z
+		var mv = ship.movement_controller
+		ids.append(ship.get_instance_id())
+		team_ids.append(ship.team.team_id)
+		pos.append(Vector2(ship.global_position.x, ship.global_position.z))
+		heading.append(atan2(fwd.x, fwd.z))
+		speed.append(ship.linear_velocity.dot(fwd))
+		yaw.append(ship.angular_velocity.y)
+		length.append(mv.ship_length if mv else 200.0)
+		beam.append(mv.ship_beam if mv else 20.0)
+		seen.append(1 if ship.visible_to_enemy else 0)
+	ship_registry.update(ids, team_ids, pos, heading, speed, yaw, length, beam, seen)
+
+
+## First sighting of `enemy` by `team_id` retires the anonymous reference nearest it.
+func _identify(team_id: int, enemy: Ship) -> void:
+	var seen: Dictionary = identified.get_or_add(team_id, {})
+	if seen.has(enemy) or enemy.team == null:
+		return
+	seen[enemy] = true
+	var their: int = enemy.team.team_id
+	var refs: PackedVector2Array = spawn_refs.get(their, PackedVector2Array())
+	if refs.is_empty():
+		return
+	var at := Vector2(enemy.global_position.x, enemy.global_position.z)
+	var best := 0
+	for i in refs.size():
+		if _ref_pos(their, refs[i]).distance_squared_to(at) < _ref_pos(their, refs[best]).distance_squared_to(at):
+			best = i
+	refs.remove_at(best)
+	spawn_refs[their] = refs
+
+func is_identified(team_id: int, enemy: Ship) -> bool:
+	return (identified.get(team_id, {}) as Dictionary).has(enemy)
+
+const REF_WEIGHT: float = 0.2
+
+## Stable ReachField id for the reference at `p`; negative, never an instance id.
+static func ref_id(p: Vector2) -> int:
+	return -1 - (hash(Vector2i(p)) & 0x3fffffff)
+
+## The unseen march as a fleet does: down their own lane at the presumed advance
+## speed, halting at the first land in it or this short of the middle.
+const REF_STOP_SHORT_M: float = 6000.0
+const REF_STEP_M: float = 250.0
+const REF_CLEARANCE_M: float = 300.0
+## Spawn slot -> {dir, stop}: the lane a reference marches down and how far.
+var _ref_lanes: Dictionary = {}
+
+func _ref_pos(team_id: int, spawn: Vector2) -> Vector2:
+	var lane: Dictionary = _ref_lanes.get(spawn, {})
+	if lane.is_empty():
+		var own := get_team_spawn_position(team_id)
+		var other := get_team_spawn_position(1 - team_id)
+		var mid := Vector2(own.x + other.x, own.z + other.z) * 0.5
+		var dir := (mid - Vector2(own.x, own.z)).normalized()
+		var stop: float = maxf((mid - spawn).dot(dir) - REF_STOP_SHORT_M, 0.0)
+		if NavigationMapManager.is_map_ready():
+			var d := 0.0
+			while d < stop:
+				var p := spawn + dir * (d + REF_STEP_M)
+				if NavigationMapManager.get_distance(Vector3(p.x, 0.0, p.y)) < REF_CLEARANCE_M:
+					stop = d
+					break
+				d += REF_STEP_M
+		lane = {"dir": dir, "stop": stop}
+		_ref_lanes[spawn] = lane
+	return spawn + (lane.dir as Vector2) * minf(match_elapsed * EnemyPresumption.ADVANCE_SPEED, float(lane.stop))
+
+## team_id -> {reference id: ship class}: what that team takes each unseen enemy
+## for. Dealt as the matchmaker deals spawns, each class spread evenly down the
+## enemy line from its own random phase, so no class bunches on one flank; the
+## mix is the team's own fleet, and the draw is its own, not the real one.
+var _ref_classes: Dictionary = {}
+
+func ref_class(team_id: int, ref: int) -> int:
+	# A reference not yet dealt can only be a ship still spawning: deal the line again.
+	if not (_ref_classes.get(team_id, {}) as Dictionary).has(ref):
+		_ref_classes[team_id] = _deal_ref_classes(team_id)
+	return (_ref_classes[team_id] as Dictionary).get(ref, -1)
+
+func _deal_ref_classes(team_id: int) -> Dictionary:
+	var spawns: Array = Array(spawn_refs.get(1 - team_id, PackedVector2Array()))
+	var sp := get_team_spawn_position(1 - team_id)
+	# The line runs across the team's spawn axis (right_of_spawn in spawn placement).
+	var across := Vector2(sp.z, -sp.x)
+	spawns.sort_custom(func(a: Vector2, b: Vector2): return a.dot(across) < b.dot(across))
+	var counts := {}
+	for s: Ship in get_team_ships(team_id):
+		if is_instance_valid(s) and s.artillery_controller != null:
+			counts[s.ship_class] = int(counts.get(s.ship_class, 0)) + 1
+	var rng := RandomNumberGenerator.new()
+	rng.randomize()
+	var keyed: Array = []
+	for c in counts:
+		var phase := rng.randf()
+		for k in int(counts[c]):
+			keyed.append([(k + phase) / float(counts[c]), rng.randf(), c])
+	keyed.sort()
+	var dealt := {}
+	if keyed.is_empty():
+		return dealt
+	for i in spawns.size():
+		dealt[ref_id(spawns[i])] = keyed[mini(i * keyed.size() / spawns.size(), keyed.size() - 1)][2]
+	return dealt
+
+## Anonymous references to the enemies `team_id` has never seen: [{id, pos}], marching, off water it has searched.
+func anonymous_refs(team_id: int) -> Array[Dictionary]:
+	var frame: int = Engine.get_physics_frames()
+	var held: Array = _refs_cache.get(team_id, [])
+	if not held.is_empty() and int(held[0]) == frame:
+		return held[1]
+	var out: Array[Dictionary] = []
+	for spawn in spawn_refs.get(1 - team_id, PackedVector2Array()):
+		var id := ref_id(spawn)
+		var pos := _ref_pos(1 - team_id, spawn)
+		out.append({"id": id, "pos": _searched(team_id).relocate(pos, _class_conceal(1 - team_id, ref_class(team_id, id)), -INF, SimClock.now())})
+	_refs_cache[team_id] = [frame, out]
+	return out
+
+var _refs_cache: Dictionary = {}
+
+## team_id -> SearchedWater, stamped as belief is read.
+var _water: Dictionary = {}
+
+func _searched(team_id: int) -> SearchedWater:
+	var w: SearchedWater = _water.get(team_id)
+	if w == null:
+		w = SearchedWater.new()
+		_water[team_id] = w
+	var reach := 0.0
+	for e in _get_team_ships(1 - team_id):
+		if e.concealment != null and e.concealment.params != null:
+			reach = maxf(reach, (e.concealment.params.p() as ConcealmentParams).radius)
+	w.update(get_team_ships(team_id), reach, SimClock.now(), NavigationMapManager.get_visibility())
+	return w
+
+## The smallest concealment among `team_id`'s ships of `cls`: the lobby knows their line-up, so the most a dark one can hide.
+var _class_conceal_cache: Dictionary = {}
+func _class_conceal(team_id: int, cls: int) -> float:
+	var key := Vector2i(team_id, cls)
+	if _class_conceal_cache.has(key):
+		return _class_conceal_cache[key]
+	var r := INF
+	for s in _get_team_ships(team_id):
+		if s.ship_class == cls and s.concealment != null and s.concealment.params != null:
+			r = minf(r, (s.concealment.params.p() as ConcealmentParams).radius)
+	r = r if is_finite(r) else 0.0
+	_class_conceal_cache[key] = r
+	return r
+
 
 func get_all_ships() -> Array:
 	var all_ships: Array = []
@@ -844,8 +1168,8 @@ func get_all_ships() -> Array:
 
 
 func _update_team_clusters():
-	team_0_known_enemy_clusters = _compute_known_enemy_clusters(0)
-	team_1_known_enemy_clusters = _compute_known_enemy_clusters(1)
+	for t in teams:
+		t.known_enemy_clusters = _compute_known_enemy_clusters(t.id)
 
 
 
@@ -856,15 +1180,13 @@ func _compute_known_enemy_clusters(team_id: int) -> Array[Dictionary]:
 	var positions: Array[Dictionary] = []  # Array of {position: Vector3, ship: Ship or null}
 
 	# Add currently spotted enemies (valid targets)
-	var valid_targets = team_0_valid_targets if team_id == 0 else team_1_valid_targets
-	for ship in valid_targets:
+	for ship in teams[team_id].valid_targets:
 		positions.append({position = ship.global_position, ship = ship})
 
 	# Add last known positions of unspotted enemies
-	var unspotted = team_0_unspotted_enemies if team_id == 0 else team_1_unspotted_enemies
-	for ship in unspotted.keys():
-		var last_pos: Vector3 = unspotted[ship]
-		positions.append({position = last_pos, ship = ship})
+	var contacts := teams[team_id].contacts
+	for ship in contacts:
+		positions.append({position = contacts[ship].pos, ship = ship})
 
 	if positions.size() == 0:
 		return []
@@ -924,7 +1246,7 @@ func get_team_spawn_position(team_id: int) -> Vector3:
 
 
 func get_nearest_enemy_cluster(position: Vector3, team_id: int) -> Dictionary:
-	var enemy_clusters = team_0_known_enemy_clusters if team_id == 0 else team_1_known_enemy_clusters
+	var enemy_clusters = teams[team_id].known_enemy_clusters
 	if enemy_clusters.size() == 0:
 		return {}
 
@@ -956,6 +1278,9 @@ func get_nearest_enemy_cluster(position: Vector3, team_id: int) -> Dictionary:
 
 
 func defer_sync_ship(friendly: int, player_name: String, ship_data: Variant):
+	if Ship.native_sync:
+		ShipSync.defer_sync_ship(players, friendly, player_name, ship_data)
+		return
 	if not players.has(player_name):
 		return
 	var ship: Ship = players[player_name][0]
@@ -980,19 +1305,28 @@ func sync_game_state(bytes: PackedByteArray):
 		return
 	var reader = StreamPeerBuffer.new()
 	reader.data_array = bytes
-	var frame_time = 1.0 / Engine.get_frames_per_second()
-	var phys_time = get_physics_process_delta_time()
-	var num_steps = phys_time / frame_time
-	var defer_time_step = frame_time / max(num_steps, 1)
-	var i := 0.0
 	while reader.get_available_bytes() > 0:
-		var friendly = reader.get_u8()
-		var player_name = reader.get_var()
+		var friendly: int = reader.get_u8()
+		var player_name: String = reader.get_var()
 		var ship_data = reader.get_var()
-		get_tree().create_timer(defer_time_step * i).timeout.connect(func ():
-			defer_sync_ship(friendly, player_name, ship_data)
-		)
-		# defer_sync_ship(friendly, player_name, ship_data)
+		# Aviation records share a packet with the hull's hide record; both must survive.
+		var key := player_name + "#a" if friendly == 3 else player_name
+		_sync_queue[key] = [friendly, player_name, ship_data]
+	var frames_per_tick := Engine.get_frames_per_second() / float(Engine.physics_ticks_per_second)
+	_sync_per_frame = maxi(1, ceili(_sync_queue.size() / maxf(frames_per_tick * 0.75, 1.0)))
+
+func _process(_delta: float) -> void:
+	if _sync_queue.is_empty():
+		return
+	var done: Array[String] = []
+	for key: String in _sync_queue:
+		if done.size() >= _sync_per_frame:
+			break
+		var r: Array = _sync_queue[key]
+		defer_sync_ship(r[0], r[1], r[2])
+		done.append(key)
+	for key in done:
+		_sync_queue.erase(key)
 
 @rpc("any_peer", "reliable", "call_remote", 1)
 func sync_game_state_reliable(bytes: PackedByteArray):
@@ -1030,6 +1364,8 @@ func _on_consumable_changed(_item: ConsumableItem, ship: Ship) -> void:
 # a full update (sinking animation, kill feed, etc.) even if off-screen.
 func _on_ship_sunk(ship: Ship) -> void:
 	sunk_toggled[ship] = true
+	_sunk_at[ship] = match_elapsed
+	_forecast.forget(ship)
 
 # Connect after @onready vars are initialized (called via call_deferred)
 func _connect_consumable_signals(player: Ship) -> void:
@@ -1043,38 +1379,6 @@ var current_time = 0.0
 const UNSPOTTED_TIME = 100.0
 
 var spotter_candidates = {}
-func handle_spot(spotter: Ship, spotted: Ship, dist: float):
-	# var dist = spotter.global_position.distance_to(spotted.global_position)
-	# Hydroacoustic Search (or any future consumable) can set a spotting_range_override
-	# on the spotter, forcing detection of any enemy within that radius regardless
-	# of the spotted ship's concealment radius.
-	var hydro_override: float = (spotter.concealment.params.p() as ConcealmentParams).spotting_range_override
-	var radar_override: float = (spotter.concealment.params.p() as ConcealmentParams).radar_spotting_range_override
-	var spotting_override: float = max(hydro_override, radar_override)
-	if max(spotted.concealment.get_concealment(), spotting_override) > dist:
-		spotted.visible_to_enemy = true
-		spotted.det_los = true
-		spotted.concealment.propose_spotter(spotter, Concealment.SpotSource.LOS, dist)
-
-## `plane_range` is the looking aircraft's own reach (AircraftParams.spotting_range).
-## BOTH sides of the sighting have to hold: the aircraft has to be able to see
-## that far, and the ship has to be visible from that far away. Neither one
-## carries the other - a squadron with a 8 km reach still sees nothing until it
-## is inside a 2.5 km air_radius, and a ship careless enough to be visible from
-## 10 km is still unseen by an aircraft that only looks 8 km.
-func handle_air_spot(spotter: Ship, spotted: Ship, dist: float, plane_range: float):
-	if minf((spotted.concealment.params.p() as ConcealmentParams).air_radius, plane_range) > dist:
-		spotted.det_air = true
-		# Aircraft have no stat line; the spot credits the carrier that put them
-		# up. Unconditional — a LOS spotter outranks AIR anyway.
-		spotted.concealment.propose_spotter(spotter, Concealment.SpotSource.AIR, dist)
-		# A clear-LOS air spot is LKP-style (frozen position, refreshed every
-		# HYDRO_LKP_INTERVAL) rather than a live reveal - mirrors hydro/radar.
-		# A ship already visible via ship-to-ship LOS/assured acquisition
-		# keeps its live position; air spotting never downgrades that.
-		if not spotted.visible_to_enemy:
-			_refresh_air_lkp(spotter.team.team_id, spotted)
-
 ## Publishes the spotting credit worked out over this frame's detection pass.
 ## Runs over every ship, not just the ones somebody found: a ship nobody holds
 ## any more must have its provider cleared, or damage taken long after the
@@ -1098,22 +1402,54 @@ func _broadcast_match_end():
 	"""Send match end notification with leaderboard data to all clients."""
 	var t0 = _get_team(0)
 	var t1 = _get_team(1)
-	var winning_team: int
+	var winning_team: int = -1
+	var win_reason: String = "tie"
 	if t0.size() == 0 and t1.size() > 0:
 		winning_team = 1
+		win_reason = "elimination"
 	elif t1.size() == 0 and t0.size() > 0:
 		winning_team = 0
-	else:
-		# Time limit — determine winner by total HP remaining
-		var hp0: float = 0.0
-		var hp1: float = 0.0
-		for ship in t0:
-			hp0 += ship.health_controller.current_hp
-		for ship in t1:
-			hp1 += ship.health_controller.current_hp
-		winning_team = 0 if hp0 >= hp1 else 1
+		win_reason = "elimination"
+	elif teams[0].points != teams[1].points:
+		winning_team = 0 if teams[0].points > teams[1].points else 1
+		win_reason = "points"
 
-	# Gather leaderboard data from all players (including bots)
+	var leaderboard := _build_leaderboard()
+
+	for p_name in players:
+		var p = players[p_name]
+		var ship: Ship = p[0]
+		if not ship.team.is_bot:
+			var peer_id = p[2]
+			notify_match_end.rpc_id(peer_id, winning_team, leaderboard)
+	for spectator_id in spectators:
+		notify_match_end.rpc_id(spectator_id, winning_team, leaderboard)
+
+	if BotTiming.on:
+		BotTiming.print_table()
+	if bot5_hub != null:
+		print("bot5 telemetry: ", JSON.stringify(bot5_hub.telemetry()))
+		print("bot5 hub frame us: ", JSON.stringify(bot5_hub.frame_stats()))
+	if CmdArgs.has("--gd-profile"):
+		EngineDebugger.profiler_enable("scripts", false)
+	if bot_match or CmdArgs.has("--metrics"):
+		_write_match_metrics(winning_team, leaderboard, win_reason)
+	# Learned damage expectations come from bots only: humans aim and dodge differently.
+	if players.values().all(func(p): return p[0].team.is_bot):
+		GunneryCalibration.save_samples()
+	else:
+		GunneryCalibration.reset_match()
+
+	# Finalize the replay file server-side.
+	# _Utils.match_ended is only emitted inside notify_match_end (client RPC),
+	# so we must call end_match() directly here on the server.
+	if _Utils.authority():
+		var _rr = get_node_or_null("/root/ReplayRecorder")
+		if _rr != null and _rr._match_active:
+			_rr.end_match(winning_team if winning_team >= 0 else 255)
+
+## Every ship's stat line, bots included.
+func _build_leaderboard() -> Array[Dictionary]:
 	var leaderboard: Array[Dictionary] = []
 	for p_name in players:
 		var ship: Ship = players[p_name][0]
@@ -1122,11 +1458,18 @@ func _broadcast_match_end():
 		# ship at the bottom of the table was outplayed or was a recruit. Empty
 		# for humans, who do not have one.
 		var aptitude_name: String = ""
+		var salvos_held: int = 0
+		var shots_by_ammo := PackedInt32Array([0, 0])
 		if ship.team.is_bot:
 			var bot_controller = ship.get_node_or_null("Modules/BotController")
-			if bot_controller != null and bot_controller.behavior != null \
-					and bot_controller.behavior.aptitude != null:
-				aptitude_name = bot_controller.behavior.aptitude.level_name()
+			if bot_controller != null and bot_controller.behavior != null:
+				salvos_held = bot_controller.behavior.salvos_held
+				shots_by_ammo = bot_controller.behavior.shots_by_ammo
+				if bot_controller.behavior.aptitude != null:
+					aptitude_name = bot_controller.behavior.aptitude.level_name()
+			elif bot5_hub != null and bot5_hub.is_v5(ship):
+				shots_by_ammo = bot5_hub.shots_of(ship)
+				aptitude_name = "v5"
 		var entry := {
 			"player_name": p_name,
 			"ship_name": ship.ship_name,
@@ -1142,6 +1485,12 @@ func _broadcast_match_end():
 			"secondary_count": stats.secondary_count,
 			"sec_damage": stats.sec_damage,
 			"torpedo_count": stats.torpedo_count,
+			"torpedoes_fired": stats.torpedoes_fired,
+			"salvos_held": salvos_held,
+			"gun_shots_ap": shots_by_ammo[0],
+			"gun_shots_he": shots_by_ammo[1],
+			"torpedoes_grounded": stats.torpedoes_grounded,
+			"torpedoes_grounded_late": stats.torpedoes_grounded_late,
 			"torpedo_damage": stats.torpedo_damage,
 			"fire_count": stats.fire_count,
 			"fire_damage": stats.fire_damage,
@@ -1149,28 +1498,95 @@ func _broadcast_match_end():
 			"flood_damage": stats.flood_damage,
 			"spotting_damage": stats.spotting_damage,
 			"potential_damage": stats.potential_damage,
+			"potential_from": stats.potential_from,
+			"xp": stats.xp(),
 		}
+		entry.merge(stats.xp_breakdown())
 		leaderboard.append(entry)
+	return leaderboard
 
-	for p_name in players:
-		var p = players[p_name]
-		var ship: Ship = p[0]
-		if not ship.team.is_bot:
-			var peer_id = p[2]
-			notify_match_end.rpc_id(peer_id, winning_team, leaderboard)
+signal live_leaderboard_received(leaderboard: Array)
 
-	# Finalize the replay file server-side.
-	# _Utils.match_ended is only emitted inside notify_match_end (client RPC),
-	# so we must call end_match() directly here on the server.
+@rpc("any_peer", "call_remote", "reliable")
+func request_live_leaderboard() -> void:
 	if _Utils.authority():
-		var _rr = get_node_or_null("/root/ReplayRecorder")
-		if _rr != null and _rr._match_active:
-			_rr.end_match(winning_team)
+		_receive_live_leaderboard.rpc_id(multiplayer.get_remote_sender_id(), _build_leaderboard())
+
+@rpc("authority", "call_remote", "reliable")
+func _receive_live_leaderboard(leaderboard: Array) -> void:
+	live_leaderboard_received.emit(leaderboard)
+
+func _write_match_metrics(winning_team: int, leaderboard: Array[Dictionary], win_reason: String) -> void:
+	var taken: Dictionary[Ship, float] = {}
+	for p_name in players:
+		var attacker: Ship = players[p_name][0]
+		for victim: Ship in attacker.stats._ships_damaged:
+			taken[victim] = taken.get(victim, 0.0) + attacker.stats._ships_damaged[victim]
+	var ships: Array[Dictionary] = []
+	var apt_of := {}
+	for entry in leaderboard:
+		apt_of[players[entry["player_name"]][0]] = entry["aptitude"]
+	for entry in leaderboard:
+		var ship: Ship = players[entry["player_name"]][0]
+		var hc := ship.health_controller
+		var row := entry.duplicate()
+		row["ship_class"] = Ship.ShipClass.keys()[ship.ship_class]
+		row["max_hp"] = hc.max_hp
+		row["hp_frac"] = maxf(hc.current_hp, 0.0) / hc.max_hp
+		row["damage_taken"] = taken.get(ship, 0.0)
+		row["torpedo_hits_taken"] = ship.stats.torpedo_hits_taken
+		row["torpedo_taken"] = ship.stats.torpedo_taken
+		row["survival_time"] = _sunk_at.get(ship, match_elapsed)
+		row["won"] = ship.team.team_id == winning_team
+		var bc := ship.get_node_or_null("Modules/BotController")
+		if bc != null and bc.behavior != null:
+			row["skill_time"] = bc.behavior.skill_time
+			row["skill_exp"] = bc.behavior.skill_exp
+		row["spawn_position"] = team_info["team"].get(entry["player_name"], {}).get("spawn_position", -1)
+		row["team_size"] = team_info["team"].values().filter(func(v): return int(v["team"]) == ship.team.team_id).size()
+		ships.append(row)
+	var out := {
+		"winning_team": winning_team,
+		"duration": match_elapsed,
+		"time_limit": match_elapsed >= MATCH_DURATION,
+		"points": [teams[0].points, teams[1].points],
+		"win_reason": win_reason,
+		"lineup": CmdArgs.value("--botmatch", team_file_path),
+		"seed": CmdArgs.value("--seed"),
+		"ships": ships,
+		"nav": ProfiledShipNavigator.nav_summary(),
+		"stations": SkillPosition.move_summary(),
+		"disengage": SkillDisengage.leg_summary(),
+		"fight": FightStation.stats_summary(),
+		"bot_timing": BotTiming.summary(),
+		"churn": DestChurn.summary(),
+		"dials": BotDials.summary(),
+		"duels": SkillStance.duel_stats,
+		"duel_cal": SkillStance.duel_cal,
+		"dodge": SkillStance.dodge_stats,
+		"disengage_why": DestChurn.dis_summary(),
+		"calibration": GunneryCalibration.summary(),
+		"manoeuvres": GunneryCalibration.probe_summary(),
+		"vetoes": GunneryCalibration.veto_summary(),
+		"aims": GunneryCalibration.aim_summary(),
+		"point_tables": PointTables.point_table_summary(),
+		"bot5": bot5_hub.telemetry() if bot5_hub != null else {},
+		"exposure": ExposureStats.summary(func(s: Ship): return apt_of.get(s, "")),
+		"torp_salvos": TorpStats.summary(func(s: Ship): return apt_of.get(s, "")),
+	}
+	var path := CmdArgs.value("--metrics", "user://metrics/%d_%d.json" % [int(Time.get_unix_time_from_system()), OS.get_process_id()])
+	DirAccess.make_dir_recursive_absolute(path.get_base_dir())
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		push_error("metrics: cannot write " + path)
+		return
+	f.store_string(JSON.stringify(out, "\t"))
+	print("metrics: wrote ", ProjectSettings.globalize_path(path))
 
 func _notify_matchmaker_available():
 	"""Send UDP notification to the matchmaker that this server is available."""
 	var port = NetworkManager.server_port
-	if port == 0:
+	if port == 0 or bot_match:
 		return
 	var udp = PacketPeerUDP.new()
 	udp.connect_to_host(GameSettings.matchmaker_ip, 28961)
@@ -1180,6 +1596,20 @@ func _notify_matchmaker_available():
 	}
 	udp.put_packet(JSON.stringify(packet).to_utf8_buffer())
 	print("Notified matchmaker that port ", port, " is available")
+
+## Per-match metric stores that are static, so a server running match after match would grow them for ever.
+static func _clear_match_metrics() -> void:
+	ExposureStats.clear()
+	TorpStats.clear()
+	BotDials.stats.clear()
+	DestChurn.stats.clear()
+	DestChurn.dis.clear()
+	DestChurn.nav.clear()
+	DestChurn.handoffs.clear()
+	SkillStance.duel_stats.clear()
+	SkillStance.duel_cal.clear()
+	SkillStance._probes.clear()
+	SkillStance.dodge_stats.clear()
 
 func _reset_server():
 	"""Reset the server by reloading the scene. The new instance's _ready()
@@ -1203,6 +1633,20 @@ func notify_match_end(winning_team: int, leaderboard: Array):
 		_Utils.match_result = {}
 	_Utils.match_result["leaderboard"] = leaderboard
 	_Utils.match_ended.emit(winning_team)
+
+## Every sink goes through here (HPManager.sink), so frags and points cannot drift apart.
+func credit_kill(killer: Ship, victim: Ship) -> void:
+	var victim_team: int = victim.team.team_id
+	if killer != null and killer.team.team_id != victim_team:
+		killer.stats.frags += 1
+	teams[victim_team].points -= KILL_POINTS_LOST[victim.ship_class]
+	teams[1 - victim_team].points += KILL_POINTS_GAINED[victim.ship_class]
+	_sync_points.rpc(teams[0].points, teams[1].points)
+
+@rpc("authority", "call_remote", "reliable")
+func _sync_points(team_0_points: int, team_1_points: int) -> void:
+	teams[0].points = team_0_points
+	teams[1].points = team_1_points
 
 @rpc("authority", "call_local", "unreliable_ordered")
 func _sync_match_timer(elapsed: float) -> void:
@@ -1268,24 +1712,40 @@ func _physics_process(_delta: float) -> void:
 			_notify_matchmaker_available()
 			matchmaker_heartbeat_timer = MATCHMAKER_HEARTBEAT_INTERVAL
 
-	current_time = Time.get_ticks_msec() / 1000.0
-	team_0_ships = _get_team(0)
-	team_1_ships = _get_team(1)
+	current_time = SimClock.now()
+	if Engine.get_physics_frames() % 12 == 0 and PointTables.point_tables_on():
+		PointTables.poll_runtime_tables()
+	for t in teams:
+		t.ships = _get_team(t.id)
+	if match_active and not match_ended and BotTiming.on and Engine.get_physics_frames() % 12 == 0:
+		ExposureStats.sample(teams.map(func(t): return t.ships), bot5_hub)
 
 	# Update clusters and average positions
 	_update_team_clusters()
+	if _Utils.authority():
+		_update_ship_registry()
 
 	# Tick match timer (server advances elapsed time and broadcasts it)
 	if _Utils.authority() and match_active and not match_ended:
 		match_elapsed += _delta
+		_points_accrued_s += _delta
+		while _points_accrued_s >= POINTS_TICK_S:
+			_points_accrued_s -= POINTS_TICK_S
+			for t in teams:
+				t.points += POINTS_TICK
 		_match_timer_sync_timer -= _delta
 		if _match_timer_sync_timer <= 0.0:
 			_match_timer_sync_timer = MATCH_TIMER_SYNC_INTERVAL
 			_sync_match_timer.rpc(match_elapsed)
+			_sync_points.rpc(teams[0].points, teams[1].points)
 		if match_elapsed >= MATCH_DURATION:
 			match_ended = true
 			match_end_timer = MATCH_END_DELAY
-			print("Match ended! Time limit reached — draw!")
+			print("Match ended! Time limit reached — points ", teams[0].points, ":", teams[1].points)
+
+	if scenario != null and match_active and not match_ended and scenario.tick(self):
+		match_ended = true
+		match_end_timer = 0.01
 
 	# Match end detection (server-side)
 	if _Utils.authority() and match_active and not match_ended:
@@ -1293,11 +1753,15 @@ func _physics_process(_delta: float) -> void:
 		var team_1_all = _get_team_ships(1)
 		# Only check if both teams have been populated
 		if team_0_all.size() > 0 and team_1_all.size() > 0:
-			if team_0_ships.size() == 0 or team_1_ships.size() == 0:
+			if teams[0].ships.size() == 0 or teams[1].ships.size() == 0:
 				match_ended = true
-				var winning_team = 1 if team_0_ships.size() == 0 else 0
+				var winning_team = 1 if teams[0].ships.size() == 0 else 0
 				match_end_timer = MATCH_END_DELAY
 				print("Match ended! Team ", winning_team, " wins!")
+			elif teams.any(func(t: TeamState): return t.points <= 0 or t.points >= POINTS_WIN):
+				match_ended = true
+				match_end_timer = MATCH_END_DELAY
+				print("Match ended! Points ", teams[0].points, ":", teams[1].points)
 
 	# Match end delay timer (authority only — clients transition via the end screen)
 	if _Utils.authority() and match_ended and match_end_timer > 0:
@@ -1305,25 +1769,61 @@ func _physics_process(_delta: float) -> void:
 		if match_end_timer <= 0:
 			_broadcast_match_end()
 			match_complete = true
+			if bot_match:
+				if spectators.is_empty():
+					get_tree().quit()
+				else:
+					# Let the reliable match-end RPC flush before the peer drops.
+					get_tree().create_timer(2.0, true, false, true).timeout.connect(get_tree().quit)
+				return
 			_reset_server()
 
 	if !_Utils.authority():
 		return
-	var space_state = get_tree().root.get_world_3d().direct_space_state
-	var ray_query = PhysicsRayQueryParameters3D.new()
-	ray_query.collide_with_areas = true
-	ray_query.collide_with_bodies = true
-	ray_query.hit_from_inside = false
-	ray_query.collision_mask = 1 | (1 << 3) | (1 << 5) # terrain + smoke
-
 
 	visible_toggled.clear()
-	team_0_hydro_in_range.clear()
-	team_1_hydro_in_range.clear()
-	team_0_radar_in_range.clear()
-	team_1_radar_in_range.clear()
-	team_0_air_in_range.clear()
-	team_1_air_in_range.clear()
+	if Engine.get_physics_frames() % SPOT_EVERY_FRAMES == 0:
+		_spot_pass()
+
+	for t in teams:
+		for ship in t.contacts.keys():
+			if not is_instance_valid(ship) or ship.health_controller.is_dead():
+				t.erase_contact(ship)
+		# A kill nobody saw still accounts for one of the unseen.
+		for p_name in players:
+			var dead: Ship = players[p_name][0]
+			if dead.team != null and dead.team.team_id != t.id and dead.health_controller.is_dead():
+				_identify(t.id, dead)
+		# Without expiry a one-off bloom would override the spawn-line estimate
+		# for the rest of the match.
+		_prune_inferred_contacts(t.inferred_contacts)
+		for fixes in [t.hydro, t.radar, t.air]:
+			for ship in fixes.keys():
+				if not is_instance_valid(ship) or ship.health_controller.is_dead():
+					fixes.erase(ship)
+
+	_apply_launch_reveals()
+
+	if multiplayer.get_peers().is_empty():
+		consumable_toggled.clear()
+		sunk_toggled.clear()
+	else:
+		_sync_clients()
+
+
+	for t in teams:
+		t.valid_targets = _get_valid_targets(t.id)
+
+	if Engine.get_physics_frames() % THREAT_UPDATE_INTERVAL == 0:
+		_update_threat_registry()
+	if Engine.get_physics_frames() % REACH_SWEEP_INTERVAL == 0:
+		_sweep_reach_fields()
+
+
+## Who sees whom this frame, and the contacts that appear or go dark with it.
+func _spot_pass() -> void:
+	for t in teams:
+		t.clear_in_range()
 
 	var alive_players: Array[Ship] = []
 	for p in players.values():
@@ -1341,13 +1841,13 @@ func _physics_process(_delta: float) -> void:
 		if ship.health_controller.is_alive():
 			alive_players.append(ship)
 
-	for i in alive_players.size():
-		var a: Ship = alive_players[i]
-		for j in range(i + 1, alive_players.size()):
-			var b: Ship = alive_players[j]
-			if a.team.team_id == b.team.team_id:
-				continue
-			_check_pair_detection(a, b, ray_query, space_state)
+	var lkps: Array = SpotPass.run(alive_players, get_tree().root.get_world_3d().direct_space_state,
+		1 | (1 << 3) | (1 << 5))
+	for k in range(0, lkps.size(), 3):
+		match lkps[k]:
+			0: _refresh_hydro_lkp(lkps[k + 1], lkps[k + 2])
+			1: _refresh_radar_lkp(lkps[k + 1], lkps[k + 2])
+			_: _refresh_air_lkp(lkps[k + 1], lkps[k + 2])
 
 	handle_spot_attribution()
 
@@ -1366,12 +1866,11 @@ func _physics_process(_delta: float) -> void:
 		else:
 			# Visibility changed - update unspotted enemy lists
 			var enemy_team_id = 1 if p.team.team_id == 0 else 0
-			var unspotted_dict = team_0_unspotted_enemies if enemy_team_id == 0 else team_1_unspotted_enemies
 
 			if p.visible_to_enemy:
+				_identify(enemy_team_id, p)
 				# Ship became spotted - remove from unspotted list
-				if unspotted_dict.has(p):
-					_erase_unspotted_lkp(enemy_team_id, p)
+				_erase_unspotted_lkp(enemy_team_id, p)
 				# A sighting settles whatever was being deduced about it.
 				get_inferred_contacts(enemy_team_id).erase(p)
 			else:
@@ -1380,51 +1879,34 @@ func _physics_process(_delta: float) -> void:
 				# the last moment anyone actually observed them)
 				# Only add if ship has been spotted before (last_spotted_time > 0 means it was spotted at some point)
 				if p.health_controller.is_alive() and p.concealment.last_spotted_time > 0:
-					_write_unspotted_lkp(enemy_team_id, p, Time.get_ticks_msec() / 1000.0)
+					_write_unspotted_lkp(enemy_team_id, p, SimClock.now())
 
-	# Clean up dead ships from unspotted lists
-	for ship in team_0_unspotted_enemies.keys():
-		if not is_instance_valid(ship) or ship.health_controller.is_dead():
-			_erase_unspotted_lkp(0, ship)
-	for ship in team_1_unspotted_enemies.keys():
-		if not is_instance_valid(ship) or ship.health_controller.is_dead():
-			_erase_unspotted_lkp(1, ship)
-	# Clean up the inferred-contact tables: dead ships, and deductions old enough
-	# that the evidence behind them has stopped meaning anything. Without the
-	# expiry a one-off bloom would keep overriding the spawn-line estimate for
-	# the rest of the match, long after the ship it was about had steamed off.
-	_prune_inferred_contacts(team_0_inferred_contacts)
-	_prune_inferred_contacts(team_1_inferred_contacts)
-	# Clean up dead ships from hydro LKP tables
-	for ship in team_0_hydro_lkp.keys():
-		if not is_instance_valid(ship) or ship.health_controller.is_dead():
-			team_0_hydro_lkp.erase(ship)
-			team_0_hydro_lkp_times.erase(ship)
-	for ship in team_1_hydro_lkp.keys():
-		if not is_instance_valid(ship) or ship.health_controller.is_dead():
-			team_1_hydro_lkp.erase(ship)
-			team_1_hydro_lkp_times.erase(ship)
-	# Clean up dead ships from radar LKP tables
-	for ship in team_0_radar_lkp.keys():
-		if not is_instance_valid(ship) or ship.health_controller.is_dead():
-			team_0_radar_lkp.erase(ship)
-			team_0_radar_lkp_times.erase(ship)
-	for ship in team_1_radar_lkp.keys():
-		if not is_instance_valid(ship) or ship.health_controller.is_dead():
-			team_1_radar_lkp.erase(ship)
-			team_1_radar_lkp_times.erase(ship)
-	# Clean up dead ships from air LKP tables
-	for ship in team_0_air_lkp.keys():
-		if not is_instance_valid(ship) or ship.health_controller.is_dead():
-			team_0_air_lkp.erase(ship)
-			team_0_air_lkp_times.erase(ship)
-	for ship in team_1_air_lkp.keys():
-		if not is_instance_valid(ship) or ship.health_controller.is_dead():
-			team_1_air_lkp.erase(ship)
-			team_1_air_lkp_times.erase(ship)
 
-	_apply_launch_reveals()
+## Changed entries only; a new spectator clears the cache so it gets the full set.
+func _send_spectator_params() -> void:
+	if spectators.is_empty() or Time.get_ticks_msec() < _spectator_params_next_ms:
+		return
+	_spectator_params_next_ms = Time.get_ticks_msec() + SPECTATOR_PARAMS_INTERVAL_MS
+	var changed: Dictionary = {}
+	for p_name: String in players:
+		var b: PackedByteArray = players[p_name][0].sync_params_data()
+		if _spectator_params_sent.get(p_name, PackedByteArray()) != b:
+			_spectator_params_sent[p_name] = b
+			changed[p_name] = b
+	if changed.is_empty():
+		return
+	for spectator_id in spectators:
+		_sync_spectator_params.rpc_id(spectator_id, changed)
 
+# Channel 0 so it stays ordered behind spawn_players_client.
+@rpc("authority", "reliable", "call_remote")
+func _sync_spectator_params(changed: Dictionary) -> void:
+	for p_name in changed:
+		if players.has(p_name) and is_instance_valid(players[p_name][0]):
+			players[p_name][0].parse_params_data(changed[p_name])
+
+## Ship state to every connected player and spectator, each seeing only what its team has spotted.
+func _sync_clients() -> void:
 	_send_hydro_syncs()
 	_send_radar_syncs()
 	_send_air_syncs()
@@ -1440,6 +1922,7 @@ func _physics_process(_delta: float) -> void:
 	var team_0_bytes_list: Array = []
 	var team_1_bytes_list: Array = []
 	var partial_bytes_list: Array = []
+	var spectator_bytes := PackedByteArray()
 	var writer = StreamPeerBuffer.new()
 
 	for p_name: String in players:
@@ -1465,6 +1948,13 @@ func _physics_process(_delta: float) -> void:
 			dt_enemy = writer.data_array
 			writer.clear()
 		partial_bytes_list.push_back([p, dt_friendly, dt_enemy])
+
+		if not spectators.is_empty():
+			writer.put_u8(1)
+			writer.put_var(p_name)
+			writer.put_var(d0)
+			spectator_bytes += writer.data_array
+			writer.clear()
 
 		if team_id == 0:
 			# friendly
@@ -1518,6 +2008,13 @@ func _physics_process(_delta: float) -> void:
 	# var team_0_bytes = team_0_writer.data_array
 	# var team_1_bytes = team_1_writer.data_array
 
+	_send_spectator_params()
+	for spectator_id in spectators:
+		if sunk_toggled.is_empty():
+			sync_game_state.rpc_id(spectator_id, spectator_bytes)
+		else:
+			sync_game_state_reliable.rpc_id(spectator_id, spectator_bytes)
+
 	for p_name in players:
 		var p: Ship = players[p_name][0]
 		var _p_id = players[p_name][2]
@@ -1547,6 +2044,8 @@ func _physics_process(_delta: float) -> void:
 
 			consumable_toggled.clear()
 			sunk_toggled.clear()
+	consumable_toggled.clear()
+	sunk_toggled.clear()
 
 	# Sync individual player data
 	for p_name in players:
@@ -1558,12 +2057,259 @@ func _physics_process(_delta: float) -> void:
 		p.sync_player.rpc_id(p_id, d)
 
 
-	team_0_valid_targets = _get_valid_targets(0)
-	team_1_valid_targets = _get_valid_targets(1)
+## Gun tables (ReachField) cached per map and gun kind by the table thread
+## itself: read and written only with --gun-matrix-cache (sims); without it,
+## as in production and editor play, every match builds them at runtime. --no-gun-matrix: none, rays only.
+const GUN_MATRIX_DIR := "user://gun_matrix"
+var _gun_matrix_cache_set: bool = false
+var _gun_matrix_reported: Dictionary = {}
+var _edge_sim_next: float = 0.0
 
-	if Engine.get_physics_frames() % THREAT_UPDATE_INTERVAL == 0:
-		_update_threat_registry()
+func _sync_gun_matrices(field: ReachField) -> void:
+	if not _gun_matrix_cache_set:
+		_gun_matrix_cache_set = true
+		if CmdArgs.has("--no-gun-matrix"):
+			field.disable_gun_matrix()
+		field.set_gun_matrix_cache(ProjectSettings.globalize_path(GUN_MATRIX_DIR),
+			NavigationMapManager.get_visibility_signature(), CmdArgs.has("--gun-matrix-cache"), CmdArgs.has("--gun-matrix-cache"))
+	if match_elapsed >= _edge_sim_next:
+		_edge_sim_next = match_elapsed + 60.0
+		var es: PackedInt64Array = field.edge_sim_stats()
+		print("[EdgeSim] at %.0f s: %d sims, %d cached, %.1f ms" % [match_elapsed, es[0], es[1], es[2] / 1e6])
+		var et: PackedInt64Array = field.edge_tree_stats()
+		print("[EdgeTree] at %.0f s: %d of %d answered, %d sectors built (%.1f ms each), %d held, %d queued; check tree/sim nn %d ny %d yn %d yy %d, past range %d/%d" % [
+			match_elapsed, et[1], et[0], et[2], et[3] / 1e6 / maxi(et[2], 1), et[6], et[7], et[8], et[9], et[10], et[11], et[13], et[12] + et[13]])
+	for st in field.gun_matrix_status():
+		var state := "loaded" if int(st.file) == 1 else "saved" if int(st.file) == 3 \
+			else "complete" if int(st.done) == int(st.rows) else ""
+		if state != "" and _gun_matrix_reported.get(st.key, "") != state:
+			_gun_matrix_reported[st.key] = state
+			print("[GunMatrix] %016x %s at %.0f s" % [int(st.key), state, match_elapsed])
 
+## What each team BELIEVES about the enemy (live contacts, decayed last-known
+## positions, presumed contacts), for the reach field's on-demand queries.
+func _sweep_reach_fields() -> void:
+	var field: ReachField = NavigationMapManager.get_reach_field()
+	if field == null or not field.is_built():
+		return
+	if not _any_v4_bot():
+		_sync_gun_matrices(field)
+		return
+	var team_ships := [teams[0].ships, teams[1].ships]
+	if not _reach_prebuilt:
+		_reach_prebuilt = true
+		_prebuild_reach_tables(field, team_ships)
+	var smoke: Dictionary = SmokeManager.get_smoke_discs()
+	field.set_smoke(smoke.centres, smoke.radii)
+	for team_id in range(2):
+		var hull_keys := PackedInt64Array()
+		var hull_speeds := PackedFloat32Array()
+		var hull_drags := PackedFloat32Array()
+		var hull_ranges := PackedFloat32Array()
+		var hull_heights := PackedFloat32Array()
+		var seen: Dictionary = {}
+		var los_range := 0.0
+		for ship in team_ships[team_id]:
+			los_range = maxf(los_range, NavigationMapManager.reach_conceal_radius(ship))
+			var g: Dictionary = NavigationMapManager.reach_gun(ship)
+			if g.is_empty():
+				continue
+			var key: int = NavigationMapManager.reach_hull_key(g)
+			if seen.has(key):
+				continue
+			seen[key] = true
+			hull_keys.append(key)
+			hull_speeds.append(g.speed)
+			hull_drags.append(g.drag)
+			hull_ranges.append(g.range)
+			hull_heights.append(g.gun_h)
+		field.set_team_hulls(team_id, hull_keys, hull_speeds, hull_drags, hull_ranges, hull_heights)
+		var ids := PackedInt64Array()
+		var origins := PackedVector2Array()
+		var speeds := PackedFloat32Array()
+		var drags := PackedFloat32Array()
+		var ranges := PackedFloat32Array()
+		var heights := PackedFloat32Array()
+		var spreads := PackedFloat32Array()
+		var weights := PackedFloat32Array()
+		var force_spots := PackedFloat32Array()
+		for c in _team_belief(team_id):
+			var enemy: Ship = c.ship
+			var g: Dictionary = NavigationMapManager.reach_gun(enemy)
+			ids.append(enemy.get_instance_id())
+			origins.append(c.pos)
+			speeds.append(g.get("speed", 0.0))
+			drags.append(g.get("drag", 0.0))
+			ranges.append(g.get("range", 0.0))
+			heights.append(g.get("gun_h", 0.0))
+			spreads.append(c.spread)
+			weights.append(c.weight)
+			force_spots.append(c.force_spot)
+		# Gunless: a reference is somewhere to reach, never a gun on us.
+		for r in anonymous_refs(team_id):
+			ids.append(int(r.id))
+			origins.append(r.pos)
+			speeds.append(0.0)
+			drags.append(0.0)
+			ranges.append(0.0)
+			heights.append(0.0)
+			spreads.append(0.0)
+			force_spots.append(0.0)
+			weights.append(REF_WEIGHT)
+		field.update_team(team_id, ids, origins, speeds, drags, ranges, heights,
+			spreads, weights, force_spots, maxf(los_range, 2000.0), 0.0, REACH_MOVE_THRESHOLD_M)
+		# Only v4's shot checks read the trees.
+		if _team_has_v4_bot(team_id):
+			_prefetch_edge_trees(field, team_ships[team_id], origins)
+	_sync_gun_matrices(field)
+
+
+func _team_has_v4_bot(team_id: int) -> bool:
+	for ship in teams[team_id].ships:
+		if is_instance_valid(ship) and ship.is_alive() and ship.get_node_or_null("Modules/BotController") != null:
+			return true
+	return false
+
+
+func _any_v4_bot() -> bool:
+	for t in teams:
+		for ship in t.ships:
+			if is_instance_valid(ship) and ship.is_alive() and ship.get_node_or_null("Modules/BotController") != null:
+				return true
+	return false
+
+
+## Our guns' EdgeTrees sectors round every enemy the team believes in, facing the ships carrying them, built before the
+## shooting needs them.
+func _prefetch_edge_trees(field: ReachField, ships: Array, at: PackedVector2Array) -> void:
+	if CmdArgs.has("--no-edge-sim"):
+		return
+	var guns := {}
+	for ship in ships:
+		if not is_instance_valid(ship) or not ship.is_alive() or ship.artillery_controller == null:
+			continue
+		var shell: Resource = ship.artillery_controller.get_shell_params()
+		if shell == null:
+			continue
+		var g: Dictionary = NavigationMapManager.reach_gun(ship)
+		var key := "%d|%.1f" % [shell.get_instance_id(), float(g.get("gun_h", 5.0))]
+		if not guns.has(key):
+			guns[key] = [shell, g, PackedVector2Array()]
+		(guns[key][2] as PackedVector2Array).append(Vector2(ship.global_position.x, ship.global_position.z))
+	for v in guns.values():
+		var g: Dictionary = v[1]
+		field.edge_prefetch(v[0], float(g.get("gun_h", 5.0)), float(g.get("range", 0.0)), at, v[2])
+
+
+func _prebuild_reach_tables(field: ReachField, team_ships: Array) -> void:
+	var speeds := PackedFloat32Array()
+	var drags := PackedFloat32Array()
+	var heights := PackedFloat32Array()
+	var ranges := PackedFloat32Array()
+	for team in team_ships:
+		for ship in team:
+			var g: Dictionary = NavigationMapManager.reach_gun(ship)
+			if g.is_empty():
+				continue
+			for i in 2:
+				var shell: ShellParams = ship.artillery_controller.shell_at(i)
+				if shell == null or shell.speed <= 0.0 or shell.drag <= 0.0:
+					continue
+				speeds.append(shell.speed)
+				drags.append(shell.drag)
+				heights.append(g.gun_h)
+				ranges.append(g.range)
+	field.prebuild_tables(speeds, drags, heights, ranges, 0.0)
+
+
+## Team id -> [physics frame, belief]. Callers must not mutate the entries.
+var _belief_cache: Dictionary = {}
+var _forecast := EnemyForecast.new()
+
+## What `team_id` believes about the enemy, one entry per hull it has any
+## opinion on: {ship, pos: Vector2, weight, spread, force_spot, source}.
+## source: 0 in sight, 1 last-known position, 2 presumption, 3 inferred spotter. Same tables and
+## weights as _publish_team_threats.
+func _team_belief(team_id: int) -> Array[Dictionary]:
+	var frame: int = Engine.get_physics_frames()
+	var held: Array = _belief_cache.get(team_id, [])
+	if not held.is_empty() and int(held[0]) == frame:
+		return held[1]
+	var out := _build_team_belief(team_id)
+	_belief_cache[team_id] = [frame, out]
+	return out
+
+func _build_team_belief(team_id: int) -> Array[Dictionary]:
+	var _tb0 := Time.get_ticks_usec()
+	var out: Array[Dictionary] = []
+	var published: Dictionary = {}
+	var t := teams[team_id]
+	var now: float = SimClock.now()
+	for enemy in t.valid_targets:
+		if is_instance_valid(enemy) and enemy.is_alive():
+			published[enemy] = true
+			out.append({"ship": enemy, "pos": Vector2(enemy.global_position.x, enemy.global_position.z),
+				"weight": 1.0, "spread": 0.0, "force_spot": _force_spot_reach(enemy), "source": 0,
+				"fc": _forecast.of(enemy, now)})
+	var contacts := t.contacts
+	# A spotter deduced from being detected is newer evidence than an older
+	# sighting of the same ship, and says for certain that it has eyes on us.
+	var inferred: Dictionary = get_inferred_contacts(team_id)
+	for enemy_ship in inferred.keys():
+		if not is_instance_valid(enemy_ship) or not enemy_ship.is_alive() or published.has(enemy_ship):
+			continue
+		var inf: Dictionary = inferred[enemy_ship]
+		var inf_t: float = float(inf.get("time", -INF))
+		if contacts.has(enemy_ship) and contacts[enemy_ship].time >= inf_t:
+			continue
+		var certainty: float = 1.0 - clampf((now - inf_t) / INFERRED_DECAY_SECONDS, 0.0, 1.0)
+		if certainty <= 0.0:
+			continue
+		published[enemy_ship] = true
+		var ip: Vector3 = inf.position
+		out.append({"ship": enemy_ship, "pos": Vector2(ip.x, ip.z), "weight": maxf(certainty, 0.05),
+			"spread": float(inf.get("radius", 0.0)), "force_spot": 0.0, "source": 3, "since": inf_t})
+	for enemy_ship in contacts:
+		if not is_instance_valid(enemy_ship) or not enemy_ship.is_alive() or published.has(enemy_ship):
+			continue
+		var c: TeamState.Contact = contacts[enemy_ship]
+		var age: float = now - c.time
+		var decay: float = 1.0 - clampf(age / THREAT_STALE_DECAY_SECONDS, 0.0, 1.0)
+		var force_spot: float = _force_spot_reach(enemy_ship) \
+			* lerpf(1.0, RADAR_DECAY_FLOOR, clampf(age / RADAR_DECAY_SECONDS, 0.0, 1.0))
+		if decay <= 0.0 and force_spot <= 0.0:
+			continue
+		published[enemy_ship] = true
+		var lp: Vector3 = c.pos
+		var entry := {"ship": enemy_ship, "pos": Vector2(lp.x, lp.z), "weight": maxf(decay, 0.05),
+			"spread": EnemyPresumption.lead_spread(age), "force_spot": force_spot, "source": 1, "since": c.time}
+		var fc := _forecast.of_sighting(enemy_ship, Vector2(lp.x, lp.z), Vector2(c.vel.x, c.vel.z), c.rot, c.time, now)
+		if not fc.is_empty():
+			entry["fc"] = fc
+		out.append(entry)
+	BotTiming.add(&"tb_seen", _tb0)
+	var _tb1 := Time.get_ticks_usec()
+	var guesses = teams[team_id].presumption.contacts(team_id, self)
+	BotTiming.add(&"tb_presume", _tb1)
+	for guess in guesses:
+		var enemy_ship: Ship = guess.ship
+		if not is_instance_valid(enemy_ship) or published.has(enemy_ship):
+			continue
+		var weight: float = lerpf(PRESUMED_THREAT_WEIGHT_MIN, PRESUMED_THREAT_WEIGHT_MAX,
+			EnemyPresumption.certainty(guess))
+		var at: Vector3 = guess.position
+		out.append({"ship": enemy_ship, "pos": Vector2(at.x, at.z), "weight": weight,
+			"spread": EnemyPresumption.guess_spread(guess), "force_spot": 0.0, "source": 2})
+	var _tb2 := Time.get_ticks_usec()
+	var water := _searched(team_id)
+	for b in out:
+		if int(b.source) != 0:
+			var e: Ship = b.ship
+			var hide: float = (e.concealment.params.p() as ConcealmentParams).radius if e.concealment != null and e.concealment.params != null else 0.0
+			b.pos = water.relocate(b.pos, hide, float(b.get("since", -INF)), now)
+		b.erase("since")
+	BotTiming.add(&"tb_water", _tb2)
+	return out
 
 
 ## Publish the latest per-team enemy position + decay lists to the shared
@@ -1580,30 +2326,49 @@ func _publish_team_threats(team_id: int) -> void:
 	var ids := PackedInt32Array()
 	var data := PackedVector3Array()
 	var force_spots := PackedFloat32Array()
+	var grows := PackedFloat32Array()
 	var published: Dictionary = {}
-	var valid_targets = team_0_valid_targets if team_id == 0 else team_1_valid_targets
-	for enemy in valid_targets:
+	var contacts := teams[team_id].contacts
+	for enemy in teams[team_id].valid_targets:
 		if is_instance_valid(enemy) and enemy.is_alive():
 			published[enemy] = true
 			ids.append(int(enemy.get_instance_id()))
 			data.append(Vector3(enemy.global_position.x, enemy.global_position.z, 1.0))
 			force_spots.append(_force_spot_reach(enemy))
+			grows.append(enemy.movement_controller.max_speed * THREAT_LEAD_S if enemy.movement_controller != null else 0.0)
 
-	var unspotted = team_0_unspotted_enemies if team_id == 0 else team_1_unspotted_enemies
-	var unspotted_times = team_0_unspotted_times if team_id == 0 else team_1_unspotted_times
-	var now: float = Time.get_ticks_msec() / 1000.0
-	for enemy_ship in unspotted.keys():
+	var now: float = SimClock.now()
+	for enemy_ship in contacts:
 		if not is_instance_valid(enemy_ship) or not enemy_ship.is_alive():
 			continue
-		var last_time: float = unspotted_times.get(enemy_ship, now)
-		var decay: float = 1.0 - clamp((now - last_time) / THREAT_STALE_DECAY_SECONDS, 0.0, 1.0)
-		if decay <= 0.0:
+		# A last-known position may never displace a live sighting. The registry
+		# matches entries by ship id, so a second append for a ship already
+		# published above does not add a contact - it OVERWRITES the real one with
+		# a frozen position and a decaying radius, and the ship sails out of its
+		# own threat circle while everyone can see it.
+		#
+		# Several paths can leave an LKP on a ship that is currently visible - a
+		# sensor ping (see SpotPass), a carrier launching aircraft, a
+		# salvo flash recorded at its muzzle position. Each is legitimate intel in
+		# its own table; none of them is news about where the ship is, when the
+		# team is looking straight at it. This is the same rule EnemyPresumption
+		# already applies to guesses, applied to observations that have aged.
+		if published.has(enemy_ship):
+			continue
+		var c: TeamState.Contact = contacts[enemy_ship]
+		var age: float = now - c.time
+		var decay: float = 1.0 - clamp(age / THREAT_STALE_DECAY_SECONDS, 0.0, 1.0)
+		var force_spot: float = _force_spot_reach(enemy_ship) \
+			* lerpf(1.0, RADAR_DECAY_FLOOR, clampf(age / RADAR_DECAY_SECONDS, 0.0, 1.0))
+		if decay <= 0.0 and force_spot <= 0.0:
 			continue
 		published[enemy_ship] = true
-		var lp: Vector3 = unspotted[enemy_ship]
+		var lp: Vector3 = c.pos
 		ids.append(int(enemy_ship.get_instance_id()))
-		data.append(Vector3(lp.x, lp.z, decay))
-		force_spots.append(_force_spot_reach(enemy_ship))
+		# Unseen, it may be anywhere it could have sailed since: the circle grows, never shrinks.
+		data.append(Vector3(lp.x, lp.z, 1.0 if decay > 0.0 else 0.0))
+		force_spots.append(force_spot)
+		grows.append(snappedf(EnemyPresumption.lead_spread(age), THREAT_GROW_STEP_M) if decay > 0.0 else 0.0)
 
 	# Everything left: ships never seen at all, and ships whose last known
 	# position has decayed away to nothing. Routing that avoids only the enemies
@@ -1611,7 +2376,7 @@ func _publish_team_threats(team_id: int) -> void:
 	# rest of the fleet - the whole point of moving unseen is to stay clear of
 	# where the enemy IS, not of where they have been observed to be. Weighted
 	# by how well the guess is pinned down, and never as strongly as a sighting.
-	for guess in _team_presumption[team_id].contacts(team_id, self):
+	for guess in teams[team_id].presumption.contacts(team_id, self):
 		var enemy_ship: Ship = guess.ship
 		if published.has(enemy_ship):
 			continue
@@ -1620,17 +2385,19 @@ func _publish_team_threats(team_id: int) -> void:
 		var at: Vector3 = guess.position
 		ids.append(int(enemy_ship.get_instance_id()))
 		data.append(Vector3(at.x, at.z, weight))
-		# No force-spot reach for a pure presumption. A guess about a ship
-		# nobody has ever seen carries no claim about what that ship has
-		# running, and inventing one would let a bot route around a radar
-		# nobody has any evidence of.
+		grows.append(0.0)
+		# No force-spot reach for a pure presumption, latent or lit. A guess
+		# about a ship nobody has ever seen carries no claim about what that
+		# ship is running or even carrying, and inventing one would let a bot
+		# route around a radar nobody has any evidence of - anchored, at that,
+		# to a position that is itself only a guess.
 		force_spots.append(0.0)
 
-	threat_registry.update_team(team_id, ids, data, force_spots)
+	threat_registry.update_team(team_id, ids, data, force_spots, grows)
 
 
 ## How far `enemy` can force-spot regardless of anyone's concealment: radar or
-## hydroacoustic search, whichever is further, and zero when neither is running.
+## hydroacoustic search, whichever is further.
 ##
 ## This is the half of a threat circle that concealment cannot answer. A
 ## destroyer sizes its standoff on its own concealment radius and is right to,
@@ -1638,6 +2405,15 @@ func _publish_team_threats(team_id: int) -> void:
 ## whole calculation is void and the only number that matters is the cruiser's.
 ## Routing that models only concealment sends that destroyer confidently into a
 ## bubble it cannot hide in.
+##
+## A consumable that is merely CARRIED counts too, at
+## LATENT_FORCE_SPOT_FACTOR of its reach (see _latent_force_spot_reach). A
+## spotter that only respects a radar once the button is pressed has already
+## lost: by then it is deep inside the bubble with a turn and several kilometres
+## of run between it and the edge, which is exactly the water a radar cruiser is
+## carrying the consumable to catch it in. Discounting the latent bubble rather
+## than stamping it full-size keeps the standoff honest - the danger is real but
+## conditional, so it should cost less to approach than a radar already lit.
 ##
 ## Read live, and only for ships the team has a real position for (see the
 ## caller). Whether a consumable is RUNNING is arguably not something an
@@ -1650,97 +2426,50 @@ func _force_spot_reach(enemy: Ship) -> float:
 	var cp := enemy.concealment.params.p() as ConcealmentParams
 	if cp == null:
 		return 0.0
-	return maxf(maxf(cp.spotting_range_override, cp.radar_spotting_range_override), 0.0)
+	var active: float = maxf(maxf(cp.spotting_range_override, cp.radar_spotting_range_override), 0.0)
+	return maxf(active, _latent_force_spot_reach(enemy) * LATENT_FORCE_SPOT_FACTOR)
+
+
+## The reach of the radar / hydroacoustic search `enemy` is carrying but has not
+## turned on, undiscounted; zero when it carries neither.
+##
+## Charges are checked: a consumable with none left is never coming on again, so
+## its bubble stops existing rather than haunting the threat picture for the
+## rest of the match. Ranges come off p() so upgrades and skills that extend
+## radar are included, same as every other consumable read.
+func _latent_force_spot_reach(enemy: Ship) -> float:
+	var mgr: ConsumableManager = enemy.consumable_manager
+	if mgr == null:
+		return 0.0
+	var best: float = 0.0
+	for item in mgr.equipped_consumables:
+		var reach: float = 0.0
+		if item is Radar:
+			reach = (item.p() as Radar).spotting_range
+		elif item is HydroacousticSearch:
+			reach = (item.p() as HydroacousticSearch).spotting_range
+		else:
+			continue
+		var ip := item.p() as ConsumableItem
+		if ip.max_stack != -1 and ip.max_stack - item.used <= 0:
+			continue
+		best = maxf(best, reach)
+	return best
 
 
 func _refresh_hydro_lkp(team_id: int, ship: Ship) -> void:
-	"""Mark ship as in hydro range this frame and refresh its frozen LKP position
-	when first contacted or every HYDRO_LKP_INTERVAL seconds thereafter."""
-	var active    := team_0_hydro_in_range   if team_id == 0 else team_1_hydro_in_range
-	var lkp       := team_0_hydro_lkp        if team_id == 0 else team_1_hydro_lkp
-	var lkp_times := team_0_hydro_lkp_times  if team_id == 0 else team_1_hydro_lkp_times
-
-	active[ship] = true  # Visible this frame
-
-	if not lkp.has(ship) or current_time - lkp_times.get(ship, -INF) >= HYDRO_LKP_INTERVAL:
-		lkp[ship]       = ship.global_position
-		lkp_times[ship] = current_time
-		# Keep bot-AI unspotted tables fresh on the same cadence
+	if TeamState.refresh_fix(teams[team_id].hydro, ship, current_time, HYDRO_LKP_INTERVAL):
 		_write_unspotted_lkp(team_id, ship, current_time)
-
-
-func _send_hydro_syncs() -> void:
-	"""Send per-frame hydro pings and one-shot clear packets to human players.
-	- Ships in hydro_in_range: send sync_unspotted(frozen_pos, true) every frame.
-	- Ships in hydro_lkp but not in_range: send sync_unspotted(last_pos, false) once,
-	  then erase from the LKP table."""
-	for team_id in [0, 1]:
-		var active    := team_0_hydro_in_range   if team_id == 0 else team_1_hydro_in_range
-		var lkp       := team_0_hydro_lkp        if team_id == 0 else team_1_hydro_lkp
-		var lkp_times := team_0_hydro_lkp_times  if team_id == 0 else team_1_hydro_lkp_times
-
-		# Active pings — ship is currently in hydro range
-		for ship in active.keys():
-			if not is_instance_valid(ship):
-				continue
-			# If the ship is also LOS-visible, use its real position so the hydro
-			# ping doesn't conflict with the normal LOS sync and cause flickering.
-			var pos: Vector3 = ship.global_position if ship.visible_to_enemy else lkp.get(ship, ship.global_position)
-			var ping_bytes: PackedByteArray = ship.sync_ship_lkp(pos, _lkp_marker_rotation(team_id, ship), true, 1)
-			for p_name in players:
-				var p_entry = players[p_name]
-				var p_ship: Ship = p_entry[0]
-				if p_ship.team.team_id == team_id and not p_ship.team.is_bot:
-					ship.sync_unspotted.rpc_id(p_entry[2], ping_bytes)
-
-		# Clear packets — ship just left hydro range (present in lkp, absent from active)
-		for ship in lkp.keys():
-			if active.has(ship):
-				continue
-			if not is_instance_valid(ship) or ship.health_controller.is_dead():
-				lkp.erase(ship)
-				lkp_times.erase(ship)
-				continue
-			var pos: Vector3 = lkp[ship]
-			var clear_bytes: PackedByteArray = ship.sync_ship_lkp(pos, _lkp_marker_rotation(team_id, ship), false, 1)
-			for p_name in players:
-				var p_entry = players[p_name]
-				var p_ship: Ship = p_entry[0]
-				if p_ship.team.team_id == team_id and not p_ship.team.is_bot:
-					ship.sync_unspotted.rpc_id(p_entry[2], clear_bytes)
-			lkp.erase(ship)
-			lkp_times.erase(ship)
 
 
 func _refresh_radar_lkp(team_id: int, ship: Ship) -> void:
-	"""Mark ship as in radar range this frame and refresh its frozen LKP position
-	if first contact or HYDRO_LKP_INTERVAL seconds have elapsed."""
-	var active   := team_0_radar_in_range   if team_id == 0 else team_1_radar_in_range
-	var lkp      := team_0_radar_lkp        if team_id == 0 else team_1_radar_lkp
-	var lkp_t    := team_0_radar_lkp_times  if team_id == 0 else team_1_radar_lkp_times
-
-	active[ship] = true
-
-	if not lkp.has(ship) or current_time - lkp_t.get(ship, -INF) >= HYDRO_LKP_INTERVAL:
-		lkp[ship]  = ship.global_position
-		lkp_t[ship] = current_time
+	if TeamState.refresh_fix(teams[team_id].radar, ship, current_time, HYDRO_LKP_INTERVAL):
 		_write_unspotted_lkp(team_id, ship, current_time)
 
 
+## One-directional: team_id is always the spotting plane's team.
 func _refresh_air_lkp(team_id: int, ship: Ship) -> void:
-	"""Mark ship as air-spotted this frame and refresh its frozen LKP position
-	if first contact or HYDRO_LKP_INTERVAL seconds have elapsed. One-directional
-	only (see handle_air_spot) - team_id here is always the spotting plane's
-	owning team, never mirrored back onto the spotted ship's team."""
-	var active   := team_0_air_in_range   if team_id == 0 else team_1_air_in_range
-	var lkp      := team_0_air_lkp        if team_id == 0 else team_1_air_lkp
-	var lkp_t    := team_0_air_lkp_times  if team_id == 0 else team_1_air_lkp_times
-
-	active[ship] = true
-
-	if not lkp.has(ship) or current_time - lkp_t.get(ship, -INF) >= HYDRO_LKP_INTERVAL:
-		lkp[ship]  = ship.global_position
-		lkp_t[ship] = current_time
+	if TeamState.refresh_fix(teams[team_id].air, ship, current_time, HYDRO_LKP_INTERVAL):
 		_write_unspotted_lkp(team_id, ship, current_time)
 
 
@@ -1759,198 +2488,81 @@ func report_aircraft_launch(ship: Ship) -> void:
 	if ship.health_controller == null or not ship.health_controller.is_alive():
 		return
 	var enemy_team_id: int = 1 if ship.team.team_id == 0 else 0
-	var lkp     := team_0_air_lkp        if enemy_team_id == 0 else team_1_air_lkp
-	var lkp_t   := team_0_air_lkp_times  if enemy_team_id == 0 else team_1_air_lkp_times
-	var reveals := team_0_launch_reveals if enemy_team_id == 0 else team_1_launch_reveals
+	var t := teams[enemy_team_id]
 	# Written once here and never refreshed for the life of the reveal - that is
 	# what makes it a single ping rather than a live track. A carrier that keeps
 	# launching keeps re-reporting itself, which is the intent.
-	lkp[ship]     = ship.global_position
-	lkp_t[ship]   = current_time
-	reveals[ship] = current_time + AIRCRAFT_LAUNCH_REVEAL_TIME
+	var fix: TeamState.SensorFix = t.air.get(ship)
+	if fix == null:
+		fix = TeamState.SensorFix.new()
+		t.air[ship] = fix
+	fix.pos = ship.global_position
+	fix.time = current_time
+	t.launch_reveals[ship] = current_time + AIRCRAFT_LAUNCH_REVEAL_TIME
 	_write_unspotted_lkp(enemy_team_id, ship, current_time)
 
 
 ## Re-asserts still-live launch reveals into this frame's air-contact set.
-## team_*_air_in_range is wiped at the top of every detection pass and refilled
+## SensorFix.in_range is wiped at the top of every detection pass and refilled
 ## only by aircraft that actually hold line of sight, so a reveal has to be put
 ## back each frame until it lapses. Letting it fall out on expiry is precisely
 ## what makes _send_air_syncs() emit the clear packet and retire the contact -
 ## no separate teardown needed.
 func _apply_launch_reveals() -> void:
-	for team_id in [0, 1]:
-		var reveals := team_0_launch_reveals if team_id == 0 else team_1_launch_reveals
-		var active  := team_0_air_in_range   if team_id == 0 else team_1_air_in_range
+	for t in teams:
+		var reveals := t.launch_reveals
 		for ship in reveals.keys():
 			if not is_instance_valid(ship) or ship.health_controller.is_dead() \
 					or current_time >= reveals[ship]:
 				reveals.erase(ship)
 				continue
-			active[ship] = true
+			var fix: TeamState.SensorFix = t.air.get(ship)
+			if fix != null:
+				fix.in_range = true
 			# Reported to the enemy as an air contact, so the carrier is detected
 			# and must know it — a bot carrier stops acting as though it were
 			# dark. No spotting provider: the launch gave it away, not an enemy.
 			ship.det_air = true
 
 
-func _check_pair_detection(a: Ship, b: Ship, ray_query: PhysicsRayQueryParameters3D, space_state: PhysicsDirectSpaceState3D) -> void:
-	var params_a := a.concealment.params.p() as ConcealmentParams
-	var params_b := b.concealment.params.p() as ConcealmentParams
-
-	# Assured acquisition — unconditional spot within range, bypasses terrain and smoke.
-	var assured_acq := maxf(params_a.assured_acquisition_range, params_b.assured_acquisition_range)
-	var dist: float = a.global_position.distance_to(b.global_position)
-	if assured_acq > 0.0 and dist < assured_acq:
-		handle_spot(a, b, dist)
-		handle_spot(b, a, dist)
-
-	# LOS raycast — only if not already spotted by assured acquisition.
-	if !a.visible_to_enemy or !b.visible_to_enemy:
-		ray_query.from = a.global_position
-		ray_query.to = b.global_position
-		ray_query.from.y = 1.0
-		ray_query.to.y = 1.0
-		var collision: Dictionary = space_state.intersect_ray(ray_query)
-		var has_los := collision.is_empty()
-		var smoke_blocked := !collision.is_empty() and (collision["collider"] as CollisionObject3D).collision_layer & (1 << 5) != 0
-
-		if has_los:
-			handle_spot(a, b, dist)
-			handle_spot(b, a, dist)
-
-		_check_sensor_range(a, b, params_a.spotting_range_override, true, smoke_blocked)
-		_check_sensor_range(b, a, params_b.spotting_range_override, true, smoke_blocked)
-		_check_sensor_range(a, b, params_a.radar_spotting_range_override, false, smoke_blocked)
-		_check_sensor_range(b, a, params_b.radar_spotting_range_override, false, smoke_blocked)
-
-		if a.aviation_controller != null:
-			for squadron_id in a.aviation_controller.active_squadrons.keys():
-				for plane in a.aviation_controller.squadrons[squadron_id].aircraft:
-					ray_query.from = plane.global_position
-					ray_query.to = b.global_position
-					ray_query.to.y = 1.0
-					dist = ray_query.from.distance_to(ray_query.to)
-					collision = space_state.intersect_ray(ray_query)
-					has_los = collision.is_empty()
-					if has_los:
-						handle_air_spot(a, b, dist, (plane.params.p() as AircraftParams).spotting_range)
-		if b.aviation_controller != null:
-			for squadron_id in b.aviation_controller.active_squadrons.keys():
-				for plane in b.aviation_controller.squadrons[squadron_id].aircraft:
-					ray_query.from = plane.global_position
-					ray_query.to = a.global_position
-					ray_query.to.y = 1.0
-					dist = ray_query.from.distance_to(ray_query.to)
-					collision = space_state.intersect_ray(ray_query)
-					has_los = collision.is_empty()
-					if has_los:
-						handle_air_spot(b, a, dist, (plane.params.p() as AircraftParams).spotting_range)
-
-
-func _check_sensor_range(detector: Ship, target: Ship, range: float, is_hydro: bool, smoke_blocked: bool) -> void:
-	if range <= 0.0:
-		return
-	var dist := detector.global_position.distance_to(target.global_position)
-	if dist >= range:
-		return
-
-	if is_hydro:
-		detector.det_hydro = true
-	else:
-		detector.det_radar = true
-
-	if smoke_blocked:
-		handle_spot(detector, target, dist)
-		return
-
-	if is_hydro:
-		target.det_hydro = true
-	else:
-		target.det_radar = true
-
-	# The ping lights the target and gives the pinger away in the same instant, so
-	# each side's provider is whoever is on the other end of it.
-	var src: Concealment.SpotSource = Concealment.SpotSource.HYDRO if is_hydro \
-		else Concealment.SpotSource.RADAR
-	target.concealment.propose_spotter(detector, src, dist)
-	detector.concealment.propose_spotter(target, src, dist)
-
-	if not target.visible_to_enemy:
-		if is_hydro:
-			_refresh_hydro_lkp(detector.team.team_id, target)
-			_refresh_hydro_lkp(target.team.team_id, detector)
-		else:
-			_refresh_radar_lkp(detector.team.team_id, target)
-			_refresh_radar_lkp(target.team.team_id, detector)
+func _send_hydro_syncs() -> void:
+	for t in teams:
+		_send_sensor_syncs(t.id, t.hydro, 1)
 
 
 func _send_radar_syncs() -> void:
-	"""Mirror of _send_hydro_syncs but uses source = 2 (Radar)."""
-	for team_id in [0, 1]:
-		var active := team_0_radar_in_range   if team_id == 0 else team_1_radar_in_range
-		var lkp    := team_0_radar_lkp        if team_id == 0 else team_1_radar_lkp
-		var lkp_t  := team_0_radar_lkp_times  if team_id == 0 else team_1_radar_lkp_times
-
-		for ship in active.keys():
-			if not is_instance_valid(ship):
-				continue
-			var pos: Vector3 = ship.global_position if ship.visible_to_enemy else lkp.get(ship, ship.global_position)
-			var ping_bytes: PackedByteArray = ship.sync_ship_lkp(pos, _lkp_marker_rotation(team_id, ship), true, 2)
-			for p_name in players:
-				var p_entry = players[p_name]
-				var p_ship: Ship = p_entry[0]
-				if p_ship.team.team_id == team_id and not p_ship.team.is_bot:
-					ship.sync_unspotted.rpc_id(p_entry[2], ping_bytes)
-
-		for ship in lkp.keys():
-			if active.has(ship):
-				continue
-			if not is_instance_valid(ship) or ship.health_controller.is_dead():
-				lkp.erase(ship)
-				lkp_t.erase(ship)
-				continue
-			var pos: Vector3 = lkp[ship]
-			var clear_bytes: PackedByteArray = ship.sync_ship_lkp(pos, _lkp_marker_rotation(team_id, ship), false, 2)
-			for p_name in players:
-				var p_entry = players[p_name]
-				var p_ship: Ship = p_entry[0]
-				if p_ship.team.team_id == team_id and not p_ship.team.is_bot:
-					ship.sync_unspotted.rpc_id(p_entry[2], clear_bytes)
-			lkp.erase(ship)
-			lkp_t.erase(ship)
+	for t in teams:
+		_send_sensor_syncs(t.id, t.radar, 2)
 
 
 func _send_air_syncs() -> void:
-	"""Mirror of _send_hydro_syncs but uses source = 3 (Air)."""
-	for team_id in [0, 1]:
-		var active := team_0_air_in_range   if team_id == 0 else team_1_air_in_range
-		var lkp    := team_0_air_lkp        if team_id == 0 else team_1_air_lkp
-		var lkp_t  := team_0_air_lkp_times  if team_id == 0 else team_1_air_lkp_times
+	for t in teams:
+		_send_sensor_syncs(t.id, t.air, 3)
 
-		for ship in active.keys():
-			if not is_instance_valid(ship):
-				continue
-			var pos: Vector3 = ship.global_position if ship.visible_to_enemy else lkp.get(ship, ship.global_position)
-			var ping_bytes: PackedByteArray = ship.sync_ship_lkp(pos, _lkp_marker_rotation(team_id, ship), true, 3)
-			for p_name in players:
-				var p_entry = players[p_name]
-				var p_ship: Ship = p_entry[0]
-				if p_ship.team.team_id == team_id and not p_ship.team.is_bot:
-					ship.sync_unspotted.rpc_id(p_entry[2], ping_bytes)
 
-		for ship in lkp.keys():
-			if active.has(ship):
-				continue
-			if not is_instance_valid(ship) or ship.health_controller.is_dead():
-				lkp.erase(ship)
-				lkp_t.erase(ship)
-				continue
-			var pos: Vector3 = lkp[ship]
-			var clear_bytes: PackedByteArray = ship.sync_ship_lkp(pos, _lkp_marker_rotation(team_id, ship), false, 3)
-			for p_name in players:
-				var p_entry = players[p_name]
-				var p_ship: Ship = p_entry[0]
-				if p_ship.team.team_id == team_id and not p_ship.team.is_bot:
-					ship.sync_unspotted.rpc_id(p_entry[2], clear_bytes)
-			lkp.erase(ship)
-			lkp_t.erase(ship)
+## Pings every in-range fix to the team's humans each frame; a fix that left
+## range gets one clear packet and is dropped.
+func _send_sensor_syncs(team_id: int, fixes: Dictionary[Ship, TeamState.SensorFix], source: int) -> void:
+	for ship in fixes:
+		var fix: TeamState.SensorFix = fixes[ship]
+		if not fix.in_range or not is_instance_valid(ship):
+			continue
+		# A LOS-visible ship uses its real position so the ping does not fight the normal sync.
+		var pos: Vector3 = ship.global_position if ship.visible_to_enemy else fix.pos
+		_send_unspotted_to_team(team_id, ship, ship.sync_ship_lkp(pos, _lkp_marker_rotation(team_id, ship), true, source))
+
+	for ship in fixes.keys():
+		var fix: TeamState.SensorFix = fixes[ship]
+		if fix.in_range:
+			continue
+		if is_instance_valid(ship) and not ship.health_controller.is_dead():
+			_send_unspotted_to_team(team_id, ship, ship.sync_ship_lkp(fix.pos, _lkp_marker_rotation(team_id, ship), false, source))
+		fixes.erase(ship)
+
+
+func _send_unspotted_to_team(team_id: int, ship: Ship, bytes: PackedByteArray) -> void:
+	for p_name in players:
+		var p_entry = players[p_name]
+		var p_ship: Ship = p_entry[0]
+		if p_ship.team.team_id == team_id and not p_ship.team.is_bot:
+			ship.sync_unspotted.rpc_id(p_entry[2], bytes)

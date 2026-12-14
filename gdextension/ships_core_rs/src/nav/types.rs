@@ -153,6 +153,7 @@ pub struct ShipParams {
     pub ship_beam: f32,
     pub turn_speed_loss: f32,       // fraction of speed lost while turning
     pub linear_drag: f32,
+    pub turn_tightening: f32,       // turning radius scale at standstill
 }
 
 impl Default for ShipParams {
@@ -168,6 +169,7 @@ impl Default for ShipParams {
             ship_beam: 25.0,
             turn_speed_loss: 0.2,
             linear_drag: 0.3,
+            turn_tightening: 0.8,
         }
     }
 }
@@ -181,6 +183,7 @@ pub struct ShipState {
     pub angular_velocity_y: f32, // yaw rate (rad/s)
     pub current_rudder: f32,     // [-1, 1]
     pub current_speed: f32,      // signed; negative = reversing
+    pub engine_power: f32,       // ShipMovementV4.engine_power; NaN when not fed
 }
 
 impl Default for ShipState {
@@ -192,6 +195,7 @@ impl Default for ShipState {
             angular_velocity_y: 0.0,
             current_rudder: 0.0,
             current_speed: 0.0,
+            engine_power: f32::NAN,
         }
     }
 }
@@ -284,43 +288,6 @@ impl Default for ObstacleCollisionInfo {
     }
 }
 
-/// Incoming shell threat data (for shell dodging/angling).
-#[derive(Clone, Copy, Debug)]
-pub struct IncomingShell {
-    pub id: i32,
-    pub landing_pos: Vector2,   // predicted XZ impact point
-    pub landing_dir: Vector2,   // normalized XZ travel direction at impact
-    pub threat_half_len: f32,   // steeper = shorter
-    pub time_remaining: f32,    // real seconds until impact
-    pub caliber: f32,           // mm, for damage-weight prioritisation
-}
-
-impl Default for IncomingShell {
-    fn default() -> Self {
-        Self {
-            id: -1,
-            landing_pos: Vector2::ZERO,
-            landing_dir: Vector2::new(1.0, 0.0),
-            threat_half_len: 15.0,
-            time_remaining: 0.0,
-            caliber: 0.0,
-        }
-    }
-}
-
-impl IncomingShell {
-    pub fn new(
-        id: i32,
-        landing_pos: Vector2,
-        time_remaining: f32,
-        caliber: f32,
-        landing_dir: Vector2,
-        threat_half_len: f32,
-    ) -> Self {
-        Self { id, landing_pos, landing_dir, threat_half_len, time_remaining, caliber }
-    }
-}
-
 /// Navigation state machine — simplified two-state design.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -338,6 +305,8 @@ pub struct NavTarget {
     pub heading_tolerance: f32, // radians
     pub heading_weight: f32,    // 0 = normal nav, 1 = purely pursue this heading
     pub prefer_reverse: bool,
+    /// Ahead only, bar collision and torpedo escapes.
+    pub forbid_reverse: bool,
 }
 
 impl Default for NavTarget {
@@ -349,6 +318,7 @@ impl Default for NavTarget {
             heading_tolerance: 0.2618,
             heading_weight: 0.0,
             prefer_reverse: false,
+            forbid_reverse: false,
         }
     }
 }
@@ -360,17 +330,18 @@ pub struct ThreatCircle {
     pub enemy_id: i32, // ship instance ID; -1 = unidentified
     pub origin: Vector2,
     pub radius: f32,   // effective detection radius in world metres
+    pub force_spot: f32, // radar/hydro reach: seen inside it whatever the terrain
 }
 
 impl Default for ThreatCircle {
     fn default() -> Self {
-        Self { enemy_id: -1, origin: Vector2::ZERO, radius: 0.0 }
+        Self { enemy_id: -1, origin: Vector2::ZERO, radius: 0.0, force_spot: 0.0 }
     }
 }
 
 impl ThreatCircle {
     pub fn new(enemy_id: i32, origin: Vector2, radius: f32) -> Self {
-        Self { enemy_id, origin, radius }
+        Self { enemy_id, origin, radius, force_spot: 0.0 }
     }
 }
 

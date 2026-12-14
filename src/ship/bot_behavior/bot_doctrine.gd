@@ -41,14 +41,6 @@ var chase_when_unshootable: bool = true
 ## (BB/CA) or fires on detection alone (DD).
 var close_arm_range_gated: bool = true
 
-## Whether the close-quarters kite path first looks for cover along the way.
-var close_arm_uses_cover: bool = true
-
-## Whether the close arm aligns the hull with the desired-heading line before
-## engaging reverse. Keeps a slow ship from swinging its broadside through a
-## turn; a destroyer would rather just leave.
-var close_arm_reverse_align: bool = true
-
 ## Whether a low threat score short-circuits the ladder before the distance
 ## check. CA decides on odds first: a cruiser that likes its chances pushes
 ## whether or not the enemy is close aboard. BB and DD check distance first.
@@ -59,7 +51,12 @@ var low_threat_arm_first: bool = false
 ## previous destination".
 var universal_sail_forward_fallback: bool = false
 
-## Whether the idle and dark arms get the broadside/spread post-processors. CA
+## Extra HPA step cost per unit of detection exposure while routing under
+## wants_stealth. Finite: detection is priced, not walled, and the router
+## crosses it when the detour would cost more. 0 or INF restores the wall.
+var detection_cost_gain: float = 4.0
+
+## Whether the idle and dark arms get the spread post-processor. CA
 ## returned early from those arms and so never did.
 var post_process_idle_arms: bool = true
 
@@ -75,26 +72,12 @@ var push_threat: float = 0.5
 var force_below: float = 0.25
 var force_above: float = 0.75
 
-## Engaged-ladder thresholds. Only read by behaviours whose engaged arm uses
-## them (BB); CA and DD override _select_engaged_skill entirely.
-var flank_max_threat: float = 0.4
-var camp_max_threat: float = 0.6
-var cover_max_threat: float = 0.7
 
-## Threat at which an open-water gun boat breaks off its push and kites, paired
-## with push_threat above, which is where it turns back in. The gap between the
-## two is the hysteresis that makes the pair an oscillation rather than a
-## chatter: one threshold would leave the boat alternating destinations every
-## tick while threat sat on it. See DDBehavior._open_water_kiting().
-var kite_threat: float = 0.6
-
-## Minimum distance to the nearest non-DD threat before cover is preferred to
-## kiting at high threat.
-var cover_min_threat_dist: float = 10000.0
-
-## Threat above which a cruiser stops accepting cover that is off the
-## engagement path and kites instead.
-var cover_abandon_threat: float = 0.85
+## Below this threat the bot reads the fight as its own: a hidden station may
+## open fire (BotBehavior._hold_fire_hidden).
+var duel_threat: float = 0.5
+## A held Cover station outranks every arm until threat drops below this.
+var cover_release_threat: float = 0.4
 
 ## Whether this bot's escape route is concealment rather than manoeuvre. Set for
 ## a hull that can actually go dark and gain something by it: it stops shooting
@@ -111,9 +94,12 @@ var stealth_threat: float = 0.5
 # Engagement range — how close this bot wants to fight, read off its build
 # ---------------------------------------------------------------------------
 
-## Fraction of main-battery range the bot fights at when the main battery is the
-## only thing it has to bring to bear.
-var gun_engage_ratio: float = 0.60
+## Main-battery range fractions the engagement range passes through: at
+## threat 1, and at threat 0.5. In between and below it follows
+## far * threat^p (p fitted through the two), so an unopposed bot closes to
+## point blank and opens out as the fight turns against it.
+var engage_far_ratio: float = 0.99
+var engage_mid_ratio: float = 0.65
 
 ## How far the secondaries must reach, as a fraction of main-battery range,
 ## before they justify giving up standoff to use them. Below this the hull is a
@@ -131,28 +117,6 @@ var secondary_engage_ratio: float = 0.9
 ## gun is how a brawler dies.
 var secondary_yield_threat: float = 0.6
 
-## Threat at which a push holds the FULL engagement range, and the fraction of
-## it a push at zero threat closes to.
-##
-## The engagement range is a ceiling, not a station. A push that always stopped
-## on it fought every engagement at the same distance whether it was winning or
-## losing, and the only thing that ever moved the ship back out was the ladder
-## above swapping the skill for a kite - one step, at one threshold. Scaling the
-## standoff with threat instead makes the range itself the negotiation: with
-## nothing shooting, the bot keeps coming; as closing raises the threat it is
-## closing into, the standoff opens back out and the approach stalls of its own
-## accord. The ship settles where threat sits at push_equalize_threat, and the
-## push/kite pair swings around that point rather than around a fixed circle.
-##
-## Set to the threat where this bot stops pushing at all, so the standoff has
-## reached the full engagement range exactly as the ladder takes the push away.
-## 0 disables the scaling and the push stops on the flat engagement range.
-var push_equalize_threat: float = 0.5
-
-## Floor on the above, as a fraction of the engagement range, so an unopposed
-## push closes hard without driving onto the enemy's hull.
-var push_equalize_floor: float = 0.5
-
 # ---------------------------------------------------------------------------
 # Reverse-alignment band — how close a threat must be before the bot will back
 # out of a turn rather than swing its broadside through it.
@@ -167,27 +131,14 @@ var ra_hurt_hp_ratio: float = 0.5
 # Post-processing
 # ---------------------------------------------------------------------------
 
-## Apply the broadside post-process at all, and the skills it is skipped for.
-var use_broadside: bool = true
-var broadside_exclude: Array[StringName] = [&"Hunt", &"SailForward"]
-var broadside_params: Dictionary = {}
+var stance_exclude: Array[StringName] = [&"SailForward"]
 
-## Evasion post-process.  Evade and broadside contend for heading, arbitrated by
-## the salvo clock: broadside owns the reload gap, evade owns the rest.  This
-## threshold is the one case where threat overrides that -- above it the ship
-## stays evasive even in the reload gap, because the window it would be trading
-## the angle for is not worth what is pointed at it.
-var evade_override_threat: float = 0.75
-var evade_exclude: Array[StringName] = [&"SailForward"]
-var evade_params: Dictionary = {}
-
-var spread_exclude: Array[StringName] = [&"FindCover", &"Push", &"Kite"]
+var spread_exclude: Array[StringName] = [&"Engage", &"Disengage", &"Fight"]
 var spread_distance: float = 1000.0
 var spread_multiplier: float = 1.0
 
 ## Skills that get their own spread tuning instead of the defaults above.
 var spread_overrides: Dictionary = {}
-
 
 # ---------------------------------------------------------------------------
 # THE TABLE
@@ -195,57 +146,38 @@ var spread_overrides: Dictionary = {}
 
 static func for_battleship() -> BotDoctrine:
 	var d := BotDoctrine.new()
-	d.idle_chain = [&"Flank"]
 	d.dark_chain = [&"Chase"]
 	d.dark_takes_cover = true
 	d.push_threat = 0.5
 	d.force_below = 0.25
 	d.force_above = 0.75
-	d.flank_max_threat = 0.4
-	d.camp_max_threat = 0.6
-	d.cover_max_threat = 0.7
-	d.cover_min_threat_dist = 10000.0
-	d.gun_engage_ratio = 0.60
+	# A battleship stations on what it can shoot and how many can shoot back;
+	# being seen costs it nothing it was not already paying.
 	# The close arm pushes below push_threat and kites above it, so that is where
 	# the standoff has to have finished opening back out.
-	d.push_equalize_threat = d.push_threat
 	d.ra_bb_shooter_hurt = 13000.0
-	d.use_broadside = true
-	d.broadside_exclude = [&"Hunt", &"SailForward"]
-	d.broadside_params = {"oscillation_bias": 0.5}
-	d.spread_exclude = [&"FindCover", &"Push", &"Kite", &"Camp"]
-	# A battleship's evasion IS its angling, so it is never worth suppressing:
-	# the presentation weave costs it nothing it was going to use anyway.
-	d.evade_override_threat = 0.6
+	d.spread_exclude = [&"Engage", &"Disengage", &"Camp", &"Fight"]
 	d.post_process_idle_arms = true
 	return d
 
-
 static func for_cruiser() -> BotDoctrine:
 	var d := BotDoctrine.new()
-	d.idle_chain = [&"FindCover", &"Flank", &"Hunt", &"SailForward"]
 	d.dark_chain = [&"Chase", &"Hunt", &"SailForward"]
 	d.dark_takes_cover = true
 	d.push_threat = 0.5
-	d.gun_engage_ratio = 0.70
-	d.push_equalize_threat = d.push_threat
 	d.ra_bb_shooter_hurt = 11000.0
-	# The CA's broadside post-process is deliberately off: its engaged arm sets
-	# heading_weight itself and a second opinion on heading fights it.  Evade is
-	# not in the same position -- with broadside off there is nothing for it to
-	# contend with, and a cruiser under fire has the rudder to make weaving pay.
-	d.use_broadside = false
-	d.spread_exclude = [&"FindCover", &"Push", &"Kite"]
+	d.spread_exclude = [&"Engage", &"Disengage", &"Fight"]
 	d.low_threat_arm_first = true
 	# CA forces the post-processors off for its whole high-threat close arm,
 	# rather than only at the extremes the way BB does.
 	d.force_below = -1.0
 	d.force_above = 0.5
-	d.cover_abandon_threat = 0.85
 	# The idle and dark arms returned before the post-processors ran.
 	d.post_process_idle_arms = false
+	# A cruiser's position is covered or it is not held: nobody can shoot it,
+	# or nobody can see it. The 1.0 cap on top keeps a battleship out of even
+	# the unseen case until the 1-v-x rule reads threat and hull points.
 	return d
-
 
 static func for_destroyer() -> BotDoctrine:
 	var d := BotDoctrine.new()
@@ -259,24 +191,8 @@ static func for_destroyer() -> BotDoctrine:
 	# vision for the team), so it goes straight to the engaged ladder.
 	d.dark_chain = []
 	d.close_arm_range_gated = false
-	d.close_arm_uses_cover = false
-	d.close_arm_reverse_align = false
 	d.push_threat = 0.5
-	# A destroyer that is shooting rather than launching is already committed,
-	# so it fights near the edge of its guns instead of holding a standoff.
-	d.gun_engage_ratio = 0.85
-	# No range negotiation for a torpedo boat: its engagement range is the
-	# closest standoff that keeps it dark (DDBehavior.engagement_range), and
-	# water given up for a quiet approach is not water low threat should be
-	# spending. Inside it the boat is seen, which is the one thing the whole
-	# approach was buying.
-	d.push_equalize_threat = 0.0
-	d.use_broadside = true
-	d.broadside_exclude = [&"Retreat", &"Spot"]
-	d.spread_exclude = [&"FindCover", &"Push", &"Kite", &"Retreat"]
-	d.spread_overrides = {
-		&"Spot": {"spread_distance": 5000.0, "spread_multiplier": 1.0},
-	}
+	d.spread_exclude = [&"Engage", &"Disengage", &"Retreat", &"Fight"]
 	# The DD never marks an intent forced, so nothing is ever skipped for it.
 	d.force_below = -1.0
 	d.force_above = INF
@@ -287,8 +203,8 @@ static func for_destroyer() -> BotDoctrine:
 	d.chase_when_unshootable = false
 	d.trades_on_concealment = true
 	d.stealth_threat = 0.5
+	# A torpedo boat pushes to its launch band in the dark.
 	return d
-
 
 ## The open-water gunboat destroyer, for a hull with no undetected launch band -
 ## tubes that do not reach meaningfully past its own detection radius, or no
@@ -311,13 +227,5 @@ static func for_gunboat_destroyer() -> BotDoctrine:
 	# range, the close arm should be reached only when something has genuinely
 	# closed.
 	d.close_arm_range_gated = true
-	d.close_arm_uses_cover = true
-	# The engaged arm swings between push and kite on these two (see
-	# DDBehavior._open_water_kiting). push_threat comes from for_destroyer() and
-	# is the turn-back-in edge; this is the break-off edge.
-	d.kite_threat = 0.6
-	# The push leg gets the range back gradually rather than all at once: this
-	# boat's push and kite are the two halves of one swing, so the standoff it
-	# is pushing to should be full only where the next kite leg breaks off.
-	d.push_equalize_threat = d.kite_threat
+	# The gunboat fights lit; it still takes no more than a 1v1 on a station.
 	return d
