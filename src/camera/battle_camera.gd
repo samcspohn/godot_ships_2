@@ -11,9 +11,9 @@ var player_controller: PlayerController
 @export var projectile_speed: float = 800.0 # Realistic speed for naval artillery (m/s)
 @export var projectile_drag_coefficient: float = 0.0 # 380mm shell drag
 @export var aim_assist_enabled: bool = true
-@export var aim_assist_min_height: float = 15.0
-@export var aim_assist_height_margin: float = 5.0
-@export var aim_assist_blend_mult: float = 2.5
+@export var aim_assist_min_height: float = 6.0
+@export var aim_assist_max_height: float = 12.0
+@export var aim_assist_blend_mult: float = 1.8
 @export var aim_assist_stationary_speed: float = 2.0
 
 # Camera mode
@@ -766,7 +766,7 @@ func _aim_assist_locked_target(
 		return water_hit as Vector3 if water_hit != null else ray_origin + ray_dir * ray_length
 
 	var plane_hit := ray_origin + ray_dir * s_plane
-	var full_height := maxf(locked_target.get_aabb().end.y, aim_assist_min_height) + aim_assist_height_margin
+	var full_height := clampf(locked_target.get_aabb().end.y, aim_assist_min_height, aim_assist_max_height)
 	if plane_hit.y <= full_height:
 		return plane_hit
 
