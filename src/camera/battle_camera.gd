@@ -10,9 +10,11 @@ var player_controller: PlayerController
 #@export var hp_manager: HPManager  # Add reference to hit points
 @export var projectile_speed: float = 800.0 # Realistic speed for naval artillery (m/s)
 @export var projectile_drag_coefficient: float = 0.0 # 380mm shell drag
-# Lock-on aim assist: the elevation-preserving billboard plane is engaged
-# when the aim ray is within (target_angular_radius * this_factor) of the
-# target's bounding sphere. Outside that window, water-plane aim is used.
+@export var aim_assist_enabled: bool = true
+@export var aim_assist_min_height: float = 15.0
+@export var aim_assist_height_margin: float = 5.0
+@export var aim_assist_blend_mult: float = 2.5
+@export var aim_assist_stationary_speed: float = 2.0
 
 # Camera mode
 enum CameraMode {THIRD_PERSON, SNIPER, FREE_LOOK}
@@ -636,20 +638,19 @@ func _calculate_target_info():
 	var space_state = get_world_3d().direct_space_state
 
 	if target_lock_enabled and locked_target and is_instance_valid(locked_target):
-		var ray_params = PhysicsRayQueryParameters3D.new()
-		ray_params.from = ray_origin
-		ray_params.to = ray_origin + aim_direction * ray_length
-		ray_params.collision_mask = (1 << 1) | (1 << 2) # armor | ships
-		ray_params.exclude = ray_exclude
-		ray_params.collide_with_areas = true
-		ray_params.collide_with_bodies = true
-
-		var result = space_state.intersect_ray(ray_params)
-		var hit_target = result and (result.collider == locked_target or (result.collider is ArmorPart and result.collider.ship == locked_target))
-		if hit_target:
-			aim_position = result.position
-		else:
+		var weapon_ctrl = player_controller.current_weapon_controller
+		var gunnery_view := aim != aerial_view and aim != aviation_view
+		var gunnery_weapon := not (weapon_ctrl is TorpedoController) and not (weapon_ctrl is AviationController)
+		if aim_assist_enabled and gunnery_view and gunnery_weapon:
+			aim_position = _aim_assist_locked_target(ray_origin, aim_direction, ray_length, weapon_ctrl, space_state)
+		elif not gunnery_view or not gunnery_weapon:
 			aim_position = _ray_water_or_far(ray_origin, aim_direction, ray_length)
+		else:
+			var ship_hit: Variant = _ray_locked_target(ray_origin, aim_direction, ray_length, space_state)
+			if ship_hit != null:
+				aim_position = ship_hit as Vector3
+			else:
+				aim_position = _ray_water_or_far(ray_origin, aim_direction, ray_length)
 	else:
 		# Unlocked: existing physics raycast against land/armor/water.
 		var ray_params = PhysicsRayQueryParameters3D.new()
@@ -694,19 +695,86 @@ func _ray_water_or_far(ray_origin: Vector3, ray_dir: Vector3, ray_length: float)
 		return p as Vector3
 	return ray_origin + ray_dir * ray_length
 
-func _shell_plane_aim(ray_origin: Vector3, ray_dir: Vector3, target: Ship, shell: ShellParams, ship_pos: Vector3) -> Variant:
-	var plane_center := target.get_aabb().get_center()
-	var launch = ProjectilePhysicsWithDragV2.calculate_launch_vector(ship_pos, plane_center, shell)
-	if not launch[0]:
-		return null
-	var normal: Vector3 = ProjectilePhysicsWithDragV2.calculate_velocity_at_time(launch[0], launch[1], shell).normalized()
-	var denom := ray_dir.dot(normal)
-	if absf(denom) < 0.0001:
-		return null
-	var s := (plane_center - ray_origin).dot(normal) / denom
-	if s <= 0.0:
-		return null
-	return ray_origin + ray_dir * s
+func _ray_locked_target(ray_origin: Vector3, ray_dir: Vector3, ray_length: float, space_state: PhysicsDirectSpaceState3D) -> Variant:
+	var ray_params := PhysicsRayQueryParameters3D.new()
+	ray_params.from = ray_origin
+	ray_params.to = ray_origin + ray_dir * ray_length
+	ray_params.collision_mask = (1 << 1) | (1 << 2)
+	ray_params.exclude = ray_exclude
+	ray_params.collide_with_areas = true
+	ray_params.collide_with_bodies = true
+	var result := space_state.intersect_ray(ray_params)
+	if result and (result.collider == locked_target or (result.collider is ArmorPart and result.collider.ship == locked_target)):
+		return result.position
+	return null
+
+
+func _compute_lead_position(target: Ship, shell: ShellParams, gun_pos: Vector3) -> Vector3:
+	var target_pos := Vector3(target.global_position.x, 0.0, target.global_position.z)
+	var target_vel := Vector3(target.linear_velocity.x, 0.0, target.linear_velocity.z)
+	if target_vel.length_squared() < 0.0001:
+		return target_pos
+
+	var mult: float = ProjectileManager.get_shell_time_multiplier()
+	var lead_result: Array = ProjectilePhysicsWithDragV2.calculate_leading_launch_vector(
+		gun_pos,
+		target_pos,
+		target_vel / mult,
+		shell
+	)
+	if lead_result[0] != null:
+		var predicted := lead_result[2] as Vector3
+		return Vector3(predicted.x, 0.0, predicted.z)
+	return target_pos
+
+
+func _aim_assist_locked_target(
+	ray_origin: Vector3,
+	ray_dir: Vector3,
+	ray_length: float,
+	weapon_ctrl,
+	space_state: PhysicsDirectSpaceState3D
+) -> Vector3:
+	var water_hit: Variant = _ray_water_plane(ray_origin, ray_dir)
+	var s_water: float = ((water_hit as Vector3) - ray_origin).length() if water_hit != null else INF
+
+	var target_horiz_speed := Vector2(locked_target.linear_velocity.x, locked_target.linear_velocity.z).length()
+	if target_horiz_speed < aim_assist_stationary_speed:
+		var ship_hit: Variant = _ray_locked_target(ray_origin, ray_dir, ray_length, space_state)
+		if ship_hit != null:
+			var ship_pos_hit := ship_hit as Vector3
+			if (ship_pos_hit - ray_origin).length() < s_water:
+				return ship_pos_hit
+
+	var gun_pos: Vector3 = _ship.global_position
+	gun_pos.y += _ship.movement_controller.ship_draft * 0.5
+	var shell := weapon_ctrl.get_shell_params() as ShellParams
+	var lead_pos := _compute_lead_position(locked_target, shell, gun_pos)
+
+	var to_lead := Vector3(lead_pos.x - gun_pos.x, 0.0, lead_pos.z - gun_pos.z)
+	var to_lead_len := to_lead.length()
+	if to_lead_len < 1.0:
+		return water_hit as Vector3 if water_hit != null else ray_origin + ray_dir * ray_length
+
+	var plane_normal := to_lead / to_lead_len
+	var denom := ray_dir.dot(plane_normal)
+	if denom <= 0.25:
+		return water_hit as Vector3 if water_hit != null else ray_origin + ray_dir * ray_length
+
+	var s_plane := (lead_pos - ray_origin).dot(plane_normal) / denom
+	if s_plane <= 0.0 or s_water <= s_plane:
+		return water_hit as Vector3 if water_hit != null else ray_origin + ray_dir * ray_length
+
+	var plane_hit := ray_origin + ray_dir * s_plane
+	var full_height := maxf(locked_target.get_aabb().end.y, aim_assist_min_height) + aim_assist_height_margin
+	if plane_hit.y <= full_height:
+		return plane_hit
+
+	var blend_top := full_height * aim_assist_blend_mult
+	var t := smoothstep(full_height, blend_top, plane_hit.y)
+	var max_aim_dist := maxf(weapon_ctrl.get_max_range() * 1.2, s_plane)
+	var s_fallback := minf(s_water, max_aim_dist) if water_hit != null else max_aim_dist
+	return ray_origin + ray_dir * lerpf(s_plane, s_fallback, t)
 
 func is_position_visible_on_screen(world_position):
 	var camera = get_viewport().get_camera_3d()
