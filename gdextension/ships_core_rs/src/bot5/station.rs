@@ -100,8 +100,10 @@ impl Curve {
         let mut hit = vec![0.0; nr * na];
         let mut rv = vec![[0.0f32; 5]; nr * na * ROLES];
         // At a bucket's own node `best` blends that bucket alone: its best role's unsaturated value per shot.
+        let mut has_row = vec![false; nr];
         for (key, slots) in t.built_slots() {
             if key < v.len() {
+                has_row[key / na.max(1)] = true;
                 let best = slots.iter().filter(|s| s.point != u32::MAX).max_by(|a, b| a.v[0].total_cmp(&b.v[0]));
                 v[key] = best.map_or(0.0, |s| s.v[0].max(0.0));
                 hit[key] = best.filter(|s| s.landed > 1e-3).map_or(0.0, |s| s.v[0].max(0.0) / s.landed);
@@ -109,6 +111,21 @@ impl Curve {
                     rv[key * ROLES + r] = if s.point == u32::MAX { [f32::NEG_INFINITY, 0.0, 0.0, 0.0, 0.0] } else {
                         [s.v[0].max(0.0), s.draw(0), s.draw(1), s.draw(2), s.draw(3)]
                     };
+                }
+            }
+        }
+        if has_row.iter().any(|&b| b) && has_row.iter().any(|&b| !b) {
+            for ri in 0..nr {
+                if has_row[ri] {
+                    continue;
+                }
+                let Some(src) = (0..nr).filter(|&j| has_row[j]).min_by(|&a, &b| (t.ranges[a] - t.ranges[ri]).abs().total_cmp(&(t.ranges[b] - t.ranges[ri]).abs())) else { break };
+                for ai in 0..na {
+                    v[ri * na + ai] = v[src * na + ai];
+                    hit[ri * na + ai] = hit[src * na + ai];
+                    for r in 0..ROLES {
+                        rv[(ri * na + ai) * ROLES + r] = rv[(src * na + ai) * ROLES + r];
+                    }
                 }
             }
         }
@@ -422,6 +439,22 @@ pub fn harm_at(threats: &[Threat], seen: bool, k: usize, p: Vector2) -> f32 {
     harm_by(threats, seen, k, p, None)
 }
 
+fn threat_h(t: &Threat, d: f32) -> (f32, f32) {
+    let dps = t.fire.mean_at(d) * t.weight;
+    if dps <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let h = if let Some(v) = t.focus {
+        if t.fire.mean_at(d) > v { dps } else { t.aggro * dps }
+    } else if d < t.front {
+        let spared = if t.front.is_finite() { t.fire.mean_at(t.front) * t.weight * t.front_hp } else { 0.0 };
+        (dps - spared).max(0.0)
+    } else {
+        t.aggro * dps
+    };
+    (dps, h)
+}
+
 /// harm_at sailing `heading`: each shooter's fire at the angle we show it, not averaged over every angle.
 pub fn harm_by(threats: &[Threat], seen: bool, k: usize, p: Vector2, heading: Option<f32>) -> f32 {
     if !seen {
@@ -434,19 +467,11 @@ pub fn harm_by(threats: &[Threat], seen: bool, k: usize, p: Vector2, heading: Op
         if d > t.range || !t.row.is_none_or(|r| r[k / 64].load(Relaxed) >> (k % 64) & 1 != 0) {
             continue;
         }
-        let dps = t.fire.mean_at(d) * t.weight;
+        let (dps, h) = threat_h(t, d);
         if dps <= 0.0 {
             continue;
         }
         let shown = heading.map_or(1.0, |h| t.fire.at(d, wrap((t.at.x - p.x).atan2(t.at.y - p.y) - h).abs().to_degrees()) * t.weight / dps);
-        let h = if let Some(v) = t.focus {
-            if t.fire.mean_at(d) > v { dps } else { t.aggro * dps }
-        } else if d < t.front {
-            let spared = if t.front.is_finite() { t.fire.mean_at(t.front) * t.weight * t.front_hp } else { 0.0 };
-            (dps - spared).max(0.0)
-        } else {
-            t.aggro * dps
-        };
         harm += shown * h;
         shooters += h / dps;
         if h > 0.0 {
@@ -507,6 +532,7 @@ pub struct Foe<'a> {
     pub band: (f32, f32),
     /// The spotter's spot target: every station must be in its band with line of sight to it.
     pub must: bool,
+    pub chase: bool,
     /// Now, and FORECAST_S ahead.
     pub at: [Pos; 2],
 }
@@ -751,11 +777,23 @@ impl Scan<'_> {
         if sep.is_finite() { 1.0 + SPREAD_W * (sep / SPREAD_FULL).min(1.0) } else { 1.0 }
     }
 
-    /// Inside some enemy's ring where its shells land.
-    fn ringed(&self, p: Vector2) -> bool {
+    /// Inside some enemy's ring where its shells land; when `only` is set, only that enemy's ring applies.
+    fn ringed_for(&self, p: Vector2, only: Option<i64>) -> bool {
         let k = self.vis.cell_of(p);
-        self.threats.iter().flatten().any(|t| t.ring > 0.0 && t.at.distance_to(p) < t.ring
+        self.threats.iter().flatten().any(|t| only.is_none_or(|id| t.fire.ship.id == id)
+            && t.ring > 0.0 && t.at.distance_to(p) < t.ring
             && k.is_none_or(|k| t.row.is_none_or(|r| r[k / 64].load(Relaxed) >> (k % 64) & 1 != 0)))
+    }
+
+    fn chase_cell(&self, p: Vector2, target: Option<i64>) -> Option<i64> {
+        self.foes.iter().find(|f| f.chase && (target.is_none() || f.primary) && {
+            let d = p.distance_to(f.at[0].at);
+            d >= f.band.0 && d <= f.band.1
+        }).map(|f| f.fire.ship.id)
+    }
+
+    fn ringed(&self, p: Vector2, target: Option<i64>) -> bool {
+        self.ringed_for(p, self.chase_cell(p, target))
     }
 
     /// The transit multiplier of the disengage cone cell p lies in; None outside every cone.
@@ -793,7 +831,7 @@ impl Scan<'_> {
         let lo = req.lo.min(hi);
         let mut pts: Vec<Vector2> = [lo, 0.5 * (lo + hi), hi].iter().filter(|&&r| r > 0.0).flat_map(|&r| {
             (0..RING_BEARINGS).map(move |i| req.aim.unwrap_or(req.anchor) + Vector2::from_angle(i as f32 * std::f32::consts::TAU / RING_BEARINGS as f32) * r)
-        }).filter(|&p| self.in_column(p) && self.vis.cell_of(p).is_some_and(|k| self.vis.sdf_c[k] >= self.clearance) && !self.ringed(p)
+        }).filter(|&p| self.in_column(p) && self.vis.cell_of(p).is_some_and(|k| self.vis.sdf_c[k] >= self.clearance) && !self.ringed(p, req.target)
             && p.distance_to(self.entry()) <= self.window() && !self.past_front(p) && self.taken.iter().all(|q| q.distance_to(p) >= MATE_SEP_M)
             && self.cone_ratio(req, p).is_some() && self.spots_must(p)).collect();
         pts.sort_unstable_by(|a, b| a.distance_to(self.my).total_cmp(&b.distance_to(self.my)));
@@ -811,7 +849,10 @@ impl Scan<'_> {
 
     pub(super) fn past_front(&self, p: Vector2) -> bool {
         let Some((o, f)) = self.front else { return false };
-        let depth = self.threats[0].iter().filter(|t| t.at.distance_to(p) <= t.range).map(|t| (t.at - o).dot(f)).fold(f32::INFINITY, f32::min);
+        let my_d = (self.my - o).dot(f);
+        let depth = self.threats[0].iter()
+            .filter(|t| t.at.distance_to(p) <= t.range && (t.at - o).dot(f) > my_d)
+            .map(|t| (t.at - o).dot(f)).fold(f32::INFINITY, f32::min);
         (p - o).dot(f) > depth
     }
 
@@ -927,8 +968,12 @@ impl Scan<'_> {
         if !has(&self.seen[m][dark as usize], k) {
             return 0.0;
         }
-        let mut b: Vec<f32> = self.threats[m].iter().filter(|t| self.reaches(t, k, p)).map(|t| (t.at.x - p.x).atan2(t.at.y - p.y)).collect();
-        arc_of(&mut b)
+        let b: Vec<(f32, f32)> = self.threats[m].iter().filter(|t| self.reaches(t, k, p))
+            .map(|t| ((t.at.x - p.x).atan2(t.at.y - p.y), threat_h(t, t.at.distance_to(p)).1))
+            .filter(|x| x.1 > 0.0).collect();
+        let top = b.iter().map(|x| x.1).fold(0.0f32, f32::max);
+        let mut arc: Vec<f32> = b.iter().filter(|x| x.1 >= top * CROSSFIRE_MIN_SHARE).map(|x| x.0).collect();
+        arc_of(&mut arc)
     }
 
     /// Share of the water within DEF_R that no enemy sees, or no enemy's shells reach.
@@ -963,7 +1008,7 @@ impl Scan<'_> {
         placed && self.vis.sdf_c[k] >= self.clearance && self.cone_ratio(req, p).is_some() && self.in_column(p)
             && !req.avoid.is_some_and(|q| q.distance_to(p) < MOVE_ON_M)
             && (self.foes.is_empty() || p.distance_to(self.entry()) <= self.window())
-            && !(fighting && (self.ringed(p) || self.past_front(p)))
+            && !(fighting && (self.ringed(p, req.target) || self.past_front(p)))
             && (req.escape || self.taken.iter().all(|q| q.distance_to(p) >= MATE_SEP_M))
     }
 
@@ -1021,7 +1066,7 @@ impl Scan<'_> {
         let d = p.distance_to(f.at[0].at);
         d >= f.band.0 && d <= f.band.1 && d <= self.reach && f.at[0].col.as_ref().is_none_or(|c| has(c, k))
             && (!self.needs_los || self.vis.visible_idx(k, f.at[0].cell)) && self.vis.sdf_c[k] >= self.clearance
-            && self.in_column(p) && !self.ringed(p)
+            && self.in_column(p) && !self.ringed_for(p, f.chase.then_some(f.fire.ship.id))
     }
 
     /// Water-route metres from us, INF past WINDOW_M.
@@ -1150,7 +1195,7 @@ impl Scan<'_> {
             ("gate_none_fire_cone", &|_, p| in_cone(p, &req.fire_cones, FIRE_CONE_HALF)),
             ("gate_none_cone", &|_, p| in_cone(p, &req.cones.iter().map(|c| c.0).collect::<Vec<_>>(), CONE_HALF)),
             ("gate_none_window", &|_, p| p.distance_to(self.entry()) <= self.window()),
-            ("gate_none_ring", &|_, p| !self.ringed(p)),
+            ("gate_none_ring", &|_, p| !self.ringed(p, req.target)),
             ("gate_none_front", &|_, p| !self.past_front(p)),
             ("gate_none_mates", &|_, p| self.taken.iter().all(|q| q.distance_to(p) >= MATE_SEP_M)),
             ("gate_none_column", &|_, p| self.in_column(p)),
@@ -1222,13 +1267,14 @@ impl Scan<'_> {
         let here_x = v.cell_of(self.my).map_or(0.0, |k| harm_at(&self.threats[0], has(&self.seen[0][0], k), k, self.my)) * self.k_in / self.my_hp;
         let here = v.cell_of(self.my).and_then(|k| self.eval(k, req, 1, true)).map_or(-self.risk * here_x, |e| e.net);
         let lattice = || -> Vec<(usize, u8)> { self.feats.lattice.iter().map(|&k| (k as usize, 2u8)).filter(|&(k, _)| self.usable(k, req)).collect() };
-        let needs = [MIN_IN_RANGE.min(self.foes.len()), 1];
+        let open_chase = self.foes.iter().any(|f| f.chase && (req.target.is_none() || f.primary));
+        let needs = if open_chase { [1, 1] } else { [MIN_IN_RANGE.min(self.foes.len()), 1] };
         let mut cands = Vec::new();
         let cells = self.gather(req);
-        // Fewer targets in range only when no station has the full count.
+        // Fewer targets in range only when no station has the full count; open-water chases always include the lattice.
         for need in needs {
             cands = self.rank(req, &cells, here, need, &mut d);
-            if !cands.iter().any(|c| c.e.net >= 0.0) {
+            if open_chase || !cands.iter().any(|c| c.e.net >= 0.0) {
                 cands.extend(self.rank(req, &lattice(), here, need, &mut d));
             }
             if !cands.is_empty() {

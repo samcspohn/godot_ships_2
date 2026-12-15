@@ -85,13 +85,15 @@
   ],
   "res://assets/Ships/Vermont/Montana_t11.tscn": [
     4.06,
-    4.06
+    4.06,
+    2.0,
+    2.0
   ],
   "res://assets/Ships/Yamato/Yamato.tscn": [
     4.6,
     4.6,
-    2.0,
-    2.0,
+    2.25,
+    2.25,
     1.75
   ],
   "res://assets/turrets/Shells/IJN_127mm_type89_HE.tres": [

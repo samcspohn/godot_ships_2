@@ -163,6 +163,7 @@ func _physics_process(delta: float) -> void:
 	ph[0] = tp - t0
 	var now: float = SimClock.now()
 	_push_ships(now)
+	_push_contacts()
 	ph[1] = Time.get_ticks_usec() - tp
 	tp = Time.get_ticks_usec()
 	if _pairs_done.size() < _ships.size() and now >= _pair_t:
@@ -539,6 +540,28 @@ func _push_ships(now: float) -> void:
 	world.set_aims(_ids, _aims)
 
 
+func _push_contacts() -> void:
+	for t: TeamState in server.teams:
+		var ids := PackedInt64Array()
+		var data := PackedFloat64Array()
+		for s: Ship in t.contacts:
+			if not is_instance_valid(s) or not s.is_alive():
+				continue
+			var c: TeamState.Contact = t.contacts[s]
+			ids.append(s.get_instance_id())
+			data.append_array([c.pos.x, c.pos.y, c.pos.z, c.vel.x, c.vel.z, c.rot, c.time,
+				1.0 if c.source == GameServer.LKP_SOURCE_OBSERVED else 0.0, 1.0 if _sensor_held(t, s) else 0.0])
+		world.set_contacts(t.id, ids, data)
+
+
+static func _sensor_held(t: TeamState, s: Ship) -> bool:
+	for fixes in [t.hydro, t.radar, t.air]:
+		var f: TeamState.SensorFix = fixes.get(s)
+		if f != null and f.in_range:
+			return true
+	return false
+
+
 ## Point-table keys and loading (PointTables), the v4 solver never involved.
 func _push_pairs(now: float) -> void:
 	var budget := PAIR_SLOTS_PER_FRAME
@@ -671,6 +694,8 @@ func _push_inputs(slot: int) -> void:
 	if si >= 0:
 		spot_ready = s.aviation_controller.can_launch(si)
 		spot_up = s.aviation_controller.squadrons[si].active
+	var cp: ConcealmentParams = s.concealment.params.p() as ConcealmentParams if s.concealment != null and s.concealment.params != null else null
+	var active_spot := maxf(0.0, maxf(cp.spotting_range_override, cp.radar_spotting_range_override)) if cp != null else 0.0
 	world.set_bot_inputs(slot, PackedFloat32Array([ready, live, lag,
 		hp.healable_damage / maxf(hp.max_hp, 1.0), heal,
 		s.fire_manager.get_active_fires() if s.fire_manager else 0,
@@ -678,7 +703,7 @@ func _push_inputs(slot: int) -> void:
 		1.0 if repair_ready else 0.0, 1.0 if dc_ready else 0.0,
 		mv.rudder_input, mv.engine_power, 1.0 if mv.is_grounded else 0.0,
 		torp_ready, torp_live, lc.x, lc.z, 1.0 if spot_ready else 0.0, 1.0 if spot_up else 0.0]) + sensors
-		+ PackedFloat32Array([1.0 if s.det_hydro or s.det_radar else 0.0]) + smoke + PackedFloat32Array([ac.next_index()]))
+		+ PackedFloat32Array([1.0 if s.det_hydro or s.det_radar else 0.0]) + smoke + PackedFloat32Array([ac.next_index(), active_spot]))
 
 
 func _apply(cmd: PackedFloat64Array, now: float) -> void:

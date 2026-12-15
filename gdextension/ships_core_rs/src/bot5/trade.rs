@@ -77,11 +77,11 @@ pub struct Side<'a> {
     pub hp: f32,
 }
 
-/// v4 _desired_by_trade. `us` fires on `them` and they on us; `hp_frac` our HP share; `budget_s` time to kill in.
-pub fn desired(us: &Side, them: &Side, hp_frac: f32, aggression: f32, budget_s: f32) -> Trade {
+/// v4 _desired_by_trade. `sight`: max range to keep `them` lit alone; caps winning trades when we also win inside it.
+pub fn desired(us: &Side, them: &Side, hp_frac: f32, aggression: f32, budget_s: f32, sight: Option<f32>) -> Trade {
     let (me, en) = (us.ship, them.ship);
     let rate = |s: &Side, t: &Side, r: f32| {
-        s.fire.map_or(0.0, |f| guns_at(f, r, t.ship.guns_bear) * s.k / t.hp / 60.0) + torp_rate(s.ship, t.ship, r, t.hp)
+        (s.fire.map_or(0.0, |f| guns_at(f, r, t.ship.guns_bear) / t.hp / 60.0) + torp_rate(s.ship, t.ship, r, t.hp)) * s.k
     };
     let both = reach(me).min(reach(en));
     let n = if both >= POINT_BLANK_M { ((both - POINT_BLANK_M) / STEP_M) as usize + 1 } else { 0 };
@@ -124,6 +124,23 @@ pub fn desired(us: &Side, them: &Side, hp_frac: f32, aggression: f32, budget_s: 
         let pad = (BAND_MIN_M - (band.1 - band.0)).max(0.0);
         Trade { range: at, desire, band: (band.0, band.1 + pad) }
     };
+    if let Some(cap) = sight {
+        let n_in = rows.iter().take_while(|row| row.0 <= cap).count();
+        if let Some(&(s_r, _, s_best)) = rows[..n_in].iter().max_by(|a, b| a.2.total_cmp(&b.2)) {
+            if s_best > 1.0 {
+                let win = rows[..n_in].iter().filter(|(_, out, ratio)| *ratio >= s_best * (1.0 - WIN_TIE) && out * budget_s >= 1.0)
+                    .map(|r| r.0).fold(s_r, f32::max);
+                let at = (win + (win.max(edge.min(cap)) - win) * hurt).min(cap);
+                let k = (((at - POINT_BLANK_M) / STEP_M).round().max(0.0) as usize).min(n_in - 1);
+                let floor = rows[k].2 * (1.0 - BAND_TIE);
+                let lo = (0..=k).rev().take_while(|&j| rows[j].2 >= floor).last().unwrap_or(k);
+                let hi = (k..n_in).take_while(|&j| rows[j].2 >= floor).last().unwrap_or(k);
+                let hi_m = rows[hi].0.max(at).min(cap);
+                let lo_m = rows[lo].0.min(at).min((hi_m - BAND_MIN_M).max(POINT_BLANK_M));
+                return Trade { range: at, desire: Desire::Win, band: (lo_m, hi_m) };
+            }
+        }
+    }
     if best > 1.0 {
         let win = rows.iter().filter(|(_, out, ratio)| *ratio >= best * (1.0 - WIN_TIE) && out * budget_s >= 1.0)
             .map(|r| r.0).fold(best_r, f32::max);
@@ -177,8 +194,32 @@ mod tests {
         let bb = ship(2, 20000.0, 15000.0);
         let us = Side { ship: &dd, fire: None, k: 1.0, hp: 1000.0 };
         let them = Side { ship: &bb, fire: None, k: 1.0, hp: 1000.0 };
-        let t = desired(&us, &them, 1.0, 0.0, 200.0);
+        let t = desired(&us, &them, 1.0, 0.0, 200.0, None);
         assert_eq!(t.desire, Desire::Win);
         assert!(t.range <= 8000.0, "{t:?}");
+    }
+
+    #[test]
+    fn sight_caps_winning_close_trade_not_losing() {
+        let mut sp1 = ship(1, 12240.0, 5000.0);
+        (sp1.max_speed, sp1.length, sp1.beam, sp1.turn_radius, sp1.sec_range, sp1.sec_dpm) = (50.0, 152.0, 15.0, 270.0, 4200.0, 30000.0);
+        let mut shima = ship(2, 9000.0, 3500.0);
+        (shima.torp_range, shima.torp_speed, shima.torp_damage, shima.torp_reload, shima.torp_tubes, shima.torp_detect, shima.torp_bear_s) =
+            (14000.0, 80.0, 20000.0, 135.0, 5.0, 1800.0, 8.0);
+        let f_us = Fire::new([None, None], &sp1, &shima);
+        let f_them = Fire::new([None, None], &shima, &sp1);
+        let us = Side { ship: &sp1, fire: Some(&f_us), k: 1.0, hp: 18830.0 };
+        let them = Side { ship: &shima, fire: Some(&f_them), k: 1.0, hp: 5878.0 };
+        let capped = desired(&us, &them, 0.75, 0.0, 200.0, Some(3000.0));
+        assert_eq!(capped.desire, Desire::Win);
+        assert!(capped.band.1 <= 3000.0 && capped.range <= 3000.0, "{capped:?}");
+
+        let mut bb = ship(3, 20000.0, 14000.0);
+        (bb.max_speed, bb.length, bb.beam, bb.turn_radius) = (30.0, 260.0, 38.0, 900.0);
+        let f_bb = Fire::new([None, None], &bb, &shima);
+        let us_bb = Side { ship: &bb, fire: Some(&f_bb), k: 1.0, hp: 90000.0 };
+        let uncapped = desired(&us_bb, &them, 1.0, 0.0, 200.0, Some(3000.0));
+        assert_ne!(uncapped.desire, Desire::Win);
+        assert!(uncapped.band.0 > 3000.0, "{uncapped:?}");
     }
 }

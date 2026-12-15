@@ -153,6 +153,8 @@ const SPOT_BUSY_W: f32 = 0.25;
 const SPOT_KEEP_SHARE: f32 = 0.3;
 /// Spotting short of the target's detection by this much.
 const SPOT_INSET_M: f32 = 500.0;
+const CHASE_INSET_M: f32 = 1200.0;
+const CHASE_STANCE_HYST_M: f32 = 300.0;
 const SPOT_BAND_OUT_M: f32 = 1500.0;
 /// A spotter's column grows this share of its width on each side: 20% wider, overlapping its neighbours.
 const SPOT_COLUMN_WIDEN: f32 = 0.1;
@@ -245,6 +247,8 @@ struct BotInputs {
     smoke_hold_s: f32,
     /// The shell the next main shot fires (WeaponController.next_index): a switch fires what is loaded first.
     loaded_ammo: Option<usize>,
+    /// Active hydro/radar spotting reach now; 0 when neither is running.
+    active_spot: f32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -293,6 +297,7 @@ struct Bot {
     /// Where the spot contract lights `spot_for` from.
     spot_at: Vector2,
     trade_band: Option<(f32, f32)>,
+    chase: Option<(i64, f32, f32)>,
     /// Last pass, per enemy: (ring, trade range), for metrics.
     ring_log: Vec<(i64, f32, f32)>,
     ease: Ease,
@@ -491,6 +496,8 @@ pub struct World {
     time_left: f32,
     /// Each ship's main-battery aim point.
     aim_points: HashMap<i64, Vector2>,
+    /// Per team: unspotted contacts from server TeamState (hydro/radar/air ghosts, LKPs, gunfire).
+    contacts_in: HashMap<i32, HashMap<i64, enemies::ContactIn>>,
 }
 
 /// `gun`'s fire on `ship`, posed as `ship` lies.
@@ -636,6 +643,7 @@ struct Hold {
     trade: trade::Trade,
     band: (f32, f32),
     ring: f32,
+    chase: bool,
 }
 
 /// Each enemy once, with its fire on `bot` priced at the service's weight and its gun-matrix row from its cell.
@@ -1111,6 +1119,7 @@ impl World {
             spot_for: None,
             spot_at: Vector2::INF,
             trade_band: None,
+            chase: None,
             ring_log: Vec::new(),
             ease: Ease::default(),
             range_held: -1.0,
@@ -1379,11 +1388,13 @@ impl World {
         let vis = self.vis.as_ref().map(|v| v.bind());
         let los = |a: Vector2, b: Vector2| vis.as_ref().is_none_or(|v| v.cell_of(a).zip(v.cell_of(b)).is_none_or(|(i, j)| v.visible_idx(i, j)));
         let bounds = map.as_ref().map(|m| (Vector2::new(m.min_x, m.min_z), Vector2::new(m.max_x, m.max_z)));
+        let empty_contacts: HashMap<i64, enemies::ContactIn> = HashMap::new();
         for (&team, h) in self.teams.iter_mut() {
             if h.enemies.searched.is_none() {
                 h.enemies.searched = bounds.map(|(lo, hi)| searched::Searched::new(lo, hi));
             }
-            if h.enemies.update(now, &self.snap, team, &water, &los) > 0 {
+            let contacts = self.contacts_in.get(&team).unwrap_or(&empty_contacts);
+            if h.enemies.update(now, &self.snap, contacts, team, &water, &los) > 0 {
                 h.event = true;
             }
             if let (Some(lay), Some(vis)) = (&self.layout, &vis) {
@@ -1679,7 +1690,7 @@ impl World {
         self.bots[i].aggression()
     }
 
-    fn holds(&self, i: usize, team: i32, me: &snapshot::ShipState) -> HashMap<i64, Hold> {
+    fn holds(&self, i: usize, team: i32, me: &snapshot::ShipState, spot: &HashMap<i64, SpotNeed>) -> HashMap<i64, Hold> {
         let bot = &self.bots[i];
         let aggression = self.aggression(i);
         let field = &self.teams[&team].field;
@@ -1702,11 +1713,16 @@ impl World {
             let us = trade::Side { ship: me, fire: ours.as_ref(), k: k_out, hp: my_hp };
             let them = trade::Side { ship: e, fire: theirs.iter().find(|t| t.fire.ship.id == id).map(|t| &t.fire), k: k_in,
                 hp: (e.hp_frac * e.hp_max).max(1.0) };
-            let t = trade::desired(&us, &them, me.hp_frac, aggression, budget);
+            let lit_by_other = spot.get(&id).is_some_and(|n| n.lit_by.iter().any(|&l| l != me.id));
+            let sight = (!lit_by_other && !me.torp_boat() && e.conceal > 0.0)
+                .then(|| (e.conceal.max(bot.inputs.active_spot) - CHASE_INSET_M).max(trade::POINT_BLANK_M))
+                .filter(|&cap| me.class == HullClass::Dd || trade::torp_salvo(e, me, cap) < 0.35 * my_hp);
+            let t = trade::desired(&us, &them, me.hp_frac, aggression, budget, sight);
+            let chase = sight.is_some_and(|cap| t.desire == trade::Desire::Win && t.band.1 <= cap + 1.0);
             let brawl = bot.brawler && crossfire <= BRAWL_CROSSFIRE;
             let (lo, hi) = if brawl { (0.0, trade::BRAWL_RANGE_M.min(t.range)) }
                 else if me.torp_boat() && sector_fix_on() { (t.band.0, t.band.1.max(me.gun_range.min(me.torp_range))) } else { t.band };
-            out.insert(id, Hold { trade: t, band: (lo, hi), ring: if brawl || !e.threatens() { 0.0 } else { (lo - RING_IN_M).max(0.0) } });
+            out.insert(id, Hold { trade: t, band: (lo, hi), ring: if brawl || !e.threatens() { 0.0 } else { (lo - RING_IN_M).max(0.0) }, chase });
         }
         out
     }
@@ -1724,21 +1740,23 @@ impl World {
         let (Some(vis), Some(feats), Some(own)) = (self.vis.as_ref().map(|v| v.bind()), &self.features, self.matrices.get(&me.id)) else { return (out, 0) };
         let needs_los = me.class == HullClass::Dd && !me.torp_boat();
         let (field, en) = (&self.teams[&team].field, &self.teams[&team].enemies);
-        let rings: Vec<(Vector2, f32, Option<&[std::sync::atomic::AtomicU64]>)> = field.sources.iter()
+        let rings: Vec<(i64, Vector2, f32, Option<&[std::sync::atomic::AtomicU64]>)> = field.sources.iter()
             .filter(|s| en.ship(s.id).is_some_and(|e| e.threatens()))
-            .filter_map(|s| Some((s.at, (holds.get(&s.id)?.ring - s.spread).max(0.0), self.matrices.get(&s.id).and_then(|m| m.row(s.cell)))))
-            .filter(|r| r.1 > 0.0).collect();
-        let ringed = |k: usize, p: Vector2| rings.iter().any(|&(at, r, row)| at.distance_to(p) < r
+            .filter_map(|s| Some((s.id, s.at, (holds.get(&s.id)?.ring - s.spread).max(0.0), self.matrices.get(&s.id).and_then(|m| m.row(s.cell)))))
+            .filter(|r| r.2 > 0.0).collect();
+        let ringed = |k: usize, p: Vector2, only: Option<i64>| rings.iter().any(|&(id, at, r, row)| only.is_none_or(|o| o == id)
+            && at.distance_to(p) < r
             && row.is_none_or(|w| w[k / 64].load(std::sync::atomic::Ordering::Relaxed) >> (k % 64) & 1 != 0));
         for s in field.sources.iter().filter(|s| !s.ahead) {
             let Some(h) = holds.get(&s.id) else { continue };
             let Some(col) = own.col(s.cell) else { unbuilt += 1; continue };
             let (lo, hi) = (h.band.0, h.band.1.min(me.gun_range));
+            let only = h.chase.then_some(s.id);
             if feats.lattice.iter().map(|&k| k as usize).any(|k| {
                 let p = vis.centres[k];
                 let d = p.distance_to(s.at);
                 d >= lo && d <= hi && field::has(&col, k) && (!needs_los || vis.visible_idx(k, s.cell)) && vis.sdf_c[k] >= clearance
-                    && c.contains(p) && !ringed(k, p)
+                    && c.contains(p) && !ringed(k, p, only)
             }) {
                 out.insert(s.id);
             }
@@ -1800,7 +1818,7 @@ impl World {
                 else if soft_sector_on() { (sector.map(|c| c.widened(SOFT_SECTOR_WIDEN)), sector) } else { (sector, None) };
             // Torpedo runs keep the sector.
             self.bots[i].column = if spread_on() { sector } else { column };
-            let holds = self.holds(i, team, me);
+            let holds = self.holds(i, team, me, &p.spot);
             let focus = self.focus_of(i, team, now);
             let (danger, _) = self.danger(i, team, &p.spot, &focus, now);
             let engage_r = smoothed_engagement_range(&mut self.bots[i], me, engagement_range(me, danger.threat), now);
@@ -1861,8 +1879,8 @@ impl World {
             let mut scan_tel: Vec<&'static str> = Vec::new();
             let my_hp = (me.hp_frac * me.hp_max).max(1.0);
             let k_in = *self.calib_in.get(&class_key(me.class)).unwrap_or(&1.0);
-            let rings: Vec<(Vector2, f32)> = threats_of(field, bot, en, curves, matrices, &mut Vec::new(), false).iter()
-                .filter(|t| t.fire.ship.threatens()).map(|t| (t.at, holds.get(&t.fire.ship.id).map_or(0.0, |h| (h.ring - t.spread).max(0.0)))).collect();
+            let rings: Vec<(i64, Vector2, f32)> = threats_of(field, bot, en, curves, matrices, &mut Vec::new(), false).iter()
+                .filter(|t| t.fire.ship.threatens()).map(|t| (t.fire.ship.id, t.at, holds.get(&t.fire.ship.id).map_or(0.0, |h| (h.ring - t.spread).max(0.0)))).collect();
             let mut refuted: Vec<Vector2> = Vec::new();
             let mut scan = |req: &station::Req| -> Option<station::Found> {
                 let ts = std::time::Instant::now();
@@ -1897,7 +1915,7 @@ impl World {
                         .map_or(0.0, |n| n.fire.iter().filter(|f| f.0 != me.id).map(|f| f.1).sum());
                     Some(station::Foe { hp: (fire.ship.hp_frac * fire.ship.hp_max).max(1.0), k_out: k_out_of(e) * list[now_i].weight,
                         primary: req.target == Some(id), spot, band: bands.get(&id).copied().unwrap_or((req.lo, req.hi)), must: false,
-                        at: [pos(now_i), pos(ahead_i)], fire })
+                        chase: holds.get(&id).is_some_and(|h| h.chase), at: [pos(now_i), pos(ahead_i)], fire })
                 }).collect();
                 let bloom = me.conceal.max(me.gun_range);
                 let seen = [false, true].map(|later| [bloom, me.conceal * snapshot::SPOT_SAFE].map(|r| field.seen_by(lay, vis, r, |s| later || !s.ahead)));
@@ -1994,13 +2012,18 @@ impl World {
             }
             bot.hp_at_pass = me.hp_frac;
             bot.assign = assign;
-            bot.rings = rings.iter().copied().filter(|r| r.1 > 0.0).collect();
+            let chase_target = assign.target.or_else(|| plan.and_then(|p| p.anchor_id));
+            bot.chase = chase_target.and_then(|id| holds.get(&id).filter(|h| h.chase).map(|h| (id, h.band.0, h.band.1)));
+            bot.rings = rings.iter().filter(|r| r.2 > 0.0).map(|&(_, at, r)| (at, r)).collect();
             let cb = &mut bot.cover_blocked;
             cb.retain(|b| now < b.1);
             cb.extend(refuted.iter().chain(&assign.cover.block).map(|&q| (q, now + COVER_BLOCK_TTL_S)));
             if let Some(st) = plan.map(|p| p.station) {
                 let short = |at: Vector2, r: f32| r.min(at.distance_to(st) - WALL_SHORT_M).max(0.0);
-                let mut walls: Vec<(Vector2, f32, f32)> = rings.iter().map(|&(at, r)| (at, short(at, r), 0.0)).filter(|w| w.1 > 0.0).collect();
+                let chase_id = bot.chase.map(|c| c.0);
+                let mut walls: Vec<(Vector2, f32, f32)> = rings.iter()
+                    .filter(|&&(id, _, _)| chase_id.is_none_or(|c| c == id))
+                    .map(|&(_, at, r)| (at, short(at, r), 0.0)).filter(|w| w.1 > 0.0).collect();
                 walls.extend(sight_walls.iter().map(|&(at, r, f)| (at, short(at, r), f)).filter(|w| w.1 > 0.0));
                 if walls.len() != bot.walls.len() || walls.iter().zip(&bot.walls).any(|(a, b)| a.0.distance_to(b.0) > WALL_MOVE_M || (a.1 - b.1).abs() > WALL_MOVE_M) {
                     bot.walls = walls;
@@ -2054,7 +2077,8 @@ impl World {
         for &i in &mates {
             let b = &self.bots[i];
             let Some(me) = self.snap.get(b.ship_id).filter(|s| s.class == HullClass::Dd) else { continue };
-            if b.plan.is_some_and(|p| p.posture == Posture::Disengage) {
+            let solo_lighting = spot.iter().any(|(&id, n)| b.spot_for != Some(id) && n.lit_by.len() == 1 && n.lit_by[0] == me.id);
+            if b.plan.is_some_and(|p| p.posture == Posture::Disengage) || b.chase.is_some() || (!me.torp_boat() && solo_lighting) {
                 continue;
             }
             let col = self.teams[&team].flanks.as_ref().filter(|_| columns_on(team)).and_then(|f| f.column(me.id))
@@ -2485,9 +2509,20 @@ impl World {
         };
         let vis = vis.bind();
         let my = me.p2();
+        if let Some((cid, lo, hi)) = b.chase {
+            if p.posture == Posture::Engage && !p.dark && b.kite.is_none() && b.danger.threat < hive::REENGAGE_THREAT
+                    && p.station.distance_to(my) >= p.hold_radius {
+                if let Some(t) = h.enemies.ship(cid) {
+                    let hold_hi = if b.stance.active { hi } else { (hi - CHASE_STANCE_HYST_M).max(lo) };
+                    if t.p2().distance_to(my) > hold_hi {
+                        return (Stance::default(), None, None, vec!["stance_chase"]);
+                    }
+                }
+            }
+        }
         let mut tel = Vec::new();
         let threats = threats_of(&h.field, b, &h.enemies, &self.curves, &self.matrices, &mut tel, false);
-        let tgt = b.assign.target.and_then(|id| h.enemies.live_ship(id))
+        let tgt = b.assign.target.and_then(|id| h.enemies.shootable(id, now, b.apt)).map(|(t, _)| t)
             .filter(|t| !p.dark && t.p2().distance_to(my) <= me.gun_range);
         let bloom = if tgt.is_some() { me.conceal.max(me.gun_range) } else { me.conceal };
         let mut rates = Rates::default();
@@ -2508,9 +2543,9 @@ impl World {
             shooters.extend(threats.iter().map(|t| self.shooter(b, &me, t, &vis, now)));
         }
         if let Some(t) = tgt {
-            if let Some(f) = fire_of(&self.curves, &me, t, b.gun.pairs.get(&t.id).map(|q| &q.keys)) {
+            if let Some(f) = fire_of(&self.curves, &me, &t, b.gun.pairs.get(&t.id).map(|q| &q.keys)) {
                 let k_out = *self.calib_out.get(&format!("{:?}>{:?}", me.class, t.class)).unwrap_or(&1.0);
-                let v = Target { ship: t, at: t.p2(), fire: f }.value_at(my) * k_out / (t.hp_frac * t.hp_max).max(1.0);
+                let v = Target { ship: &t, at: t.p2(), fire: f }.value_at(my) * k_out / (t.hp_frac * t.hp_max).max(1.0);
                 rates.add_target(stance::bearing(my, t.p2()), v, &b.mounts);
             }
         }
@@ -3442,11 +3477,12 @@ impl World {
         }
         b.blocked_s *= (-dt / BLOCKED_DECAY_S).exp();
         let Some(en) = self.teams.get(&me.team).map(|h| &h.enemies) else { return };
-        let shootable = |t: &ShipState| t.seen && me.pos.distance_to(t.pos) <= me.gun_range;
-        b.alt = b.alt.filter(|&(id, until)| now < until && en.live_ship(id).is_some_and(shootable));
-        let primary = b.assign.target.and_then(|id| en.live_ship(id)).copied();
+        let apt = b.apt;
+        let in_range = |t: &ShipState| me.pos.distance_to(t.pos) <= me.gun_range;
+        b.alt = b.alt.filter(|&(id, until)| now < until && en.shootable(id, now, apt).is_some_and(|(t, _)| in_range(&t)));
+        let primary = b.assign.target.and_then(|id| en.shootable(id, now, apt)).map(|(t, _)| t);
         if let Some((id, _)) = b.alt {
-            let t = *en.live_ship(id).unwrap();
+            let (t, _) = en.shootable(id, now, apt).unwrap();
             let gate = self.fire_on(i, t, now, dt, time_mult);
             if gate == "arc_blocked" || gate == "out_of_range" {
                 self.bots[i].alt = None;
@@ -3482,8 +3518,10 @@ impl World {
         let Some(g) = &b.shot_gun else { return };
         let my = me.p2();
         let en = &self.teams[&me.team].enemies;
-        let alt = en.live().filter(|t| shootable(t) && Some(t.id) != b.assign.target && self.shots.clear(g, my, t.p2()))
-            .min_by(|a, c| a.pos.distance_to(me.pos).total_cmp(&c.pos.distance_to(me.pos))).copied();
+        let alt = en.shootables(now, b.apt)
+            .filter(|(t, _)| in_range(t) && Some(t.id) != b.assign.target && self.shots.clear(g, my, t.p2()))
+            .min_by(|(a, ma), (c, mc)| mc.total_cmp(ma).then_with(|| a.pos.distance_to(me.pos).total_cmp(&c.pos.distance_to(me.pos))))
+            .map(|(t, _)| t);
         if let Some(t) = alt {
             self.bots[i].alt = Some((t.id, now + ALT_HOLD_S));
             self.tel.count("alt_target");
@@ -3675,7 +3713,7 @@ impl World {
             "smoke_fight_closed"
         } else if self.smoke_closing(me, now) {
             "smoke_fight_run"
-        } else if !self.teams.get(&me.team).is_some_and(|h| h.enemies.live_ship(id).is_some()) {
+        } else if !self.teams.get(&me.team).is_some_and(|h| h.enemies.shootable(id, now, b.apt).is_some()) {
             "smoke_fight_target_gone"
         } else {
             return;
@@ -3863,6 +3901,23 @@ impl BotWorld {
         self.w.aim_points = ids.as_slice().iter().copied().zip(aims.as_slice().iter().copied()).collect();
     }
 
+    /// [pos x, y, z, vel x, z, rot, time, observed, ghost] per unspotted enemy contact on `team`.
+    #[func]
+    fn set_contacts(&mut self, team: i32, ids: PackedInt64Array, data: PackedFloat64Array) {
+        let map = self.w.contacts_in.entry(team).or_default();
+        map.clear();
+        for (&id, c) in ids.as_slice().iter().zip(data.as_slice().chunks_exact(9)) {
+            map.insert(id, enemies::ContactIn {
+                pos: Vector3::new(c[0] as f32, c[1] as f32, c[2] as f32),
+                vel: Vector2::new(c[3] as f32, c[4] as f32),
+                rot: c[5] as f32,
+                time: c[6],
+                observed: c[7] > 0.5,
+                ghost: c[8] > 0.5,
+            });
+        }
+    }
+
     #[func]
     fn set_bot_inputs(&mut self, slot: i32, v: PackedFloat32Array) {
         let Some(b) = self.w.bots.get_mut(slot as usize) else { return };
@@ -3896,6 +3951,7 @@ impl BotWorld {
             smoke_left: v[24] as i32,
             smoke_hold_s: v[25],
             loaded_ammo: v.get(26).filter(|&&a| a >= 0.0).map(|&a| a as usize),
+            active_spot: v.get(27).copied().unwrap_or(0.0),
         };
     }
 

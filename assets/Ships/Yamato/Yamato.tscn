@@ -112,7 +112,7 @@ script = ExtResource("5_oixol")
 speed = 925.0
 drag = 4e-05
 damage = 3000.0
-size = 1.6
+size = 1.8
 caliber = 155.0
 mass = 55.87
 overmatch = 11
@@ -124,7 +124,7 @@ script = ExtResource("5_oixol")
 speed = 925.0
 drag = 4e-05
 damage = 1800.0
-size = 1.6
+size = 1.8
 caliber = 155.0
 mass = 56.0
 fire_buildup = 10.0
@@ -310,78 +310,78 @@ launcher = NodePath("../Node3D")
 [node name="Node3D" type="Node3D" parent="Modules" index="12" unique_id=221527309]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 8.657717, 94.37181)
 
-[node name="Barbette_col" parent="." index="6" unique_id=1202591985]
+[node name="Barbette_col" parent="." index="6" unique_id=86770328]
 layers = 0
 material_override = ExtResource("2_vrlwt")
 
-[node name="Barbette_col_001" parent="." index="7" unique_id=34570378]
+[node name="Barbette_col_001" parent="." index="7" unique_id=365377397]
 layers = 0
 material_override = ExtResource("2_vrlwt")
 
-[node name="Barbette_col_002" parent="." index="8" unique_id=1921578099]
+[node name="Barbette_col_002" parent="." index="8" unique_id=290797118]
 layers = 0
 material_override = ExtResource("2_vrlwt")
 
-[node name="Barbette_col_003" parent="." index="9" unique_id=689581223]
+[node name="Barbette_col_003" parent="." index="9" unique_id=1734946787]
 layers = 0
 material_override = ExtResource("2_vrlwt")
 
-[node name="Barbette_col_004" parent="." index="10" unique_id=504063401]
+[node name="Barbette_col_004" parent="." index="10" unique_id=996879488]
 layers = 0
 material_override = ExtResource("2_vrlwt")
 
-[node name="Hull_Bow_col" parent="." index="13" unique_id=1776060003]
+[node name="Hull_Bow_col" parent="." index="13" unique_id=1370150514]
 layers = 0
 
-[node name="Hull_Casemate_col" parent="." index="15" unique_id=1630305865]
+[node name="Hull_Casemate_col" parent="." index="15" unique_id=1409039872]
 layers = 0
 
-[node name="Hull_Citadel_col" parent="." index="17" unique_id=166879450]
+[node name="Hull_Citadel_col" parent="." index="17" unique_id=809905682]
 layers = 0
 
-[node name="Hull_Stern_col" parent="." index="19" unique_id=1502422341]
+[node name="Hull_Stern_col" parent="." index="19" unique_id=540596083]
 layers = 0
 
-[node name="SuperStructure_col" parent="." index="21" unique_id=614458931]
+[node name="SuperStructure_col" parent="." index="21" unique_id=1150009426]
 layers = 0
 material_override = ExtResource("2_vrlwt")
 
-[node name="IJN_127mm_2b_type89" parent="TurretMount_IJN_127mm_2b_type89" parent_id_path=PackedInt32Array(2111932270) index="0" unique_id=1502498868 instance=ExtResource("11_566e5")]
+[node name="IJN_127mm_2b_type89" parent="TurretMount_IJN_127mm_2b_type89" parent_id_path=PackedInt32Array(251442554) index="0" unique_id=1502498868 instance=ExtResource("11_566e5")]
 slew_min_angle = 3.550527668390999
 slew_max_angle = 0.0
 
-[node name="IJN_127mm_2b_type89_001" parent="TurretMount_IJN_127mm_2b_type89_001" parent_id_path=PackedInt32Array(1423185913) index="0" unique_id=1975681058 instance=ExtResource("11_566e5")]
+[node name="IJN_127mm_2b_type89_001" parent="TurretMount_IJN_127mm_2b_type89_001" parent_id_path=PackedInt32Array(544335440) index="0" unique_id=1975681058 instance=ExtResource("11_566e5")]
 slew_min_angle = 3.703351663003536
 slew_max_angle = 5.917817407708942
 
-[node name="IJN_127mm_2b_type89_002" parent="TurretMount_IJN_127mm_2b_type89_002" parent_id_path=PackedInt32Array(527191949) index="0" unique_id=116410538 instance=ExtResource("11_566e5")]
+[node name="IJN_127mm_2b_type89_002" parent="TurretMount_IJN_127mm_2b_type89_002" parent_id_path=PackedInt32Array(1481271021) index="0" unique_id=116410538 instance=ExtResource("11_566e5")]
 slew_min_angle = 3.235100880258535
 slew_max_angle = 5.965975713269422
 
-[node name="IJN_127mm_2b_type89_003" parent="TurretMount_IJN_127mm_2b_type89_003" parent_id_path=PackedInt32Array(515474501) index="0" unique_id=718648876 instance=ExtResource("11_566e5")]
+[node name="IJN_127mm_2b_type89_003" parent="TurretMount_IJN_127mm_2b_type89_003" parent_id_path=PackedInt32Array(152613601) index="0" unique_id=718648876 instance=ExtResource("11_566e5")]
 slew_max_angle = 2.8347453171260284
 
-[node name="IJN_127mm_2b_type89_004" parent="TurretMount_IJN_127mm_2b_type89_004" parent_id_path=PackedInt32Array(1327658970) index="0" unique_id=768634134 instance=ExtResource("11_566e5")]
+[node name="IJN_127mm_2b_type89_004" parent="TurretMount_IJN_127mm_2b_type89_004" parent_id_path=PackedInt32Array(1299764716) index="0" unique_id=768634134 instance=ExtResource("11_566e5")]
 slew_min_angle = 0.3752673775452937
 slew_max_angle = 2.652900463031381
 
-[node name="IJN_127mm_2b_type89_005" parent="TurretMount_IJN_127mm_2b_type89_005" parent_id_path=PackedInt32Array(1003348663) index="0" unique_id=1532643473 instance=ExtResource("11_566e5")]
+[node name="IJN_127mm_2b_type89_005" parent="TurretMount_IJN_127mm_2b_type89_005" parent_id_path=PackedInt32Array(605542279) index="0" unique_id=1532643473 instance=ExtResource("11_566e5")]
 slew_min_angle = 0.3204716670711756
 slew_max_angle = 3.1534656127749017
 
-[node name="IJN_127mm_2b_type89_006" parent="TurretMount_IJN_127mm_2b_type89_006" parent_id_path=PackedInt32Array(526885939) index="0" unique_id=1070500107 instance=ExtResource("11_566e5")]
+[node name="IJN_127mm_2b_type89_006" parent="TurretMount_IJN_127mm_2b_type89_006" parent_id_path=PackedInt32Array(139974563) index="0" unique_id=1070500107 instance=ExtResource("11_566e5")]
 slew_min_angle = 3.485398110576185
 slew_max_angle = 6.22272294245389
 
-[node name="IJN_127mm_2b_type89_007" parent="TurretMount_IJN_127mm_2b_type89_007" parent_id_path=PackedInt32Array(1296993797) index="0" unique_id=1144862863 instance=ExtResource("11_566e5")]
+[node name="IJN_127mm_2b_type89_007" parent="TurretMount_IJN_127mm_2b_type89_007" parent_id_path=PackedInt32Array(573795709) index="0" unique_id=1144862863 instance=ExtResource("11_566e5")]
 slew_min_angle = 3.7189098722010105
 slew_max_angle = 5.944731590656524
 
-[node name="IJN_127mm_2b_type89_008" parent="TurretMount_IJN_127mm_2b_type89_008" parent_id_path=PackedInt32Array(1288309041) index="0" unique_id=457444380 instance=ExtResource("11_566e5")]
+[node name="IJN_127mm_2b_type89_008" parent="TurretMount_IJN_127mm_2b_type89_008" parent_id_path=PackedInt32Array(1056930004) index="0" unique_id=457444380 instance=ExtResource("11_566e5")]
 slew_min_angle = 3.17649923862968
 slew_max_angle = 5.759586531581287
 
-[node name="IJN_127mm_2b_type89_009" parent="TurretMount_IJN_127mm_2b_type89_009" parent_id_path=PackedInt32Array(531886645) index="0" unique_id=1377025100 instance=ExtResource("11_566e5")]
+[node name="IJN_127mm_2b_type89_009" parent="TurretMount_IJN_127mm_2b_type89_009" parent_id_path=PackedInt32Array(1674440103) index="0" unique_id=1377025100 instance=ExtResource("11_566e5")]
 slew_min_angle = 0.05994912318424283
 slew_max_angle = 2.8099800957108707
 
@@ -417,31 +417,31 @@ size_multiplier = 17.0
 speed_scale = 0.2
 auto_start = true
 
-[node name="IJN_127mm_2b_type89_010" parent="TurretMount_IJN_127mm_2b_type89_010" parent_id_path=PackedInt32Array(659077849) index="0" unique_id=597935310 instance=ExtResource("11_566e5")]
+[node name="IJN_127mm_2b_type89_010" parent="TurretMount_IJN_127mm_2b_type89_010" parent_id_path=PackedInt32Array(1009620991) index="0" unique_id=597935310 instance=ExtResource("11_566e5")]
 slew_min_angle = 0.2617993877991494
 slew_max_angle = 2.8099800957108707
 
-[node name="IJN_127mm_2b_type89_011" parent="TurretMount_IJN_127mm_2b_type89_011" parent_id_path=PackedInt32Array(1247213895) index="0" unique_id=876511193 instance=ExtResource("11_566e5")]
+[node name="IJN_127mm_2b_type89_011" parent="TurretMount_IJN_127mm_2b_type89_011" parent_id_path=PackedInt32Array(278999596) index="0" unique_id=876511193 instance=ExtResource("11_566e5")]
 slew_min_angle = 0.4537856055185257
 slew_max_angle = 3.12413936106985
 
-[node name="IJN_155mm_3b_3rd_yr" parent="TurretMount_IJN_155mm_3b_3rd_yr" parent_id_path=PackedInt32Array(632260977) index="0" unique_id=2017582157 instance=ExtResource("10_rniut")]
+[node name="IJN_155mm_3b_3rd_yr" parent="TurretMount_IJN_155mm_3b_3rd_yr" parent_id_path=PackedInt32Array(637519860) index="0" unique_id=2017582157 instance=ExtResource("10_rniut")]
 slew_min_angle = 0.6044881220841987
 slew_max_angle = 5.670959853499079
 
-[node name="IJN_155mm_3b_3rd_yr_001" parent="TurretMount_IJN_155mm_3b_3rd_yr_001" parent_id_path=PackedInt32Array(1142879383) index="0" unique_id=399046460 instance=ExtResource("10_rniut")]
+[node name="IJN_155mm_3b_3rd_yr_001" parent="TurretMount_IJN_155mm_3b_3rd_yr_001" parent_id_path=PackedInt32Array(1044108681) index="0" unique_id=399046460 instance=ExtResource("10_rniut")]
 slew_min_angle = 3.7938938012743977
 slew_max_angle = 2.4776352929415246
 
-[node name="IJN_460mm_3b_type94" parent="TurretMount_IJN_460mm_3b_type94" parent_id_path=PackedInt32Array(707949552) index="0" unique_id=1467724788 instance=ExtResource("7_073m0")]
+[node name="IJN_460mm_3b_type94" parent="TurretMount_IJN_460mm_3b_type94" parent_id_path=PackedInt32Array(1120767013) index="0" unique_id=1467724788 instance=ExtResource("7_073m0")]
 slew_min_angle = 0.5319847180187836
 slew_max_angle = 5.759586531581287
 
-[node name="IJN_460mm_3b_type94_001" parent="TurretMount_IJN_460mm_3b_type94_001" parent_id_path=PackedInt32Array(1458339266) index="0" unique_id=2054163920 instance=ExtResource("7_073m0")]
+[node name="IJN_460mm_3b_type94_001" parent="TurretMount_IJN_460mm_3b_type94_001" parent_id_path=PackedInt32Array(569416272) index="0" unique_id=2054163920 instance=ExtResource("7_073m0")]
 slew_min_angle = 3.641256634904862
 slew_max_angle = 2.6903140410368156
 
-[node name="IJN_460mm_3b_type94_002" parent="TurretMount_IJN_460mm_3b_type94_002" parent_id_path=PackedInt32Array(152438818) index="0" unique_id=353634193 instance=ExtResource("7_073m0")]
+[node name="IJN_460mm_3b_type94_002" parent="TurretMount_IJN_460mm_3b_type94_002" parent_id_path=PackedInt32Array(140450409) index="0" unique_id=353634193 instance=ExtResource("7_073m0")]
 slew_min_angle = 3.636927002699438
 slew_max_angle = 2.6020769113995392
 

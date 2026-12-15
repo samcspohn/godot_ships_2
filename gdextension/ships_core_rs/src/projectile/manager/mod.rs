@@ -737,7 +737,7 @@ impl ProjectileManager {
             sections: g("sections").try_to::<PackedInt32Array>().map(|a| a.to_vec()).unwrap_or_default(),
             sat_w: sat_w(&f64s("sat_w")),
             secondary: g("secondary").to::<bool>(),
-            turret_cap: g("turret_cap").to_f64(), c: consts,
+            turret_cap: g("turret_cap").to_f64(), open_r: g("open_r").to_f64(), c: consts,
         });
         true
     }

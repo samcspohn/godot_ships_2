@@ -81,6 +81,10 @@ impl Aptitude {
         [3.0, 5.0, 7.0, 9.0][self.level.clamp(0, 3) as usize]
     }
 
+    pub fn gunfire_lkp_max_age(self) -> f64 {
+        [0.0, 0.0, 4.0, 4.0][self.level.clamp(0, 3) as usize]
+    }
+
     pub fn reads_turns(self) -> bool {
         self.level >= 1
     }

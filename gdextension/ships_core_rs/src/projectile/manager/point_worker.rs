@@ -56,6 +56,7 @@ pub(crate) struct Job {
     pub sat_w: [f32; 4],
     pub secondary: bool,
     pub turret_cap: f64,
+    pub open_r: f64,
     pub c: Consts,
 }
 
@@ -79,6 +80,9 @@ pub(crate) struct JobState {
 struct Task {
     /// Main-battery jobs before any secondary one.
     main: bool,
+    /// The two bracketing ranges at `open_r`, closest engagements first.
+    opening: bool,
+    open_m: std::cmp::Reverse<u32>,
     rank: std::cmp::Reverse<usize>,
     seq: std::cmp::Reverse<usize>,
     ri: usize,
@@ -207,9 +211,17 @@ impl PointWorker {
             // A rank someone else finished is open again until this job's buckets for it are built.
             g.rank_ms[k] = -1.0;
         }
-        for ri in 0..ranges {
+        let mut order: Vec<usize> = (0..ranges).collect();
+        if job.open_r > 0.0 {
+            order.sort_by(|&a, &b| (job.ranges[a] - job.open_r).abs().total_cmp(&(job.ranges[b] - job.open_r).abs()).then(b.cmp(&a)));
+        } else {
+            order.reverse();
+        }
+        for (pri, &ri) in order.iter().enumerate() {
+            let opening = pri < 2;
+            let open_m = std::cmp::Reverse(if opening && job.open_r > 0.0 { job.open_r as u32 } else { u32::MAX });
             for ai in 0..n_aspect {
-                g.tasks.push(Task { main: !job.secondary, rank: std::cmp::Reverse(ranges - 1 - ri), seq: std::cmp::Reverse(seq), ri, ai });
+                g.tasks.push(Task { main: !job.secondary, opening, open_m, rank: std::cmp::Reverse(pri), seq: std::cmp::Reverse(seq), ri, ai });
             }
         }
         g.jobs.push(Arc::new(job));

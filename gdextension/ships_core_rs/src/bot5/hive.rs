@@ -19,7 +19,10 @@ fn rescan_s() -> Option<f64> {
     *S.get_or_init(|| std::env::var("SHIPS_BOT5_RESCAN_S").ok().and_then(|v| v.parse::<f64>().ok()).filter(|&s| s > 0.0))
 }
 const ANCHOR_MOVE_M: f32 = 1200.0;
+const BAND_SLACK_M: f32 = 500.0;
+const OUT_OF_BAND_HOLD_S: f64 = 4.0;
 const TARGET_SWITCH: f32 = 1.25;
+const TARGET_SWITCH_FAST: f32 = 2.5;
 const TARGET_HOLD_S: f64 = 8.0;
 /// Threat (v4's scale): disengage at or above, re-engage at or below; past FORCE the cooldown is waived.
 pub const DISENGAGE_THREAT: f32 = 0.4;
@@ -510,6 +513,8 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         }
     }
 
+    let out_of_band = |p: &Plan| p.posture == Posture::Engage && !p.cover && !p.kite
+        && now - p.set_at >= OUT_OF_BAND_HOLD_S && contact.is_some_and(|c| p.station.distance_to(c) > hi + BAND_SLACK_M);
     // v4 _keep_mode STATION.
     if let Some(p) = m.plan {
         let blocked = blocked(m, &p, my, assign.target);
@@ -523,6 +528,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
             else if p.hunt { Some("hunt_found") }
             else if blocked { Some("blocked") }
             else if p.posture == Posture::Engage && m.column.is_some_and(|c| !c.contains(p.station)) { Some("column") }
+            else if out_of_band(&p) { Some("out_of_band") }
             else if let Some(f) = recheck.then(|| hold_fail(&p, scan, moved && !p.kite)).flatten() { Some(f) }
             else if lost_shot(&p, shot) { Some("lost_shot") }
             else if off_cone(&p) { Some("off_cone") }
@@ -557,6 +563,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         Some(_) if blocked => "blocked",
         Some(p) if p.cover && p.posture == Posture::Disengage => "dis_cover_lost",
         Some(p) if p.posture == Posture::Engage && m.column.is_some_and(|c| !c.contains(p.station)) => "column",
+        Some(p) if out_of_band(&p) => "out_of_band",
         Some(p) if p.posture == Posture::Engage && p.anchor.distance_to(anchor) >= ANCHOR_MOVE_M => "anchor_moved",
         Some(p) if off_cone(&p) => "ring_kite",
         Some(p) if went_dark(&p) => "went_dark",
@@ -690,8 +697,8 @@ fn pick_target(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     let me = m.me;
     let team_w = m.apt.team_weight();
     let mut clear_of: Vec<(i64, bool)> = Vec::new();
-    let mut score = |e: &ShipState| -> Option<f32> {
-        if !e.seen || e.pos.distance_to(me.pos) > me.gun_range {
+    let mut score = |e: &ShipState, mult: f32| -> Option<f32> {
+        if e.pos.distance_to(me.pos) > me.gun_range {
             return None;
         }
         let v = ev(e)?;
@@ -700,23 +707,24 @@ fn pick_target(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         clear_of.push((e.id, c));
         let focus = committed.iter().filter(|c| c.clear && c.target == Some(e.id)).count() as f32;
         let off = if ours(e) { 1.0 } else { OFF_FLANK_W } * if m.spot_for == Some(e.id) { SPOT_TARGET_W } else { 1.0 };
-        Some(off * v / hp * if c { 1.0 } else { NO_SHOT_W } * (1.0 + team_w * FOCUS_BONUS * focus))
+        Some(mult * off * v / hp * if c { 1.0 } else { NO_SHOT_W } * (1.0 + team_w * FOCUS_BONUS * focus))
     };
-    let cur = assign.target.and_then(|id| en.ship(id));
-    let cur_score = cur.and_then(&mut score);
-    let mut best: Option<(i64, f32)> = None;
-    for e in en.live() {
-        if let Some(s) = score(e) {
-            if best.is_none_or(|(_, b)| s > b) {
-                best = Some((e.id, s));
+    let cur = assign.target.and_then(|id| en.shootable(id, now, m.apt));
+    let cur_ours = cur.as_ref().is_some_and(|(e, _)| ours(e));
+    let cur_score = cur.as_ref().and_then(|(e, mult)| score(e, *mult));
+    let mut best: Option<(i64, f32, bool)> = None;
+    for (e, mult) in en.shootables(now, m.apt) {
+        if let Some(s) = score(&e, mult) {
+            if best.is_none_or(|(_, b, _)| s > b) {
+                best = Some((e.id, s, ours(&e)));
             }
         }
     }
     let pick = match (cur_score, best) {
-        (Some(c), Some((id, b))) if id != assign.target.unwrap_or(-1)
-            && b > c * TARGET_SWITCH && now - assign.target_since >= TARGET_HOLD_S => Some(id),
+        (Some(c), Some((id, b, b_ours))) if id != assign.target.unwrap_or(-1) && b > c * TARGET_SWITCH
+            && (now - assign.target_since >= TARGET_HOLD_S || b > c * TARGET_SWITCH_FAST || (!cur_ours && b_ours)) => Some(id),
         (Some(_), _) => assign.target,
-        (None, Some((id, _))) => Some(id),
+        (None, Some((id, _, _))) => Some(id),
         (None, None) => None,
     };
     if pick != assign.target {

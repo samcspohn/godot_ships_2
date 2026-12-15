@@ -8,6 +8,7 @@ use crate::nav::sail_table::NO_NEIGHBOUR;
 use crate::nav::visibility::VisibilityGrid;
 
 use super::field::Layout;
+use super::params::Aptitude;
 use super::snapshot::{ShipState, Snapshot};
 
 const SAMPLE_S: f64 = 1.0;
@@ -21,8 +22,10 @@ const ENGAGEMENT_GAP_M: f32 = 16000.0;
 pub const RADIUS_MIN_M: f32 = 1500.0;
 const RADIUS_MAX_M: f32 = 9000.0;
 const SPREAD_MAX_M: f32 = 2500.0;
-/// A shot this recent places an unseen shooter where it is now (v4 note_gunfire).
-const GUNFIRE_FIX_S: f64 = 1.0;
+/// v4 Behavior.LKP_MAX_LEAD_AGE / LKP_TARGET_PRIORITY_MULT / GUNFIRE_TARGET_MULT.
+pub const LKP_MAX_LEAD_AGE: f64 = 12.0;
+pub const LKP_TARGET_MULT: f32 = 0.85;
+pub const GUNFIRE_TARGET_MULT: f32 = 0.2;
 const SYM_SAMPLES: i32 = 48;
 const ROUTE_CLEARANCE_M: f32 = 100.0;
 /// Steps back along a lost ship's march until it is on water.
@@ -38,6 +41,23 @@ pub enum Know {
     Never,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactSrc {
+    None,
+    Observed,
+    Gunfire,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ContactIn {
+    pub pos: Vector3,
+    pub vel: Vector2,
+    pub rot: f32,
+    pub time: f64,
+    pub observed: bool,
+    pub ghost: bool,
+}
+
 /// One enemy as the team believes it. `ship` is its row with pose and HP replaced by belief while unseen.
 pub struct Track {
     pub ship: ShipState,
@@ -48,6 +68,11 @@ pub struct Track {
     pub certainty: f32,
     pub last_seen: f64,
     pub last_pos: Vector2,
+    last_y: f32,
+    last_vel: Vector2,
+    last_rot: f32,
+    pub src: ContactSrc,
+    pub ghost: bool,
     hist: VecDeque<(f64, Vector2)>,
     spawn: Vector2,
     /// Never seen: route points to the midline with the distance sailed to each.
@@ -93,16 +118,50 @@ impl Track {
 
     /// Dead-reckoned from its last sighting on its last seen velocity.
     pub fn reckoned(&self, now: f64) -> Vector2 {
-        if self.know == Know::Live { self.pos() } else { self.last_pos + self.seen_vel() * (now - self.last_seen).max(0.0) as f32 }
+        if self.know == Know::Live { self.pos() } else { self.last_pos + self.seen_vel() * (now - self.last_seen).clamp(0.0, LKP_MAX_LEAD_AGE) as f32 }
     }
 
-    /// Over its last two sightings.
     pub fn seen_vel(&self) -> Vector2 {
+        if self.last_vel.length_squared() > 0.0 || self.src == ContactSrc::Gunfire {
+            return self.last_vel;
+        }
         let mut it = self.hist.iter().rev();
         match (it.next(), it.next()) {
             (Some(&(t1, p1)), Some(&(t0, p0))) if t1 > t0 => (p1 - p0) / (t1 - t0) as f32,
             _ => Vector2::ZERO,
         }
+    }
+
+    pub fn shootable(&self, now: f64, apt: Aptitude) -> Option<(ShipState, f32)> {
+        if !self.ship.alive {
+            return None;
+        }
+        if self.know == Know::Live {
+            return Some((self.ship, 1.0));
+        }
+        if self.know != Know::Lost {
+            return None;
+        }
+        let age = (now - self.last_seen).max(0.0);
+        let mult = match self.src {
+            ContactSrc::Observed if self.ghost || age <= apt.lkp_target_max_age() => LKP_TARGET_MULT,
+            ContactSrc::Gunfire => {
+                let w = apt.gunfire_lkp_max_age();
+                if w > 0.0 && age <= w { GUNFIRE_TARGET_MULT } else { return None }
+            }
+            _ => return None,
+        };
+        let dr = self.last_pos + self.last_vel * age.min(LKP_MAX_LEAD_AGE) as f32;
+        let ship = ShipState {
+            pos: Vector3::new(dr.x, self.last_y, dr.y),
+            vel: Vector3::new(self.last_vel.x, 0.0, self.last_vel.y),
+            rot: self.last_rot,
+            yaw_rate: 0.0,
+            seen: false,
+            bloomed: false,
+            ..self.ship
+        };
+        Some((ship, mult))
     }
 }
 
@@ -153,8 +212,9 @@ fn spread(r: f32) -> f32 {
 }
 
 impl EnemyService {
-    /// Returns how many enemies became spotted this update. `water(p)`: open water a fleet can sail; `los(a, b)`: eyes at a see b.
-    pub fn update(&mut self, now: f64, snap: &Snapshot, team: i32, water: &dyn Fn(Vector2) -> bool, los: &dyn Fn(Vector2, Vector2) -> bool) -> usize {
+    /// Returns how many enemies became spotted or newly sensor-pinged this update.
+    pub fn update(&mut self, now: f64, snap: &Snapshot, contacts: &HashMap<i64, ContactIn>, team: i32,
+            water: &dyn Fn(Vector2) -> bool, los: &dyn Fn(Vector2, Vector2) -> bool) -> usize {
         if self.enemy_spawn.is_none() {
             self.open(now, snap, team, water);
         }
@@ -171,18 +231,21 @@ impl EnemyService {
             let tr = &mut self.tracks[i];
             if !e.alive {
                 tr.ship.alive = false;
+                tr.ghost = false;
                 continue;
             }
-            let fired = !e.seen && now - e.fired_at as f64 <= GUNFIRE_FIX_S;
-            if e.seen || fired {
+            if e.seen {
                 ident += (tr.know == Know::Never) as usize;
-                if e.seen {
-                    seen += 1;
-                    fresh += (tr.know != Know::Live) as usize;
-                }
-                tr.know = if e.seen { Know::Live } else { Know::Lost };
+                seen += 1;
+                fresh += (tr.know != Know::Live) as usize;
+                tr.know = Know::Live;
                 tr.last_seen = now;
                 tr.last_pos = e.p2();
+                tr.last_y = e.pos.y;
+                tr.last_vel = Vector2::new(e.vel.x, e.vel.z);
+                tr.last_rot = e.rot;
+                tr.src = ContactSrc::Observed;
+                tr.ghost = false;
                 tr.held = None;
                 if tr.hist.back().is_none_or(|&(t, _)| now - t >= SAMPLE_S) {
                     tr.hist.push_back((now, e.p2()));
@@ -190,19 +253,73 @@ impl EnemyService {
                 while tr.hist.front().is_some_and(|&(t, _)| now - t > HISTORY_S) {
                     tr.hist.pop_front();
                 }
-                let hp = if e.seen { e.hp_frac } else { tr.ship.hp_frac };
-                tr.ship = ShipState { hp_frac: hp, seen: e.seen, bloomed: e.seen && e.bloomed, ..*e };
-                if !e.seen {
-                    tr.ship.vel = Vector3::ZERO;
-                    tr.ship.yaw_rate = 0.0;
-                }
-                let v = Vector2::new(e.vel.x, e.vel.z);
-                tr.ahead = if e.seen { e.p2() + v * FORECAST_S } else { e.p2() };
+                tr.ship = ShipState { seen: true, ..*e };
+                tr.ahead = e.p2() + tr.last_vel * FORECAST_S;
                 (tr.spread, tr.certainty) = (0.0, 1.0);
                 continue;
             }
             if tr.know == Know::Live {
                 tr.know = Know::Lost;
+            }
+            let was_ghost = tr.ghost;
+            let was_never = tr.know == Know::Never;
+            let contact = contacts.get(&e.id).copied();
+            tr.ghost = contact.is_some_and(|c| c.ghost);
+            if let Some(c) = contact {
+                if was_never || c.time > tr.last_seen + 1e-4 {
+                    ident += was_never as usize;
+                    if was_never || (tr.ghost && !was_ghost) {
+                        fresh += 1;
+                    }
+                    tr.know = Know::Lost;
+                    tr.last_seen = c.time;
+                    tr.last_pos = Vector2::new(c.pos.x, c.pos.z);
+                    tr.last_y = c.pos.y;
+                    tr.held = None;
+                    if c.observed {
+                        tr.last_vel = c.vel;
+                        tr.last_rot = c.rot;
+                        tr.src = ContactSrc::Observed;
+                    } else if c.ghost {
+                        if tr.src != ContactSrc::Observed {
+                            tr.last_vel = Vector2::ZERO;
+                            tr.last_rot = c.rot;
+                            tr.src = ContactSrc::Observed;
+                        }
+                    } else {
+                        tr.last_vel = Vector2::ZERO;
+                        tr.last_rot = c.rot;
+                        tr.src = ContactSrc::Gunfire;
+                    }
+                    if tr.hist.back().is_none_or(|&(t, _)| c.time - t >= SAMPLE_S) {
+                        tr.hist.push_back((c.time, tr.last_pos));
+                    }
+                    while tr.hist.front().is_some_and(|&(t, _)| now - t > HISTORY_S) {
+                        tr.hist.pop_front();
+                    }
+                } else if tr.ghost && !was_ghost {
+                    fresh += 1;
+                }
+            }
+            let age = (now - tr.last_seen).max(0.0);
+            let fresh_contact = tr.know == Know::Lost && (tr.ghost || (tr.src == ContactSrc::Observed && age <= LKP_MAX_LEAD_AGE));
+            if fresh_contact {
+                let dr = tr.last_pos + tr.last_vel * age.min(LKP_MAX_LEAD_AGE) as f32;
+                let r = radius(age as f32, e.max_speed);
+                (tr.spread, tr.certainty) = (spread(r), certainty(r));
+                let hp = tr.ship.hp_frac;
+                tr.ship = ShipState {
+                    pos: Vector3::new(dr.x, tr.last_y, dr.y),
+                    vel: Vector3::new(tr.last_vel.x, 0.0, tr.last_vel.y),
+                    rot: tr.last_rot,
+                    yaw_rate: 0.0,
+                    hp_frac: hp,
+                    seen: false,
+                    bloomed: false,
+                    ..*e
+                };
+                tr.ahead = dr + tr.last_vel * FORECAST_S;
+                continue;
             }
             let (pos, ahead, unseen_s) = match tr.know {
                 Know::Never => {
@@ -213,7 +330,7 @@ impl EnemyService {
                     }
                 }
                 _ => {
-                    let u = (now - tr.last_seen) as f32;
+                    let u = age as f32;
                     match tr.held {
                         Some(h) => (h, h, u),
                         None => {
@@ -235,7 +352,7 @@ impl EnemyService {
             let vel = if step.length() > 1.0 { step / FORECAST_S } else { Vector2::ZERO };
             let rot = if tr.know == Know::Never && vel.length() > 0.1 { (-vel.x).atan2(-vel.y) } else { tr.ship.rot };
             let hp = if tr.know == Know::Never { 1.0 } else { tr.ship.hp_frac };
-            tr.ship = ShipState { pos: Vector3::new(pos.x, e.pos.y, pos.y), vel: Vector3::new(vel.x, 0.0, vel.y), rot, yaw_rate: 0.0,
+            tr.ship = ShipState { pos: Vector3::new(pos.x, tr.last_y, pos.y), vel: Vector3::new(vel.x, 0.0, vel.y), rot, yaw_rate: 0.0,
                 hp_frac: hp, seen: false, bloomed: false, ..*e };
             tr.ahead = ahead;
         }
@@ -272,6 +389,7 @@ impl EnemyService {
         let (flip, turn) = (Mirror { mid, n: dir, turn: false }, Mirror { mid, n: dir, turn: true });
         let (at, af) = (agree(turn), agree(flip));
         self.mirror = if at > af || at == af && fit(turn) < fit(flip) { turn } else { flip };
+        #[cfg(not(test))]
         godot_print!("bot5 team {} presumes a {} mirror (water agrees {}/{} half turn, {}/{} reflection; spawn fit {:.0} / {:.0} m)", team,
             if self.mirror.turn { "half-turn" } else { "reflected" }, at, SYM_SAMPLES * SYM_SAMPLES, af, SYM_SAMPLES * SYM_SAMPLES, fit(turn), fit(flip));
         let slots: Vec<(Vector2, super::snapshot::HullClass)> = snap.allies_of(team).map(|a| (self.mirror.point(a.p2()), a.class)).collect();
@@ -286,6 +404,7 @@ impl EnemyService {
             self.tracks.push(Track { ship: ShipState { pos: Vector3::new(spawn.x, e.pos.y, spawn.y), vel: Vector3::ZERO, hp_frac: 1.0, seen: false,
                     bloomed: false, ..*e },
                 know: Know::Never, ahead: spawn, spread: spread(RADIUS_MIN_M), certainty: 1.0, last_seen: f64::NEG_INFINITY, last_pos: spawn,
+                last_y: e.pos.y, last_vel: Vector2::ZERO, last_rot: e.rot, src: ContactSrc::None, ghost: false,
                 hist: VecDeque::new(), spawn, path: Vec::new(), held: None });
         }
     }
@@ -378,6 +497,14 @@ impl EnemyService {
         self.ship(id).filter(|s| s.seen)
     }
 
+    pub fn shootable(&self, id: i64, now: f64, apt: Aptitude) -> Option<(ShipState, f32)> {
+        self.track(id).and_then(|t| t.shootable(now, apt))
+    }
+
+    pub fn shootables(&self, now: f64, apt: Aptitude) -> impl Iterator<Item = (ShipState, f32)> + '_ {
+        self.tracks().filter_map(move |t| t.shootable(now, apt))
+    }
+
     /// Some enemy has been seen.
     pub fn any_identified(&self) -> bool {
         self.identified > 0
@@ -413,4 +540,131 @@ fn centroid(it: impl Iterator<Item = Vector2>) -> Option<Vector2> {
         n += 1.0;
     }
     (n > 0.0).then(|| s / n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot5::searched::Searched;
+    use crate::bot5::snapshot::HullClass;
+
+    fn make_ship(id: i64, team: i32, x: f32, z: f32, seen: bool) -> ShipState {
+        ShipState {
+            id, team, alive: true, pos: Vector3::new(x, 0.0, z), vel: Vector3::ZERO, rot: 0.0, yaw_rate: 0.0,
+            hp_frac: 1.0, hp_max: 50000.0, seen, max_speed: 15.0, reverse_ratio: 0.5, length: 200.0, beam: 25.0,
+            class: HullClass::Ca, gun_range: 15000.0, top: 15.0, turn_radius: 700.0, air_radius: 7000.0,
+            torp_detect_mult: 1.0, torp_detect_floor: -1.0, conceal: 10000.0, force_spot: 0.0, shell_speed: 800.0,
+            shell_drag: 1e-4, gun_h: 10.0, reload: 8.0, barrels: 9.0, damage: [5000.0, 2800.0], sec_range: 0.0,
+            sec_dpm: 0.0, torp_range: 0.0, torp_speed: 0.0, torp_damage: 0.0, torp_reload: 0.0, torp_tubes: 0.0,
+            torp_detect: 0.0, torp_bear_s: 0.0, guns_bear: 30.0, rudder_lag: 5.0, bloom_s: 20.0, bloomed: false,
+            fired_at: -1e9,
+        }
+    }
+
+    fn snap_of(ships: Vec<ShipState>) -> Snapshot {
+        let mut s = Snapshot::default();
+        for (i, ship) in ships.into_iter().enumerate() {
+            s.index.insert(ship.id, i);
+            s.ships.push(ship);
+        }
+        s
+    }
+
+    #[test]
+    fn sensor_ghost_is_shootable_dead_reckoned_and_not_relocated_by_radar() {
+        let mut en = EnemyService::default();
+        en.searched = Some(Searched::new(Vector2::new(-20000.0, -20000.0), Vector2::new(20000.0, 20000.0)));
+        let water = |_: Vector2| true;
+        let los = |_: Vector2, _: Vector2| false;
+        let mut ally = make_ship(1, 0, 0.0, -4000.0, false);
+        ally.force_spot = 10000.0;
+        let mut foe = make_ship(2, 1, 2000.0, 1000.0, false);
+        foe.hp_frac = 0.4;
+        foe.yaw_rate = 0.2;
+        let empty = HashMap::new();
+
+        en.update(0.0, &snap_of(vec![ally, foe]), &empty, 0, &water, &los);
+        assert!(en.shootable(2, 0.0, Aptitude { level: 1 }).is_none());
+
+        let mut contacts = HashMap::new();
+        contacts.insert(2, ContactIn {
+            pos: Vector3::new(2000.0, 0.0, 1000.0),
+            vel: Vector2::new(10.0, 0.0),
+            rot: 1.5,
+            time: 10.0,
+            observed: true,
+            ghost: true,
+        });
+        let fresh = en.update(10.0, &snap_of(vec![ally, foe]), &contacts, 0, &water, &los);
+        assert_eq!(fresh, 1);
+
+        // Between 4s pings: foe moves elsewhere and takes damage, but belief stays on dead-reckoned ghost.
+        foe.pos = Vector3::new(9000.0, 0.0, 9000.0);
+        foe.hp_frac = 0.2;
+        en.update(13.5, &snap_of(vec![ally, foe]), &contacts, 0, &water, &los);
+        // Active ghost stays shootable even for Recruit (lkp_target_max_age = 3.0s) at age 3.5s.
+        let (s, mult) = en.shootable(2, 13.5, Aptitude { level: 0 }).expect("recruit shoots active ghost");
+        assert_eq!(mult, LKP_TARGET_MULT);
+        assert!((s.pos.x - 2035.0).abs() < 1e-2);
+        assert!((s.pos.z - 1000.0).abs() < 1e-2);
+        assert_eq!(s.yaw_rate, 0.0);
+        assert_eq!(s.rot, 1.5);
+        assert_eq!(s.hp_frac, 1.0);
+        assert!((en.ship(2).unwrap().pos.x - 2035.0).abs() < 1e-2);
+
+        // Ghost firing its guns does not downgrade it to gunfire-only.
+        contacts.insert(2, ContactIn {
+            pos: Vector3::new(2040.0, 0.0, 1000.0),
+            vel: Vector2::ZERO,
+            rot: 1.5,
+            time: 14.0,
+            observed: false,
+            ghost: true,
+        });
+        en.update(14.5, &snap_of(vec![ally, foe]), &contacts, 0, &water, &los);
+        let (s2, mult2) = en.shootable(2, 14.5, Aptitude { level: 1 }).expect("regular still shoots firing ghost");
+        assert_eq!(mult2, LKP_TARGET_MULT);
+        assert!((s2.pos.x - 2045.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn gunfire_only_and_post_dark_respect_aptitude_windows() {
+        let mut en = EnemyService::default();
+        let water = |_: Vector2| true;
+        let los = |_: Vector2, _: Vector2| true;
+        let ally = make_ship(1, 0, 0.0, -5000.0, false);
+        let mut foe = make_ship(2, 1, 0.0, 5000.0, false);
+        let empty = HashMap::new();
+        en.update(0.0, &snap_of(vec![ally, foe]), &empty, 0, &water, &los);
+
+        // Gunfire-only: Recruit/Regular ignore; Veteran/Ace shoot for 4s.
+        let mut contacts = HashMap::new();
+        contacts.insert(2, ContactIn {
+            pos: Vector3::new(100.0, 0.0, 5000.0),
+            vel: Vector2::ZERO,
+            rot: 0.0,
+            time: 5.0,
+            observed: false,
+            ghost: false,
+        });
+        en.update(6.0, &snap_of(vec![ally, foe]), &contacts, 0, &water, &los);
+        assert!(en.shootable(2, 6.0, Aptitude { level: 0 }).is_none());
+        assert!(en.shootable(2, 6.0, Aptitude { level: 1 }).is_none());
+        let (sg, mg) = en.shootable(2, 6.0, Aptitude { level: 2 }).expect("veteran shoots gunfire flash");
+        assert_eq!(mg, GUNFIRE_TARGET_MULT);
+        assert_eq!(sg.vel, Vector3::ZERO);
+        assert!(en.shootable(2, 9.5, Aptitude { level: 2 }).is_none());
+
+        // Live then goes dark: Regular shoots for 5s, stops at 6s.
+        foe.seen = true;
+        foe.vel = Vector3::new(0.0, 0.0, -10.0);
+        en.update(20.0, &snap_of(vec![ally, foe]), &empty, 0, &water, &los);
+        assert_eq!(en.shootable(2, 20.0, Aptitude { level: 1 }).unwrap().1, 1.0);
+        foe.seen = false;
+        en.update(24.0, &snap_of(vec![ally, foe]), &empty, 0, &water, &los);
+        assert!(en.shootable(2, 24.0, Aptitude { level: 1 }).is_some());
+        assert!(en.shootable(2, 24.0, Aptitude { level: 0 }).is_none());
+        en.update(26.0, &snap_of(vec![ally, foe]), &empty, 0, &water, &los);
+        assert!(en.shootable(2, 26.0, Aptitude { level: 1 }).is_none());
+    }
 }
