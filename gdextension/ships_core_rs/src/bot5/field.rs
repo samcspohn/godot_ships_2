@@ -119,6 +119,9 @@ impl TeamField {
         self.shot.clear();
         self.shot.resize(lay.words, 0);
         for s in &self.sources {
+            if s.range <= 0.0 {
+                continue;
+            }
             let row: Option<&[AtomicU64]> = s.matrix.as_ref().and_then(|m| m.row(s.cell));
             if row.is_none() {
                 self.missing_rows += 1;
@@ -137,7 +140,13 @@ impl TeamField {
     /// Seen or not, no enemy's shells land here and none sits just out of range of it.
     pub fn shielded(&self, vis: &VisibilityGrid, k: usize) -> bool {
         let c = vis.centres[k];
-        !has(&self.shot, k) && self.sources.iter().all(|s| { let d = s.at.distance_to(c); d < s.range || d >= s.range + SHIELD_EDGE_M })
+        !has(&self.shot, k) && self.sources.iter().all(|s| {
+            if s.range <= 0.0 {
+                return true;
+            }
+            let d = s.at.distance_to(c);
+            d < s.range || d >= s.range + SHIELD_EDGE_M
+        })
     }
 
     /// Cells some enemy would detect a ship of detection radius `radius` in: its eyes need line of sight, radar and hydro do not.

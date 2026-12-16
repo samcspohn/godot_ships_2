@@ -148,6 +148,11 @@ pub fn desired(us: &Side, them: &Side, hp_frac: f32, aggression: f32, budget_s: 
     }
     let past = reach(en) + STEP_M;
     if past <= reach(me) && rate(us, them, past) > 0.0 {
+        if let Some(cap) = sight.filter(|&cap| cap >= past) {
+            let hi = reach(me).min(cap);
+            let lo = past.min((hi - BAND_MIN_M).max(POINT_BLANK_M));
+            return Trade { range: past.min(hi), desire: Desire::Win, band: (lo, hi) };
+        }
         return Trade { range: past, desire: Desire::Win, band: (past, reach(me).max(past + BAND_MIN_M)) };
     }
     if even > 0.0 {
@@ -221,5 +226,21 @@ mod tests {
         let uncapped = desired(&us_bb, &them, 1.0, 0.0, 200.0, Some(3000.0));
         assert_ne!(uncapped.desire, Desire::Win);
         assert!(uncapped.band.0 > 3000.0, "{uncapped:?}");
+    }
+
+    #[test]
+    fn unarmed_carrier_wins_in_gun_range_and_closes_when_unlit() {
+        let mut bb = ship(1, 19500.0, 14000.0);
+        (bb.sec_range, bb.sec_dpm) = (7000.0, 30000.0);
+        let cv = ship(2, 0.0, 10500.0);
+        let f_bb = Fire::new([None, None], &bb, &cv);
+        let us = Side { ship: &bb, fire: Some(&f_bb), k: 1.0, hp: 90000.0 };
+        let them = Side { ship: &cv, fire: None, k: 1.0, hp: 64000.0 };
+        let lit = desired(&us, &them, 1.0, 0.0, 200.0, None);
+        assert_eq!(lit.desire, Desire::Win);
+        assert_eq!(lit.band.1, 19500.0);
+        let dark = desired(&us, &them, 1.0, 0.0, 200.0, Some(9300.0));
+        assert_eq!(dark.desire, Desire::Win);
+        assert!(dark.band.1 <= 9300.0, "{dark:?}");
     }
 }

@@ -675,6 +675,9 @@ fn threats_of<'a>(field: &'a TeamField, bot: &Bot, en: &'a EnemyService, curves:
     for (id, now_i, ahead_i) in by_id(&field.sources) {
         let s = &field.sources[if ahead { ahead_i } else { now_i }];
         let Some(e) = en.ship(id) else { continue };
+        if e.gun_range <= 0.0 {
+            continue;
+        }
         let Some(f) = fire_of(curves, e, e, bot.threats.get(&s.id)) else {
             tel.push("threat_no_table");
             continue;
@@ -3923,11 +3926,13 @@ impl BotWorld {
         let classes = [HullClass::Bb, HullClass::Ca, HullClass::Dd, HullClass::Cv];
         let mut cal = Calib::default();
         for a in classes {
-            if let Some(&v) = cin.get(&format!("{a:?}")) {
+            let ca = if a == HullClass::Cv { HullClass::Bb } else { a };
+            if let Some(&v) = cin.get(&format!("{a:?}")).or_else(|| cin.get(&format!("{ca:?}"))) {
                 cal.in_k[a as usize] = v;
             }
             for b in classes {
-                if let Some(&v) = cout.get(&format!("{a:?}>{b:?}")) {
+                let cb = if b == HullClass::Cv { HullClass::Bb } else { b };
+                if let Some(&v) = cout.get(&format!("{a:?}>{b:?}")).or_else(|| cout.get(&format!("{ca:?}>{cb:?}"))) {
                     cal.out_k[a as usize][b as usize] = v;
                 }
             }

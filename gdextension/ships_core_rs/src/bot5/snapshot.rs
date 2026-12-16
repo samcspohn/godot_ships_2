@@ -100,7 +100,7 @@ const TORP_BAND_RATIO: f32 = 1.5;
 impl ShipState {
     /// v4 FightStation.threatens: a destroyer spotting with its guns quiet is a target to close on, not a ring.
     pub fn threatens(&self) -> bool {
-        self.class != HullClass::Dd || self.bloomed
+        (self.gun_range > 0.0 || self.torp_range > 0.0) && (self.class != HullClass::Dd || self.bloomed)
     }
 
     /// Planning radius of its radar/hydro; 0 without.

@@ -71,33 +71,35 @@ static func start_runtime_tables(ships: Array) -> void:
 	for shooter in ships:
 		if not (shooter is Ship) or shooter.artillery_controller == null:
 			continue
+		var has_guns: bool = not shooter.artillery_controller.guns.is_empty()
 		for target in ships:
 			if not (target is Ship) or target.team == null or shooter.team == null \
 					or target.team.team_id == shooter.team.team_id:
 				continue
-			for ammo in 2:
-				var key := point_key(shooter, target, ammo)
-				# false = a file-mode miss from before queueing (v4 warm); still build it.
-				if _point_tables.get(key, false) or _rt_pending_file.has(key):
-					continue
-				var path := PointTable.cache_path(key)
-				if mode() == PT_FILES and FileAccess.file_exists(path):
-					# Loaded on first use (table_key).
-					_rt_pending_file[key] = true
-					_rt_open[key] = 0.0
-					_rt["files"] = int(_rt["files"]) + 1
-					continue
-				var job: Dictionary = PointTable.runtime_job(shooter, target, ammo)
-				if not job.is_empty():
-					job["open_r"] = float(min_d.get(key, 0.0))
-				if job.is_empty() or not pm.point_job_submit(key, target, job["shell"], job):
-					_point_tables[key] = false
-					continue
-				_point_tables[key] = true
-				_rt_keys.append(key)
-				if mode() == PT_FILES:
-					_rt_save[key] = {"points": job["points"], "ranges": job["ranges"], "n_aspect": (job["aspects"] as PackedFloat64Array).size(),
-						"path": path}
+			if has_guns:
+				for ammo in 2:
+					var key := point_key(shooter, target, ammo)
+					# false = a file-mode miss from before queueing (v4 warm); still build it.
+					if _point_tables.get(key, false) or _rt_pending_file.has(key):
+						continue
+					var path := PointTable.cache_path(key)
+					if mode() == PT_FILES and FileAccess.file_exists(path):
+						# Loaded on first use (table_key).
+						_rt_pending_file[key] = true
+						_rt_open[key] = 0.0
+						_rt["files"] = int(_rt["files"]) + 1
+						continue
+					var job: Dictionary = PointTable.runtime_job(shooter, target, ammo)
+					if not job.is_empty():
+						job["open_r"] = float(min_d.get(key, 0.0))
+					if job.is_empty() or not pm.point_job_submit(key, target, job["shell"], job):
+						_point_tables[key] = false
+						continue
+					_point_tables[key] = true
+					_rt_keys.append(key)
+					if mode() == PT_FILES:
+						_rt_save[key] = {"points": job["points"], "ranges": job["ranges"], "n_aspect": (job["aspects"] as PackedFloat64Array).size(),
+							"path": path}
 			_queue_secondary_tables(pm, shooter, target)
 	_rt["jobs"] = _rt_keys.size()
 	print("point tables (%s): %d jobs queued, %d from files, for %d ships" % [["off", "files", "runtime"][mode()], _rt_keys.size(), int(_rt["files"]), ships.size()])

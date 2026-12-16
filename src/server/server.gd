@@ -500,7 +500,7 @@ func spawn_player(id, player_name):
 
 
 	# If it's a bot, add bot AI controller instead of player controller
-	if is_bot and _bot_version(team_data) == 5:
+	if is_bot and _bot_version(team_data) == 5 and player.ship_class != Ship.ShipClass.CV:
 		_bot5().add_ship(player, team_data)
 	elif is_bot:
 		var bot_controller = preload("res://src/ship/bot_controller_v4.tscn").instantiate()

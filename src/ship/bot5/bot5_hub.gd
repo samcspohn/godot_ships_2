@@ -52,6 +52,7 @@ const RS_PHASES := ["beliefs", "tracks", "flanks", "field", "curves", "spot_need
 	"drive", "guns", "torps", "consumables", "tel", "valid_station", "stance"]
 ## Slots holding every enemy's pair and threat keys; cleared when ships register.
 var _pairs_done: Dictionary = {}
+var _pair_slot := 0
 var _sec_slot := 0
 
 
@@ -377,19 +378,20 @@ static func _consumable_slot(ship: Ship, type: int) -> int:
 func _ship_static(ship: Ship) -> Array:
 	var mv = ship.movement_controller
 	var ac = ship.artillery_controller
+	var has_guns: bool = ac != null and not ac.guns.is_empty()
 	var rev: float = mv._p().reverse_speed_ratio if mv else 0.5
 	var cp: ConcealmentParams = ship.concealment.params.p() as ConcealmentParams if ship.concealment and ship.concealment.params else null
-	var g: Dictionary = NavigationMapManager.reach_gun(ship)
+	var g: Dictionary = NavigationMapManager.reach_gun(ship) if has_guns else {}
 	return [mv.max_speed if mv else 0.0, mv.ship_length if mv else 200.0, mv.ship_beam if mv else 20.0,
-		float(ship.ship_class), ac.get_params()._range if ac else 0.0, ship.health_controller.max_hp, rev,
+		float(ship.ship_class), ac.get_params()._range if has_guns else 0.0, ship.health_controller.max_hp, rev,
 		(mv.ship_height - mv.ship_draft) if mv else 10.0, mv._p().turning_circle_radius if mv else 500.0,
 		cp.air_radius if cp else 2500.0, cp.torpedo_detection_multiplier if cp else 1.0,
 		cp.torpedo_detection_range_override if cp else -1.0,
 		cp.radius if cp else 0.0, server._latent_force_spot_reach(ship),
 		g.get("speed", 0.0), g.get("drag", 0.0), g.get("gun_h", 0.0), cp,
-		ac.get_params().reload_time if ac else 0.0, float(GunneryModel.barrels(ac.guns)) if ac else 0.0,
-		_shell_damage(ac, 0), _shell_damage(ac, 1)] + _sec_static(ship) + _torp_static(ship) \
-		+ [BotBehavior.guns_bear_aspect(ship) if ac else 90.0, mv._p().rudder_response_time if mv else 5.0]
+		ac.get_params().reload_time if has_guns else 0.0, float(GunneryModel.barrels(ac.guns)) if has_guns else 0.0,
+		_shell_damage(ac, 0) if has_guns else 0.0, _shell_damage(ac, 1) if has_guns else 0.0] + _sec_static(ship) + _torp_static(ship) \
+		+ [BotBehavior.guns_bear_aspect(ship) if has_guns else 90.0, mv._p().rudder_response_time if mv else 5.0]
 
 
 ## [range, speed m/s, damage, reload, tubes per launcher, detection, seconds to bring tubes to bear]; zeros without.
@@ -441,7 +443,7 @@ static var _sec_cache: Dictionary = {}
 ## BotBehavior.brawler(): secondaries at half their range on a hull like ours rival the mains.
 static func _brawler(ship: Ship) -> bool:
 	var sec := _sec_static(ship)
-	if float(sec[1]) <= 0.0 or ship.artillery_controller == null:
+	if float(sec[1]) <= 0.0 or ship.artillery_controller == null or ship.artillery_controller.guns.is_empty():
 		return false
 	var r: float = float(sec[0]) * 0.5
 	var mains: float = SkillStance._expected(ship, ship, r, BotBehavior.guns_bear_aspect(ship)).x
@@ -530,7 +532,7 @@ func _push_ships(now: float) -> void:
 		_data[o + 43] = cp.bloom_duration if cp else 0.0
 		_data[o + 44] = 1.0 if s.concealment != null and s.concealment.bloom_value > 0.0 else 0.0
 		_data[o + 45] = s.concealment.last_fired_time if s.concealment != null else -1e9
-		var aim: Vector3 = s.artillery_controller.aim_point if s.artillery_controller != null else Vector3.INF
+		var aim: Vector3 = s.artillery_controller.aim_point if s.artillery_controller != null and not s.artillery_controller.guns.is_empty() else Vector3.INF
 		_aims[i] = Vector2(aim.x, aim.z)
 		i += 1
 	_ids.resize(i)
@@ -564,35 +566,44 @@ static func _sensor_held(t: TeamState, s: Ship) -> bool:
 
 ## Point-table keys and loading (PointTables), the v4 solver never involved.
 func _push_pairs(now: float) -> void:
+	var n := _ships.size()
+	if n == 0:
+		return
 	var budget := PAIR_SLOTS_PER_FRAME
 	var all_tried := true
-	for slot in _ships.size():
-		var me := _ships[slot]
+	for _k in n:
+		var slot := _pair_slot % n
 		if _pairs_done.has(slot):
+			_pair_slot = (slot + 1) % n
 			continue
+		var me := _ships[slot]
 		if not is_instance_valid(me) or not me.is_alive():
 			_pairs_done[slot] = true
+			_pair_slot = (slot + 1) % n
 			continue
 		if budget == 0:
 			all_tried = false
 			break
 		budget -= 1
+		_pair_slot = (slot + 1) % n
 		var missing := false
-		var gp: GunParams = me.artillery_controller.get_params()
+		if me.artillery_controller != null and not me.artillery_controller.guns.is_empty():
+			var gp: GunParams = me.artillery_controller.get_params()
+			for t: Ship in server.get_all_ships():
+				if t.team == null or t.team.team_id == me.team.team_id or not t.is_alive():
+					continue
+				if world.has_pair(slot, t.get_instance_id()):
+					continue
+				var ap := PointTables.table_key(me, t, 0) if gp.shell1 != null else ""
+				var he := PointTables.table_key(me, t, 1) if gp.shell2 != null else ""
+				if (gp.shell1 != null and ap == "") or (gp.shell2 != null and he == ""):
+					missing = true
+					continue
+				var raw: float = GunneryModel.raw_fire_chance(gp.shell2, t) if gp.shell2 != null else 0.0
+				world.set_pair(slot, t.get_instance_id(), ap, he, raw)
 		for t: Ship in server.get_all_ships():
-			if t.team == null or t.team.team_id == me.team.team_id or not t.is_alive():
-				continue
-			if world.has_pair(slot, t.get_instance_id()):
-				continue
-			var ap := PointTables.table_key(me, t, 0) if gp.shell1 != null else ""
-			var he := PointTables.table_key(me, t, 1) if gp.shell2 != null else ""
-			if (gp.shell1 != null and ap == "") or (gp.shell2 != null and he == ""):
-				missing = true
-				continue
-			var raw: float = GunneryModel.raw_fire_chance(gp.shell2, t) if gp.shell2 != null else 0.0
-			world.set_pair(slot, t.get_instance_id(), ap, he, raw)
-		for t: Ship in server.get_all_ships():
-			if t.team == null or t.team.team_id == me.team.team_id or not t.is_alive() or t.artillery_controller == null:
+			if t.team == null or t.team.team_id == me.team.team_id or not t.is_alive() \
+					or t.artillery_controller == null or t.artillery_controller.guns.is_empty():
 				continue
 			if world.has_threat(slot, t.get_instance_id()):
 				continue
