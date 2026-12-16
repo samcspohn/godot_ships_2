@@ -1,7 +1,15 @@
 use godot::prelude::*;
 
 use super::NavigationMap;
-use crate::nav::types::RayResult;
+use crate::nav::navigator::hull::touch_reach;
+use crate::nav::types::{RayResult, ShipParams};
+
+#[derive(Clone, Copy)]
+pub(crate) enum MarginContact {
+    None,
+    Near,
+    Touch(Vector2),
+}
 
 impl NavigationMap {
     pub(crate) fn sample_bilinear(&self, gx: f32, gz: f32) -> f32 {
@@ -9,18 +17,22 @@ impl NavigationMap {
         let gx = 0.0f32.max(gx.min(self.grid_width as f32 - 1.0));
         let gz = 0.0f32.max(gz.min(self.grid_height as f32 - 1.0));
 
-        let x0 = gx.floor() as i32;
-        let z0 = gz.floor() as i32;
+        let x0 = gx as i32;
+        let z0 = gz as i32;
         let x1 = (x0 + 1).min(self.grid_width - 1);
         let z1 = (z0 + 1).min(self.grid_height - 1);
 
         let fx = gx - x0 as f32;
         let fz = gz - z0 as f32;
 
-        let v00 = self.get_cell(x0, z0);
-        let v10 = self.get_cell(x1, z0);
-        let v01 = self.get_cell(x0, z1);
-        let v11 = self.get_cell(x1, z1);
+        let w = self.grid_width as usize;
+        let r0 = z0 as usize * w;
+        let r1 = z1 as usize * w;
+        let g = &self.sdf_grid;
+        let v00 = g[r0 + x0 as usize];
+        let v10 = g[r0 + x1 as usize];
+        let v01 = g[r1 + x0 as usize];
+        let v11 = g[r1 + x1 as usize];
 
         let v0 = v00 * (1.0 - fx) + v10 * fx;
         let v1 = v01 * (1.0 - fx) + v11 * fx;
@@ -32,18 +44,21 @@ impl NavigationMap {
         let gx = 0.0f32.max(gx.min(self.grid_width as f32 - 1.0));
         let gz = 0.0f32.max(gz.min(self.grid_height as f32 - 1.0));
 
-        let x0 = gx.floor() as i32;
-        let z0 = gz.floor() as i32;
+        let x0 = gx as i32;
+        let z0 = gz as i32;
         let x1 = (x0 + 1).min(self.grid_width - 1);
         let z1 = (z0 + 1).min(self.grid_height - 1);
 
         let fx = gx - x0 as f32;
         let fz = gz - z0 as f32;
 
-        let v00 = grid[(z0 * self.grid_width + x0) as usize];
-        let v10 = grid[(z0 * self.grid_width + x1) as usize];
-        let v01 = grid[(z1 * self.grid_width + x0) as usize];
-        let v11 = grid[(z1 * self.grid_width + x1) as usize];
+        let w = self.grid_width as usize;
+        let r0 = z0 as usize * w;
+        let r1 = z1 as usize * w;
+        let v00 = grid[r0 + x0 as usize];
+        let v10 = grid[r0 + x1 as usize];
+        let v01 = grid[r1 + x0 as usize];
+        let v11 = grid[r1 + x1 as usize];
 
         let v0 = v00 * (1.0 - fx) + v10 * fx;
         let v1 = v01 * (1.0 - fx) + v11 * fx;
@@ -128,15 +143,268 @@ impl NavigationMap {
     }
 
     /// Negative where a keel of `draft` m touches; inside the deepest keel's band but clear of this one, 0.
+    #[inline]
     pub(crate) fn hull_ground(&self, draft: f32, x: f32, z: f32) -> f32 {
-        let d = self.ground_distance(x, z);
-        if d >= 0.0 || draft <= 0.0 || self.ground_grid.is_empty() {
+        if self.ground_grid.is_empty() {
+            return self.get_distance_impl(x, z);
+        }
+        let (gx, gz) = self.world_to_grid(x, z);
+        let gw = self.grid_width;
+        let gh = self.grid_height;
+        if !(gx >= 0.0 && gz >= 0.0 && gx < gw as f32 && gz < gh as f32) {
+            return self.get_distance_impl(x, z);
+        }
+        let gx = gx.min((gw - 1) as f32);
+        let gz = gz.min((gh - 1) as f32);
+        let x0 = gx as i32;
+        let z0 = gz as i32;
+        let x1 = (x0 + 1).min(gw - 1) as usize;
+        let z1 = (z0 + 1).min(gh - 1) as usize;
+        let fx = gx - x0 as f32;
+        let fz = gz - z0 as f32;
+        let w = gw as usize;
+        let r0 = z0 as usize * w;
+        let r1 = z1 * w;
+        let x0u = x0 as usize;
+        let gg = &self.ground_grid;
+        let v0 = gg[r0 + x0u] * (1.0 - fx) + gg[r0 + x1] * fx;
+        let v1 = gg[r1 + x0u] * (1.0 - fx) + gg[r1 + x1] * fx;
+        let d = v0 * (1.0 - fz) + v1 * fz;
+        if d >= 0.0 || draft <= 0.0 {
             return d;
         }
-        match self.in_grid(x, z) {
-            Some((gx, gz)) if self.sample_grid_bilinear(&self.floor_grid, gx, gz) <= -draft => 0.0,
-            _ => d,
+        let fg = &self.floor_grid;
+        let f0 = fg[r0 + x0u] * (1.0 - fx) + fg[r0 + x1] * fx;
+        let f1 = fg[r1 + x0u] * (1.0 - fx) + fg[r1 + x1] * fx;
+        if f0 * (1.0 - fz) + f1 * fz <= -draft { 0.0 } else { d }
+    }
+
+    #[inline(always)]
+    fn hull_ground_interior(&self, draft: f32, gx: f32, gz: f32) -> f32 {
+        let x0 = gx as usize;
+        let z0 = gz as usize;
+        let fx = gx - x0 as f32;
+        let fz = gz - z0 as f32;
+        let w = self.grid_width as usize;
+        let r0 = z0 * w + x0;
+        let r1 = r0 + w;
+        let gg = &self.ground_grid;
+        let v0 = gg[r0] * (1.0 - fx) + gg[r0 + 1] * fx;
+        let v1 = gg[r1] * (1.0 - fx) + gg[r1 + 1] * fx;
+        let d = v0 * (1.0 - fz) + v1 * fz;
+        if d >= 0.0 || draft <= 0.0 {
+            return d;
         }
+        let fg = &self.floor_grid;
+        let f0 = fg[r0] * (1.0 - fx) + fg[r0 + 1] * fx;
+        let f1 = fg[r1] * (1.0 - fx) + fg[r1 + 1] * fx;
+        if f0 * (1.0 - fz) + f1 * fz <= -draft { 0.0 } else { d }
+    }
+
+    #[inline]
+    fn hull_box_in_interior(&self, pos: Vector2, p: &ShipParams, inv_cell: f32) -> Option<(f32, f32)> {
+        if self.ground_grid.is_empty() {
+            return None;
+        }
+        let gx = (pos.x - self.min_x) * inv_cell;
+        let gz = (pos.y - self.min_z) * inv_cell;
+        let pad = (0.5 * (p.ship_length + p.ship_beam)) * inv_cell + 0.5;
+        if gx >= pad && gz >= pad && gx < (self.grid_width - 1) as f32 - pad && gz < (self.grid_height - 1) as f32 - pad {
+            Some((gx, gz))
+        } else {
+            None
+        }
+    }
+
+    /// True if any hull outline point has `hull_ground < margin` (early-exits, zero gradients).
+    pub(crate) fn hull_touches_fwd(&self, draft: f32, pos: Vector2, fwd: Vector2, p: &ShipParams, margin: f32) -> bool {
+        let d0 = self.hull_ground(draft, pos.x, pos.y);
+        if d0 > touch_reach(p) + margin {
+            return false;
+        }
+        let len = p.ship_length;
+        let half_len = len * 0.5;
+        let r = Vector2::new(-fwd.y, fwd.x) * (p.ship_beam * 0.5);
+        let inv_cell = 1.0 / self.cell_size;
+        if let Some((gx0, gz0)) = self.hull_box_in_interior(pos, p, inv_cell) {
+            let hx = fwd.x * half_len * inv_cell;
+            let hz = fwd.y * half_len * inv_cell;
+            if self.hull_ground_interior(draft, gx0 + hx, gz0 + hz) < margin
+                || self.hull_ground_interior(draft, gx0 - hx, gz0 - hz) < margin
+            {
+                return true;
+            }
+            let rx = r.x * inv_cell;
+            let rz = r.y * inv_cell;
+            let sx = fwd.x * (len * 0.125) * inv_cell;
+            let sz = fwd.y * (len * 0.125) * inv_cell;
+            let mut ax = gx0 - hx;
+            let mut az = gz0 - hz;
+            for _ in 0..9 {
+                if self.hull_ground_interior(draft, ax + rx, az + rz) < margin
+                    || self.hull_ground_interior(draft, ax - rx, az - rz) < margin
+                {
+                    return true;
+                }
+                ax += sx;
+                az += sz;
+            }
+            return false;
+        }
+        let bow = pos + fwd * half_len;
+        let stern = pos - fwd * half_len;
+        if self.hull_ground(draft, bow.x, bow.y) < margin || self.hull_ground(draft, stern.x, stern.y) < margin {
+            return true;
+        }
+        let step = fwd * (len * 0.125);
+        let mut along = stern;
+        for _ in 0..9 {
+            let a = along + r;
+            if self.hull_ground(draft, a.x, a.y) < margin {
+                return true;
+            }
+            let b = along - r;
+            if self.hull_ground(draft, b.x, b.y) < margin {
+                return true;
+            }
+            along += step;
+        }
+        false
+    }
+
+    /// Deepest outline contact with `hull_ground < 0` given pre-sampled `centre_d` (1 gradient max).
+    pub(crate) fn hull_contact_from_centre(&self, draft: f32, pos: Vector2, fwd: Vector2, p: &ShipParams, centre_d: f32) -> Option<(Vector2, Vector2)> {
+        if centre_d > touch_reach(p) {
+            return None;
+        }
+        let (min_d, best_q) = self.scan_outline_min(draft, pos, fwd, p, 0.0);
+        if min_d < 0.0 {
+            let n = self.ground_gradient(best_q.x, best_q.y);
+            Some((pos - (best_q - n * min_d), n))
+        } else {
+            None
+        }
+    }
+
+    /// Single-pass land + scrape-margin contact for search_steering (1 outline scan, 1 gradient max).
+    pub(crate) fn hull_contact_and_margin(
+        &self,
+        draft: f32,
+        pos: Vector2,
+        fwd: Vector2,
+        p: &ShipParams,
+        margin: f32,
+        need_margin_normal: bool,
+    ) -> (Option<(Vector2, Vector2)>, MarginContact) {
+        let d0 = self.hull_ground(draft, pos.x, pos.y);
+        let treach = touch_reach(p);
+        if d0 > treach + margin {
+            return (None, MarginContact::None);
+        }
+        if d0 > treach {
+            if !need_margin_normal {
+                let hit = self.hull_touches_fwd(draft, pos, fwd, p, margin);
+                return (None, if hit { MarginContact::Near } else { MarginContact::None });
+            }
+            let (min_d, best_q) = self.scan_outline_min(draft, pos, fwd, p, margin);
+            return if min_d < margin {
+                (None, MarginContact::Touch(self.ground_gradient(best_q.x, best_q.y)))
+            } else {
+                (None, MarginContact::None)
+            };
+        }
+        let (min_d, best_q) = self.scan_outline_min(draft, pos, fwd, p, margin);
+        if min_d < 0.0 {
+            let n = self.ground_gradient(best_q.x, best_q.y);
+            (Some((pos - (best_q - n * min_d), n)), MarginContact::None)
+        } else if min_d < margin {
+            if need_margin_normal {
+                (None, MarginContact::Touch(self.ground_gradient(best_q.x, best_q.y)))
+            } else {
+                (None, MarginContact::Near)
+            }
+        } else {
+            (None, MarginContact::None)
+        }
+    }
+
+    #[inline]
+    fn scan_outline_min(&self, draft: f32, pos: Vector2, fwd: Vector2, p: &ShipParams, init: f32) -> (f32, Vector2) {
+        let len = p.ship_length;
+        let half_len = len * 0.5;
+        let r = Vector2::new(-fwd.y, fwd.x) * (p.ship_beam * 0.5);
+        let mut min_d = init;
+        let mut best_q = pos;
+        let inv_cell = 1.0 / self.cell_size;
+        if let Some((gx0, gz0)) = self.hull_box_in_interior(pos, p, inv_cell) {
+            let hx = fwd.x * half_len * inv_cell;
+            let hz = fwd.y * half_len * inv_cell;
+            let rx = r.x * inv_cell;
+            let rz = r.y * inv_cell;
+            let sx = fwd.x * (len * 0.125) * inv_cell;
+            let sz = fwd.y * (len * 0.125) * inv_cell;
+            let mut ax = gx0 - hx;
+            let mut az = gz0 - hz;
+            let mut best_g = (gx0, gz0);
+            for _ in 0..9 {
+                let d1 = self.hull_ground_interior(draft, ax + rx, az + rz);
+                if d1 < min_d {
+                    min_d = d1;
+                    best_g = (ax + rx, az + rz);
+                }
+                let d2 = self.hull_ground_interior(draft, ax - rx, az - rz);
+                if d2 < min_d {
+                    min_d = d2;
+                    best_g = (ax - rx, az - rz);
+                }
+                ax += sx;
+                az += sz;
+            }
+            let db = self.hull_ground_interior(draft, gx0 + hx, gz0 + hz);
+            if db < min_d {
+                min_d = db;
+                best_g = (gx0 + hx, gz0 + hz);
+            }
+            let ds = self.hull_ground_interior(draft, gx0 - hx, gz0 - hz);
+            if ds < min_d {
+                min_d = ds;
+                best_g = (gx0 - hx, gz0 - hz);
+            }
+            if min_d < init {
+                best_q = Vector2::new(self.min_x + best_g.0 * self.cell_size, self.min_z + best_g.1 * self.cell_size);
+            }
+            return (min_d, best_q);
+        }
+        let step = fwd * (len * 0.125);
+        let stern = pos - fwd * half_len;
+        let mut along = stern;
+        for _ in 0..9 {
+            let a = along + r;
+            let d1 = self.hull_ground(draft, a.x, a.y);
+            if d1 < min_d {
+                min_d = d1;
+                best_q = a;
+            }
+            let b = along - r;
+            let d2 = self.hull_ground(draft, b.x, b.y);
+            if d2 < min_d {
+                min_d = d2;
+                best_q = b;
+            }
+            along += step;
+        }
+        let bow = pos + fwd * half_len;
+        let db = self.hull_ground(draft, bow.x, bow.y);
+        if db < min_d {
+            min_d = db;
+            best_q = bow;
+        }
+        let ds = self.hull_ground(draft, stern.x, stern.y);
+        if ds < min_d {
+            min_d = ds;
+            best_q = stern;
+        }
+        (min_d, best_q)
     }
 
     /// `hull_ground` with the outward normal where it touches.
@@ -145,7 +413,32 @@ impl NavigationMap {
         (d, if d < 0.0 { self.ground_gradient(x, z) } else { Vector2::ZERO })
     }
 
+    #[inline]
     pub(crate) fn ground_gradient(&self, x: f32, z: f32) -> Vector2 {
+        if !self.ground_grid.is_empty() {
+            let inv = 1.0 / self.cell_size;
+            let gx = (x - self.min_x) * inv;
+            let gz = (z - self.min_z) * inv;
+            if gx >= 0.5 && gz >= 0.5 && gx < (self.grid_width - 1) as f32 - 0.5 && gz < (self.grid_height - 1) as f32 - 0.5 {
+                let sample = |ux: f32, uz: f32| -> f32 {
+                    let x0 = ux as usize;
+                    let z0 = uz as usize;
+                    let fx = ux - x0 as f32;
+                    let fz = uz - z0 as f32;
+                    let w = self.grid_width as usize;
+                    let r0 = z0 * w + x0;
+                    let r1 = r0 + w;
+                    let gg = &self.ground_grid;
+                    let v0 = gg[r0] * (1.0 - fx) + gg[r0 + 1] * fx;
+                    let v1 = gg[r1] * (1.0 - fx) + gg[r1 + 1] * fx;
+                    v0 * (1.0 - fz) + v1 * fz
+                };
+                return Vector2::new(
+                    sample(gx + 0.5, gz) - sample(gx - 0.5, gz),
+                    sample(gx, gz + 0.5) - sample(gx, gz - 0.5),
+                ).normalized_or_zero();
+            }
+        }
         let h = self.cell_size * 0.5;
         Vector2::new(self.ground_distance(x + h, z) - self.ground_distance(x - h, z),
             self.ground_distance(x, z + h) - self.ground_distance(x, z - h)).normalized_or_zero()

@@ -60,7 +60,7 @@ impl Layout {
     }
 }
 
-fn or_span(dst: &mut [u64], a: usize, b: usize, src: impl Fn(usize) -> u64) {
+pub(crate) fn or_span(dst: &mut [u64], a: usize, b: usize, src: impl Fn(usize) -> u64) {
     let (wa, wb) = (a / 64, (b - 1) / 64);
     for w in wa..=wb {
         let lo = if w == wa { a % 64 } else { 0 };

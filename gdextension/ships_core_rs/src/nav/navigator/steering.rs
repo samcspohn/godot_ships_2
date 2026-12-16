@@ -8,7 +8,7 @@ use super::{
     ShipNavigator, SteerCache, SteeringChoice, ThreatEval, DODGE_COMMITMENT_BIAS, DODGE_COMMITMENT_DURATION,
     PARKED_SPEED_THRESHOLD, SOFT_TERRAIN_PENALTY, TORPEDO_VIRTUAL_CALIBER,
 };
-use crate::nav::types::{angle_difference, clamp_f, lerp_f, move_toward_f, normalize_angle, ArcPoint, DynamicObstacle};
+use crate::nav::types::{angle_difference, clamp_f, lerp_f, move_toward_f, normalize_angle, ArcPoint};
 
 /// A cached plan is searched again after this long, or once the hull leaves its arc by STEER_REUSE_DRIFT_M / _RAD.
 const STEER_REUSE_MAX_S: f32 = 1.0;
@@ -30,74 +30,119 @@ const RAM_TIER_S: f32 = 1000.0;
 /// Floor of the charge for putting the rudder over the other way (its travel time): with the goal astern both sides score alike.
 pub(crate) const RUDDER_FLIP_PENALTY_S: f32 = 3.0;
 
+#[derive(Clone, Copy)]
+pub(crate) struct TorpObs {
+    pos: Vector2,
+    vel: Vector2,
+    speed: f32,
+    radius: f32,
+}
+
 impl ShipNavigator {
+    fn collect_torpedoes(&self) -> Vec<TorpObs> {
+        let mut torps = Vec::new();
+        for o in self.obstacles.values() {
+            if o.is_torpedo() {
+                let speed = o.velocity.length();
+                if speed >= 1.0 {
+                    torps.push(TorpObs { pos: o.position, vel: o.velocity, speed, radius: o.radius });
+                }
+            }
+        }
+        torps
+    }
+
     /// Torpedo hits along an arc; shells are stance's business.
     pub(crate) fn score_arc_torpedo_threat(&self, arc: &[ArcPoint], end_speed: f32) -> ThreatEval {
+        let torps = self.collect_torpedoes();
+        if torps.is_empty() {
+            return ThreatEval::default();
+        }
+        let mut track = Vec::new();
+        self.score_arc_torpedo_threat_with(&torps, &mut track, arc, end_speed)
+    }
+
+    fn score_arc_torpedo_threat_with(
+        &self,
+        torps: &[TorpObs],
+        track: &mut Vec<(Vector2, f32, f32, f32)>,
+        arc: &[ArcPoint],
+        end_speed: f32,
+    ) -> ThreatEval {
         let mut result = ThreatEval::default();
-        if arc.len() < 2 {
+        if arc.len() < 2 || torps.is_empty() {
             return result;
         }
 
-        // Ship half-extents for OBB test
-        let hsl = self.params.ship_length * 0.5; // half-length (bow/stern)
-        let hsb = self.params.ship_beam * 0.5; // half-beam (port/starboard)
+        let hsl = self.params.ship_length * 0.5;
+        let hsb = self.params.ship_beam * 0.5;
 
-        // =========================================================
-        // TORPEDOES - swept test
-        //
-        // Between consecutive samples the torpedo's path in the ship's frame is
-        // treated as a segment and clipped against the hull box grown by the
-        // torpedo's radius. Point samples seconds apart missed nearly every
-        // torpedo crossing the beam. Past the arc the ship runs on along its last
-        // heading while its speed ramps toward `end_speed`, so a throttle chop
-        // that lets a spread pass ahead is credited.
-        // =========================================================
         const MAX_EXT_TIME: f32 = 90.0;
         const EXT_DT: f32 = 0.5;
         let last = *arc.last().unwrap();
         let horizon = MAX_EXT_TIME.max(last.time) + EXT_DT;
-        // 1.5x: hull speed briefly overshoots max_speed in the model.
         let ship_run = 1.5 * self.params.max_speed.abs() * horizon + hsl + hsb;
-        let torps: Vec<&DynamicObstacle> = self
-            .obstacles
-            .values()
-            .filter(|o| {
-                let v = o.velocity.length();
-                o.is_torpedo() && v >= 1.0 && (o.position - arc[0].position).length() <= v * horizon + ship_run + 2.0 * o.radius
-            })
-            .collect();
-        if torps.is_empty() {
-            return result;
-        }
-        let cal_weight = (TORPEDO_VIRTUAL_CALIBER * TORPEDO_VIRTUAL_CALIBER) / (200.0 * 200.0);
-        let speed_rate = self.params.max_speed / self.params.acceleration_time.max(0.1);
-        // Arc points are seconds apart; one segment in the turning frame sweeps a receding torpedo back across the hull.
-        // (position, sin heading, cos heading, time)
-        let mut track: Vec<(Vector2, f32, f32, f32)> = Vec::with_capacity(2 * (horizon / EXT_DT) as usize + arc.len());
-        track.push((arc[0].position, arc[0].heading.sin(), arc[0].heading.cos(), arc[0].time));
-        for w in arc.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            let n = ((b.time - a.time) / EXT_DT).ceil().max(1.0) as usize;
-            let dh = angle_difference(a.heading, b.heading);
-            for j in 1..=n {
-                let s = j as f32 / n as f32;
-                let h = normalize_angle(a.heading + dh * s);
-                track.push((a.position.lerp(b.position, s), h.sin(), h.cos(), lerp_f(a.time, b.time, s)));
+        let start_pos = arc[0].position;
+
+        let mut any_near = false;
+        for o in torps {
+            let max_d = o.speed * horizon + ship_run + 2.0 * o.radius;
+            if (o.pos - start_pos).length_squared() <= max_d * max_d {
+                any_near = true;
+                break;
             }
         }
-        let (fx, fz) = (last.heading.sin(), last.heading.cos());
+        if !any_near {
+            return result;
+        }
+
+        let cal_weight = (TORPEDO_VIRTUAL_CALIBER * TORPEDO_VIRTUAL_CALIBER) / (200.0 * 200.0);
+        let speed_rate = self.params.max_speed / self.params.acceleration_time.max(0.1);
+        track.clear();
+        let (s0, c0) = arc[0].heading.sin_cos();
+        track.push((start_pos, s0, c0, arc[0].time));
+        for w in arc.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let dh = angle_difference(a.heading, b.heading);
+            if dh.abs() < 0.02 && (a.speed - b.speed).abs() < 0.5 {
+                let (sb, cb) = b.heading.sin_cos();
+                track.push((b.position, sb, cb, b.time));
+            } else {
+                let n = ((b.time - a.time) / EXT_DT).ceil().max(1.0) as usize;
+                let inv_n = 1.0 / n as f32;
+                for j in 1..=n {
+                    let s = j as f32 * inv_n;
+                    let h = normalize_angle(a.heading + dh * s);
+                    let (sh, ch) = h.sin_cos();
+                    track.push((a.position.lerp(b.position, s), sh, ch, lerp_f(a.time, b.time, s)));
+                }
+            }
+        }
+        let (fx, fz) = last.heading.sin_cos();
+        let fwd = Vector2::new(fx, fz);
         let (mut pos, mut speed, mut t) = (last.position, last.speed, last.time);
         while t < MAX_EXT_TIME {
-            speed = move_toward_f(speed, end_speed, EXT_DT * speed_rate);
-            pos += Vector2::new(fx, fz) * speed * EXT_DT;
-            t += EXT_DT;
+            if (speed - end_speed).abs() <= 1e-4 {
+                pos += fwd * end_speed * (MAX_EXT_TIME - t);
+                track.push((pos, fx, fz, MAX_EXT_TIME));
+                break;
+            }
+            let dt = EXT_DT.min(MAX_EXT_TIME - t);
+            speed = move_toward_f(speed, end_speed, dt * speed_rate);
+            pos += fwd * speed * dt;
+            t += dt;
             track.push((pos, fx, fz, t));
         }
-        let local = |torp: &DynamicObstacle, (p, fx, fz, t): (Vector2, f32, f32, f32)| -> Vector2 {
-            let rel = torp.position + torp.velocity * t - p;
+
+        let local = |torp: &TorpObs, (p, fx, fz, t): (Vector2, f32, f32, f32)| -> Vector2 {
+            let rel = torp.pos + torp.vel * t - p;
             Vector2::new(rel.x * fx + rel.y * fz, rel.x * fz - rel.y * fx)
         };
         for obs in torps {
+            let max_d = obs.speed * horizon + ship_run + 2.0 * obs.radius;
+            if (obs.pos - start_pos).length_squared() > max_d * max_d {
+                continue;
+            }
             let (hx, hy) = (hsl + obs.radius, hsb + obs.radius);
             let mut prev = local(obs, track[0]);
             if prev.x.abs() <= hx && prev.y.abs() <= hy {
@@ -119,15 +164,14 @@ impl ShipNavigator {
     }
 
     /// Mean travel direction of the torpedoes that will reach us, nearest weighted most.
-    fn torpedo_track(&self) -> Option<Vector2> {
+    fn torpedo_track(&self, torps: &[TorpObs]) -> Option<Vector2> {
         let mut sum = Vector2::ZERO;
-        for o in self.obstacles.values().filter(|o| o.is_torpedo()) {
-            let speed = o.velocity.length();
-            let to_us = self.state.position - o.position;
-            if speed < 1.0 || o.velocity.dot(to_us) <= 0.0 {
+        for o in torps {
+            let to_us = self.state.position - o.pos;
+            if o.vel.dot(to_us) <= 0.0 {
                 continue;
             }
-            sum += o.velocity / speed / (1.0 + to_us.length() / 1000.0);
+            sum += o.vel / o.speed / (1.0 + to_us.length() / 1000.0);
         }
         (sum.length() > 1e-3).then(|| sum.normalized())
     }
@@ -193,10 +237,11 @@ impl ShipNavigator {
         // open water hundreds of metres from land.)
         let terrain_safe = sdf_here > lookahead + hard_clearance;
 
-        // Torpedoes only: ships come from the registry (steer_around_ships).
-        // 90 s of torpedo travel so the ship begins dodging well before impact.
-        let torpedo_near = self.obstacles.values().any(|o| {
-            o.is_torpedo() && (o.position - self.state.position).length() < o.velocity.length() * 90.0 + self.params.ship_length
+        let torps = self.collect_torpedoes();
+        let torpedoes_present = !torps.is_empty();
+        let torpedo_near = torps.iter().any(|o| {
+            let r = o.speed * 90.0 + self.params.ship_length;
+            (o.pos - self.state.position).length_squared() < r * r
         });
 
         if !torpedo_near {
@@ -228,12 +273,6 @@ impl ShipNavigator {
             wp_target = self.current_path.waypoints[self.current_wp_index as usize];
         }
 
-        // wp_is_virtual: score by heading alignment only when the ship is truly
-        // AT the steering target (within arrived_radius ~= 2 x ship_beam).
-        // Using TCR or path_exhausted as the trigger caused heading-only scoring
-        // when the destination was still far away and perpendicular, making
-        // reverse candidates (half the turn-around time of a forward circle)
-        // beat correct forward turns.
         let mut wp_is_virtual = false;
         {
             let arrived_r = self.target.hold_radius.max(self.params.ship_beam * 2.0);
@@ -242,23 +281,7 @@ impl ShipNavigator {
             }
         }
 
-        // --- Ship forward vector (used for obstacle hitter check) ---
         let our_fwd = Vector2::new(self.state.heading.sin(), self.state.heading.cos());
-
-        // --- Build candidate list ---
-        struct Candidate {
-            rudder: f32,
-            throttle: i32,
-            /// Hold the rudder until the bow bears on this point instead of the waypoint.
-            aim: Option<Vector2>,
-            /// Seconds the command is held past bow-on before the follower takes over.
-            hold: f32,
-        }
-
-        // Any torpedo in the obstacle set puts the candidate list into override
-        // shape.  Cheap superset of "a torpedo actually threatens an arc" -- the
-        // real test needs the simulated arcs, which do not exist yet.
-        let torpedoes_present = self.obstacles.values().any(|o| o.is_torpedo());
 
         self.steer_why = "other";
         self.steer_costs = (f32::INFINITY, f32::INFINITY);
@@ -280,10 +303,100 @@ impl ShipNavigator {
             return choice;
         }
 
+        // --- Simulation parameters ---
+        let turn_circumference = 2.0f32 * (PI as f32) * self.params.turning_circle_radius;
+        let sim_lookahead = turn_circumference.max(lookahead * 2.0);
+        let sim_max_time: f32 = 120.0;
+        const HEADING_ALIGN_THRESH: f32 = 0.087; // ~5 degrees
+
+        let route: Vec<Vector2> = if self.path_valid && self.current_wp_index < self.current_path.waypoints.len() as i32 {
+            self.current_path.waypoints[self.current_wp_index as usize..].to_vec()
+        } else {
+            vec![self.target.position]
+        };
+        let follow_throttle = if desired_throttle == 0 { 1 } else { desired_throttle };
+        let has_heading_weight = self.target.heading_weight > 0.001;
+        let mut heading_vp = Vector2::ZERO;
+        if has_heading_weight {
+            let th = self.target.heading;
+            heading_vp = self.state.position + Vector2::new(th.sin(), th.cos()) * 10000.0;
+        }
+        let heading_aim = (self.target.heading_weight > 0.5).then_some(heading_vp);
+
+        let mut track: Vec<(Vector2, f32, f32, f32)> = Vec::new();
+
+        // Gate torpedo override on the ship's normal navigation arc when not mid-dodge.
+        if terrain_safe && torpedoes_present && self.dodge_commitment_timer <= 0.0 {
+            let (arc, end_speed) = if wp_is_virtual {
+                let a = match heading_aim {
+                    Some(aim) => self.predict_arc_to_heading(desired_rudder, desired_throttle, aim, sim_lookahead, sim_max_time, false),
+                    None => self.predict_arc_internal(desired_rudder, desired_throttle, self.params.turning_circle_radius * 1.5),
+                };
+                (a, self.throttle_to_speed(desired_throttle))
+            } else {
+                let ro = self.rollout(None, &route, desired_rudder, desired_throttle, FOLLOW_NOW, heading_aim, follow_throttle);
+                (ro.points, self.throttle_to_speed(follow_throttle))
+            };
+            if self.score_arc_torpedo_threat_with(&torps, &mut track, &arc, end_speed).torpedo_score <= 0.0 {
+                self.torpedo_override_active = false;
+                self.dodge_committed_rudder = 0.0;
+                self.dodge_commitment_timer = 0.0;
+                self.steer_why = "safe";
+                self.set_winning_arc(arc, desired_rudder, desired_throttle);
+                self.perf_last_steering_candidates_total = 1;
+                self.perf_last_steering_candidates_simulated = 1;
+                self.perf_last_steering_terrain_rejects = 0;
+                self.perf_last_steering_short_arc_rejects = 0;
+                self.perf_last_steering_arc_points_simulated = self.winning_arc.len() as i32;
+                return result;
+            }
+        }
+
+        let search_goal = if self.search_off {
+            None
+        } else if self.target.heading_weight > 0.5 {
+            self.search_heading.then_some(Goal::Heading(self.target.heading))
+        } else if wp_is_virtual && desired_throttle == 0 {
+            self.search_heading.then_some(Goal::Stop)
+        } else {
+            Some(Goal::Route)
+        };
+        let goal = if torpedoes_present && self.dodge_commitment_timer > 0.0 { None } else { search_goal };
+        self.steer_goal = match (search_goal, torpedoes_present) {
+            (_, true) => "torp",
+            (Some(Goal::Heading(_)), _) => "heading",
+            (Some(Goal::Stop), _) => "stop",
+            (Some(Goal::Route), _) => "route",
+            (None, _) if self.target.heading_weight > 0.5 => "heading_old",
+            (None, _) if self.search_off && !(wp_is_virtual && desired_throttle == 0) => "route_old",
+            (None, _) => "stop_old",
+        };
+        if let Some(goal) = goal {
+            let c = SearchCtx { goal, route: &route, ahead_throttle: follow_throttle.max(1), order: desired_throttle, soft_clearance, hard_clearance, sdf_here };
+            if !torpedoes_present {
+                if let Some(choice) = self.steer_by_search(&c, desired_rudder, desired_throttle, wp_target, None, &mut track, heading_aim, follow_throttle) {
+                    return choice;
+                }
+            } else if !terrain_safe {
+                if let Some(choice) = self.steer_by_search(&c, desired_rudder, desired_throttle, wp_target, Some(&torps), &mut track, heading_aim, follow_throttle) {
+                    self.torpedo_override_active = false;
+                    self.dodge_committed_rudder = 0.0;
+                    self.dodge_commitment_timer = 0.0;
+                    return choice;
+                }
+            }
+        }
+
+        // --- Build candidate list (only reached when scored rollout / torpedo override runs) ---
+        struct Candidate {
+            rudder: f32,
+            throttle: i32,
+            aim: Option<Vector2>,
+            hold: f32,
+        }
+
         let rudder_offsets: [f32; 7] = [0.0, 0.3, -0.3, 0.6, -0.6, -1.0, 1.0];
-        // Include all 7 offsets (+-0.3, +-0.6, +-1.0) so the ship can execute hard
-        // full-rudder turns to dodge torpedoes - previously only +-0.3 were tried.
-        let mut candidates: Vec<Candidate> = Vec::new();
+        let mut candidates: Vec<Candidate> = Vec::with_capacity(48);
         {
             let mut add = |r: f32, t: i32, aim: Option<Vector2>, hold: f32| {
                 let r = clamp_f(r, -1.0, 1.0);
@@ -309,31 +422,24 @@ impl ShipNavigator {
 
             for r in [0.0, -0.3, 0.3, -0.6, 0.6, -1.0, 1.0] {
                 add(r, -1, None, 0.0);
-                // Backing out of a bight has to clear the slide the ship keeps when it goes ahead again.
-                if !wp_is_virtual {
+                if !wp_is_virtual && !terrain_safe {
                     add(r, -1, None, REVERSE_EXTRA_HOLD_S);
                 }
             }
 
-            // Outrunning or combing a spread is frequently a FULL AHEAD
-            // manoeuvre, and the offsets above only ever sample the throttle the
-            // navigator already wanted (plus reverse).  Without these the
-            // override could not choose speed at all.
             if torpedoes_present && desired_throttle < 4 {
                 for &off in rudder_offsets.iter() {
                     add(desired_rudder + off, 4, None, 0.0);
                 }
             }
             if torpedoes_present {
-                // Letting a wall pass ahead, and combing a spread: turn onto its
-                // track (bow in or stern out) and hold, at speed or slowed.
                 for &t in &[0, 2] {
                     for &r in &[desired_rudder, 0.0, 0.6, -0.6] {
                         add(r, t, None, 0.0);
                     }
                 }
-                if let Some(track) = self.torpedo_track() {
-                    for dir in [track, -track] {
+                if let Some(tdir) = self.torpedo_track(&torps) {
+                    for dir in [tdir, -tdir] {
                         let h = dir.x.atan2(dir.y);
                         let turn = -angle_difference(self.state.heading, h).signum();
                         let aim = Some(self.state.position + dir * 20000.0);
@@ -348,52 +454,8 @@ impl ShipNavigator {
 
         let n_candidates = candidates.len();
         steering_candidates_total = n_candidates as i32;
-
-        // --- Simulation parameters ---
-        let turn_circumference = 2.0f32 * (PI as f32) * self.params.turning_circle_radius;
-        let sim_lookahead = turn_circumference.max(lookahead * 2.0);
-        let sim_max_time: f32 = 120.0;
-        const HEADING_ALIGN_THRESH: f32 = 0.087; // ~5 degrees
-
-        let route: Vec<Vector2> = if self.path_valid && self.current_wp_index < self.current_path.waypoints.len() as i32 {
-            self.current_path.waypoints[self.current_wp_index as usize..].to_vec()
-        } else {
-            vec![self.target.position]
-        };
-        let follow_throttle = if desired_throttle == 0 { 1 } else { desired_throttle };
-        let goal = if torpedoes_present || self.search_off {
-            None
-        } else if self.target.heading_weight > 0.5 {
-            self.search_heading.then_some(Goal::Heading(self.target.heading))
-        } else if wp_is_virtual && desired_throttle == 0 {
-            self.search_heading.then_some(Goal::Stop)
-        } else {
-            Some(Goal::Route)
-        };
-        self.steer_goal = match (goal, torpedoes_present) {
-            (_, true) => "torp",
-            (Some(Goal::Heading(_)), _) => "heading",
-            (Some(Goal::Stop), _) => "stop",
-            (Some(Goal::Route), _) => "route",
-            (None, _) if self.target.heading_weight > 0.5 => "heading_old",
-            (None, _) if self.search_off && !(wp_is_virtual && desired_throttle == 0) => "route_old",
-            (None, _) => "stop_old",
-        };
-        if let Some(goal) = goal {
-            let c = SearchCtx { goal, route: &route, ahead_throttle: follow_throttle.max(1), order: desired_throttle, soft_clearance, hard_clearance, sdf_here };
-            if let Some(choice) = self.steer_by_search(&c, desired_rudder, desired_throttle, wp_target) {
-                return choice;
-            }
-        }
+        let has_non_torp_obs = self.obstacles.values().any(|o| !o.is_torpedo());
         let mut blocked: Option<(usize, f32, f32, Vec<ArcPoint>)> = None;
-
-        // --- Heading-weight mode (normal path only) ---
-        let has_heading_weight = self.target.heading_weight > 0.001;
-        let mut heading_vp = Vector2::ZERO;
-        if has_heading_weight {
-            let th = self.target.heading;
-            heading_vp = self.state.position + Vector2::new(th.sin(), th.cos()) * 10000.0;
-        }
 
         // =========================================================
         // Two-pass scoring storage
@@ -410,42 +472,33 @@ impl ShipNavigator {
             cand: usize,
         }
         const MAX_PASS_ENTRIES: usize = 48;
-        let mut pass_data: Vec<PassEntry> = Vec::new();
+        let mut pass_data: Vec<PassEntry> = Vec::with_capacity(n_candidates.min(MAX_PASS_ENTRIES));
         let mut any_collision = false;
 
         // =========================================================
         // Per-candidate scoring loop
         // =========================================================
-        for i in 0..n_candidates {
-            let (cand_rudder, cand_throttle) = (candidates[i].rudder, candidates[i].throttle);
-            if wp_is_virtual {
-                // ---- At-destination: score by heading alignment time ----
-                // predict_arc_internal gives a free-running arc not tied to a waypoint
-                // arrival condition, avoiding the symmetric-scoring tie that the old
-                // virtual-waypoint approach produced.
-                let arc = match candidates[i].aim {
-                    Some(aim) => self.predict_arc_to_heading(cand_rudder, cand_throttle, aim, sim_lookahead, sim_max_time, false),
-                    None => self.predict_arc_internal(cand_rudder, cand_throttle, sim_lookahead),
-                };
-                if arc.len() < 2 {
-                    steering_short_arc_rejects += 1;
-                    continue;
-                }
-                steering_candidates_simulated += 1;
-                steering_arc_points_simulated += arc.len() as i32;
+        let mut steer_rej: (u16, u16) = (0, 0);
+        {
+            let mb = self.map.as_ref().map(|m| m.bind());
+            let map = mb.as_deref().filter(|m| m.is_built());
+            for i in 0..n_candidates {
+                let (cand_rudder, cand_throttle) = (candidates[i].rudder, candidates[i].throttle);
+                if wp_is_virtual {
+                    let arc = match candidates[i].aim {
+                        Some(aim) => self.predict_arc_to_heading(cand_rudder, cand_throttle, aim, sim_lookahead, sim_max_time, false),
+                        None => self.predict_arc_internal(cand_rudder, cand_throttle, sim_lookahead),
+                    };
+                    if arc.len() < 2 {
+                        steering_short_arc_rejects += 1;
+                        continue;
+                    }
+                    steering_candidates_simulated += 1;
+                    steering_arc_points_simulated += arc.len() as i32;
 
-                // Terrain: check arc points up to the immediate stroke horizon.
-                // At destination the ship executes short strokes and re-evaluates
-                // every frame, so checking the full 3700+ m arc would falsely block
-                // forward candidates that clip terrain only far into a circular arc
-                // they will never complete.  Cap the check at 'lookahead' of cumulative
-                // arc distance - enough to detect truly imminent terrain without
-                // penalising multi-point turns near the coastline.
-                let mut terrain_blocked = false;
-                let mut soft_min_sdf = f32::INFINITY;
-                if let Some(map) = self.map.as_ref() {
-                    let mb = map.bind();
-                    if mb.is_built() {
+                    let mut terrain_blocked = false;
+                    let mut soft_min_sdf = f32::INFINITY;
+                    if let Some(mb) = map {
                         let mut arc_dist = 0.0f32;
                         let mut prev = arc[0].position;
                         let sdf_at = |q: Vector2| mb.get_distance_impl(q.x, q.y);
@@ -459,7 +512,7 @@ impl ShipNavigator {
                             arc_dist += pt.position.distance_to(prev);
                             prev = pt.position;
                             if arc_dist > lookahead {
-                                break; // beyond immediate re-eval horizon
+                                break;
                             }
                             let sdf = sdf_at(pt.position);
                             let touch = touches(pt);
@@ -473,168 +526,159 @@ impl ShipNavigator {
                             }
                         }
                     }
-                }
-                if terrain_blocked {
-                    steering_terrain_rejects += 1;
-                    continue;
-                }
-
-                // Nav score: time until the bow aligns with target.heading. Stance's heading is always the bow's,
-                // astern too (rudder_to_heading reads it so); without one, a reverse candidate is held to
-                // bow + pi - the direction the ship will present when it switches back to forward drive.
-                let hold_h = if has_heading_weight { self.target.heading } else { self.state.heading };
-                let effective_target_h = if cand_throttle < 0 && !has_heading_weight {
-                    normalize_angle(hold_h + (PI as f32))
-                } else {
-                    hold_h
-                };
-                let mut nav_score = f32::INFINITY;
-                for pt in arc.iter() {
-                    if angle_difference(pt.heading, effective_target_h).abs() < HEADING_ALIGN_THRESH {
-                        nav_score = pt.time;
-                        break;
+                    if terrain_blocked {
+                        steering_terrain_rejects += 1;
+                        continue;
                     }
-                }
-                if nav_score == f32::INFINITY {
-                    // Did not align within arc - penalise by residual heading error
-                    let h_err = angle_difference(arc.last().unwrap().heading, effective_target_h).abs();
-                    nav_score = arc.last().unwrap().time + (h_err / (PI as f32)) * 60.0;
-                }
 
-                // Obstacle collision penalty (part of nav cost)
-                let mut obs_col = false;
-                let obs_info = self.check_arc_obstacles_detailed(&arc);
-                if obs_info.has_collision && !obs_info.is_torpedo {
-                    let to_obs = obs_info.obstacle_position - self.state.position;
-                    if to_obs.length() > 0.1 && our_fwd.dot(to_obs.normalized()) > 0.3 {
-                        let urgency = (10.0 / obs_info.time_to_collision.max(1.0)).min(1.0);
-                        nav_score += urgency * 60.0;
-                        obs_col = true;
+                    let hold_h = if has_heading_weight { self.target.heading } else { self.state.heading };
+                    let effective_target_h = if cand_throttle < 0 && !has_heading_weight {
+                        normalize_angle(hold_h + (PI as f32))
+                    } else {
+                        hold_h
+                    };
+                    let mut nav_score = f32::INFINITY;
+                    for pt in arc.iter() {
+                        if angle_difference(pt.heading, effective_target_h).abs() < HEADING_ALIGN_THRESH {
+                            nav_score = pt.time;
+                            break;
+                        }
                     }
-                }
-
-                let threats = self.score_arc_torpedo_threat(&arc, self.throttle_to_speed(cand_throttle));
-
-                // Soft terrain penalty: prefer arcs that stay outside soft_clearance
-                // when the ship is currently outside it.  When already inside
-                // (e.g. spawned near terrain), all arcs share the same starting
-                // position so suppress the penalty to avoid non-discriminating inflation.
-                if sdf_here >= soft_clearance && soft_min_sdf < soft_clearance {
-                    let pen_t = 1.0
-                        - clamp_f(
-                            (soft_min_sdf - hard_clearance) / (soft_clearance - hard_clearance).max(1.0),
-                            0.0,
-                            1.0,
-                        );
-                    nav_score += pen_t * SOFT_TERRAIN_PENALTY;
-                }
-
-                if pass_data.len() < MAX_PASS_ENTRIES {
-                    pass_data.push(PassEntry {
-                        rudder: cand_rudder,
-                        throttle: cand_throttle,
-                        nav_score,
-                        threats,
-                        any_obs_collision: obs_col,
-                        rollout: None,
-                        cand: i,
-                    });
-                }
-            } else {
-                // ---- Normal: hold the command, then the follower, on the true hull ----
-                let ro = {
-                    let mb = self.map.as_ref().map(|m| m.bind());
-                    let map = mb.as_deref().filter(|m| m.is_built());
-                    self.rollout(map, &route, cand_rudder, cand_throttle, candidates[i].hold, candidates[i].aim, follow_throttle)
-                };
-                if ro.points.len() < 2 {
-                    steering_short_arc_rejects += 1;
-                    continue;
-                }
-                steering_candidates_simulated += 1;
-                steering_arc_points_simulated += ro.points.len() as i32;
-                if ro.hit_t.is_finite() {
-                    steering_terrain_rejects += 1;
-                    self.steer_rejects.0 += 1;
-                    if blocked.as_ref().is_none_or(|b| ro.hit_t > b.1 || (ro.hit_t == b.1 && ro.min_sdf > b.2)) {
-                        blocked = Some((i, ro.hit_t, ro.min_sdf, ro.points));
+                    if nav_score == f32::INFINITY {
+                        let h_err = angle_difference(arc.last().unwrap().heading, effective_target_h).abs();
+                        nav_score = arc.last().unwrap().time + (h_err / (PI as f32)) * 60.0;
                     }
-                    continue;
-                }
-                let arc = &ro.points;
-                let mut nav_score = ro.cost;
-                if ro.rams > 0 {
-                    nav_score += RAM_TIER_S;
-                    self.steer_rejects.1 += 1;
-                }
 
-                if has_heading_weight {
-                    let mut heading_align_time = f32::INFINITY;
-                    for hpt in arc {
-                        let to_hvp = heading_vp - hpt.position;
-                        if to_hvp.length() > 1.0 {
-                            let desired_h = to_hvp.x.atan2(to_hvp.y);
-                            if angle_difference(hpt.heading, desired_h).abs() < HEADING_ALIGN_THRESH {
-                                heading_align_time = hpt.time;
-                                break;
+                    let mut obs_col = false;
+                    if has_non_torp_obs {
+                        let obs_info = self.check_arc_obstacles_detailed(&arc);
+                        if obs_info.has_collision && !obs_info.is_torpedo {
+                            let to_obs = obs_info.obstacle_position - self.state.position;
+                            if to_obs.length() > 0.1 && our_fwd.dot(to_obs.normalized()) > 0.3 {
+                                let urgency = (10.0 / obs_info.time_to_collision.max(1.0)).min(1.0);
+                                nav_score += urgency * 60.0;
+                                obs_col = true;
                             }
                         }
                     }
-                    if heading_align_time == f32::INFINITY {
-                        let last = arc.last().unwrap();
-                        let to_hvp = heading_vp - last.position;
-                        let h_err = if to_hvp.length() > 1.0 {
-                            angle_difference(last.heading, to_hvp.x.atan2(to_hvp.y)).abs()
-                        } else {
-                            0.0
-                        };
-                        heading_align_time = last.time + (h_err / (PI as f32)) * 60.0;
+
+                    let threats = self.score_arc_torpedo_threat_with(&torps, &mut track, &arc, self.throttle_to_speed(cand_throttle));
+
+                    if sdf_here >= soft_clearance && soft_min_sdf < soft_clearance {
+                        let pen_t = 1.0
+                            - clamp_f(
+                                (soft_min_sdf - hard_clearance) / (soft_clearance - hard_clearance).max(1.0),
+                                0.0,
+                                1.0,
+                            );
+                        nav_score += pen_t * SOFT_TERRAIN_PENALTY;
                     }
-                    nav_score = lerp_f(nav_score, heading_align_time, self.target.heading_weight);
-                }
-                if self.target.forbid_reverse && cand_throttle < 0 && !torpedoes_present {
-                    nav_score += FORBID_REVERSE_PENALTY_S;
-                }
-                if self.out_throttle != 0 && (cand_throttle < 0) != (self.out_throttle < 0) {
-                    nav_score += if self.engine_commit_timer > 0.0 { ENGINE_COMMIT_PENALTY_S } else { THROTTLE_FLIP_PENALTY_S };
-                }
 
-                let mut obs_col = false;
-                let obs_info = self.check_arc_obstacles_detailed(arc);
-                if obs_info.has_collision && !obs_info.is_torpedo {
-                    let to_obs = obs_info.obstacle_position - self.state.position;
-                    if to_obs.length() > 0.1 && our_fwd.dot(to_obs.normalized()) > 0.3 {
-                        let urgency = (10.0 / obs_info.time_to_collision.max(1.0)).min(1.0);
-                        nav_score += urgency * 60.0;
-                        obs_col = true;
+                    if pass_data.len() < MAX_PASS_ENTRIES {
+                        pass_data.push(PassEntry {
+                            rudder: cand_rudder,
+                            throttle: cand_throttle,
+                            nav_score,
+                            threats,
+                            any_obs_collision: obs_col,
+                            rollout: None,
+                            cand: i,
+                        });
                     }
-                }
+                } else {
+                    let ro = self.rollout(map, &route, cand_rudder, cand_throttle, candidates[i].hold, candidates[i].aim, follow_throttle);
+                    if ro.points.len() < 2 {
+                        steering_short_arc_rejects += 1;
+                        continue;
+                    }
+                    steering_candidates_simulated += 1;
+                    steering_arc_points_simulated += ro.points.len() as i32;
+                    if ro.hit_t.is_finite() {
+                        steering_terrain_rejects += 1;
+                        steer_rej.0 += 1;
+                        if blocked.as_ref().is_none_or(|b| ro.hit_t > b.1 || (ro.hit_t == b.1 && ro.min_sdf > b.2)) {
+                            blocked = Some((i, ro.hit_t, ro.min_sdf, ro.points));
+                        }
+                        continue;
+                    }
+                    let arc = &ro.points;
+                    let mut nav_score = ro.cost;
+                    if ro.rams > 0 {
+                        nav_score += RAM_TIER_S;
+                        steer_rej.1 += 1;
+                    }
 
-                let threats = self.score_arc_torpedo_threat(arc, self.throttle_to_speed(follow_throttle));
+                    if has_heading_weight {
+                        let mut heading_align_time = f32::INFINITY;
+                        for hpt in arc {
+                            let to_hvp = heading_vp - hpt.position;
+                            if to_hvp.length() > 1.0 {
+                                let desired_h = to_hvp.x.atan2(to_hvp.y);
+                                if angle_difference(hpt.heading, desired_h).abs() < HEADING_ALIGN_THRESH {
+                                    heading_align_time = hpt.time;
+                                    break;
+                                }
+                            }
+                        }
+                        if heading_align_time == f32::INFINITY {
+                            let last = arc.last().unwrap();
+                            let to_hvp = heading_vp - last.position;
+                            let h_err = if to_hvp.length() > 1.0 {
+                                angle_difference(last.heading, to_hvp.x.atan2(to_hvp.y)).abs()
+                            } else {
+                                0.0
+                            };
+                            heading_align_time = last.time + (h_err / (PI as f32)) * 60.0;
+                        }
+                        nav_score = lerp_f(nav_score, heading_align_time, self.target.heading_weight);
+                    }
+                    if self.target.forbid_reverse && cand_throttle < 0 && !torpedoes_present {
+                        nav_score += FORBID_REVERSE_PENALTY_S;
+                    }
+                    if self.out_throttle != 0 && (cand_throttle < 0) != (self.out_throttle < 0) {
+                        nav_score += if self.engine_commit_timer > 0.0 { ENGINE_COMMIT_PENALTY_S } else { THROTTLE_FLIP_PENALTY_S };
+                    }
 
-                if sdf_here >= soft_clearance && ro.min_sdf < soft_clearance {
-                    let pen_t = 1.0
-                        - clamp_f(
-                            (ro.min_sdf - hard_clearance) / (soft_clearance - hard_clearance).max(1.0),
-                            0.0,
-                            1.0,
-                        );
-                    nav_score += pen_t * SOFT_TERRAIN_PENALTY;
-                }
+                    let mut obs_col = false;
+                    if has_non_torp_obs {
+                        let obs_info = self.check_arc_obstacles_detailed(arc);
+                        if obs_info.has_collision && !obs_info.is_torpedo {
+                            let to_obs = obs_info.obstacle_position - self.state.position;
+                            if to_obs.length() > 0.1 && our_fwd.dot(to_obs.normalized()) > 0.3 {
+                                let urgency = (10.0 / obs_info.time_to_collision.max(1.0)).min(1.0);
+                                nav_score += urgency * 60.0;
+                                obs_col = true;
+                            }
+                        }
+                    }
 
-                if pass_data.len() < MAX_PASS_ENTRIES {
-                    pass_data.push(PassEntry {
-                        rudder: cand_rudder,
-                        throttle: cand_throttle,
-                        nav_score,
-                        threats,
-                        any_obs_collision: obs_col,
-                        rollout: Some((ro.points, ro.commit_t, if ro.touch0 { 0.0 } else { ro.ram_t })),
-                        cand: i,
-                    });
+                    let threats = self.score_arc_torpedo_threat_with(&torps, &mut track, arc, self.throttle_to_speed(follow_throttle));
+
+                    if sdf_here >= soft_clearance && ro.min_sdf < soft_clearance {
+                        let pen_t = 1.0
+                            - clamp_f(
+                                (ro.min_sdf - hard_clearance) / (soft_clearance - hard_clearance).max(1.0),
+                                0.0,
+                                1.0,
+                            );
+                        nav_score += pen_t * SOFT_TERRAIN_PENALTY;
+                    }
+
+                    if pass_data.len() < MAX_PASS_ENTRIES {
+                        pass_data.push(PassEntry {
+                            rudder: cand_rudder,
+                            throttle: cand_throttle,
+                            nav_score,
+                            threats,
+                            any_obs_collision: obs_col,
+                            rollout: Some((ro.points, ro.commit_t, if ro.touch0 { 0.0 } else { ro.ram_t })),
+                            cand: i,
+                        });
+                    }
                 }
             }
         }
+        self.steer_rejects = steer_rej;
 
         // =========================================================
         // Terrain-blocked fallback
@@ -842,7 +886,18 @@ impl ShipNavigator {
         result
     }
 
-    fn steer_by_search(&mut self, c: &SearchCtx, desired_rudder: f32, desired_throttle: i32, wp: Vector2) -> Option<SteeringChoice> {
+    #[allow(clippy::too_many_arguments)]
+    fn steer_by_search(
+        &mut self,
+        c: &SearchCtx,
+        desired_rudder: f32,
+        desired_throttle: i32,
+        wp: Vector2,
+        torps: Option<&[TorpObs]>,
+        track: &mut Vec<(Vector2, f32, f32, f32)>,
+        heading_aim: Option<Vector2>,
+        follow_throttle: i32,
+    ) -> Option<SteeringChoice> {
         let map = self.map.clone()?;
         if self.allow_ram {
             self.ensure_rest_table();
@@ -855,12 +910,33 @@ impl ShipNavigator {
             self.search_steering(&mb, c)
         };
         let Some(plan) = plan else {
+            let arc = if let Some(torps) = torps {
+                let (a, end_speed) = if matches!(c.goal, Goal::Stop) {
+                    (self.predict_arc_internal(desired_rudder, desired_throttle, self.get_lookahead_distance()), self.throttle_to_speed(desired_throttle))
+                } else {
+                    let mb = map.bind();
+                    let ro = self.rollout(Some(&mb), c.route, desired_rudder, desired_throttle, FOLLOW_NOW, heading_aim, follow_throttle);
+                    (ro.points, self.throttle_to_speed(follow_throttle))
+                };
+                if self.score_arc_torpedo_threat_with(torps, track, &a, end_speed).torpedo_score > 0.0 {
+                    return None;
+                }
+                a
+            } else {
+                self.predict_arc_internal(desired_rudder, desired_throttle, self.get_lookahead_distance())
+            };
             self.steer_why = "follow";
-            let arc = self.predict_arc_internal(desired_rudder, desired_throttle, self.get_lookahead_distance());
             self.set_winning_arc(arc, desired_rudder, desired_throttle);
             self.perf_last_steering_candidates_simulated = 0;
             return Some(SteeringChoice { rudder: desired_rudder, throttle: desired_throttle, collision_imminent: false, scored: false });
         };
+        if let Some(torps) = torps {
+            if plan.points.len() < 2
+                || self.score_arc_torpedo_threat_with(torps, track, &plan.points, self.throttle_to_speed(plan.follow_order)).torpedo_score > 0.0
+            {
+                return None;
+            }
+        }
         let (rudder, order, forced) = plan.first.unwrap_or((0.0, 0, false));
         let hold = plan.mv.sense != 0 && !forced && plan.commit_t > 0.0;
         if self.trace {
@@ -883,6 +959,10 @@ impl ShipNavigator {
         let choice = SteeringChoice { rudder, throttle: order, collision_imminent: hold || order != desired_throttle, scored: true };
         self.winning_arc_inputs = self.arc_inputs(rudder, order, plan.commit_t);
         self.winning_arc = plan.points;
+        if torps.is_some() || plan.why == "blocked" {
+            self.steer_cache = None;
+            return Some(choice);
+        }
         let aim = match c.goal {
             Goal::Stop => {
                 self.steer_cache = None;
@@ -999,19 +1079,42 @@ impl ShipNavigator {
 }
 
 /// Fraction along a->b where it first enters the box |x| <= hx, |y| <= hy.
+#[inline]
 fn segment_enters_box(a: Vector2, b: Vector2, hx: f32, hy: f32) -> Option<f32> {
+    if (a.x > hx && b.x > hx) || (a.x < -hx && b.x < -hx)
+        || (a.y > hy && b.y > hy) || (a.y < -hy && b.y < -hy)
+    {
+        return None;
+    }
     let (mut lo, mut hi) = (0.0f32, 1.0f32);
-    let d = b - a;
-    for (p, dp, h) in [(a.x, d.x, hx), (a.y, d.y, hy)] {
-        if dp.abs() < 1e-6 {
-            if p.abs() > h {
-                return None;
-            }
-            continue;
+    let dx = b.x - a.x;
+    if dx.abs() < 1e-6 {
+        if a.x.abs() > hx {
+            return None;
         }
-        let (t0, t1) = ((-h - p) / dp, (h - p) / dp);
-        lo = lo.max(t0.min(t1));
-        hi = hi.min(t0.max(t1));
+    } else {
+        let inv = 1.0 / dx;
+        let t0 = (-hx - a.x) * inv;
+        let t1 = (hx - a.x) * inv;
+        let (mn, mx) = if t0 < t1 { (t0, t1) } else { (t1, t0) };
+        if mn > lo { lo = mn; }
+        if mx < hi { hi = mx; }
+        if lo > hi {
+            return None;
+        }
+    }
+    let dy = b.y - a.y;
+    if dy.abs() < 1e-6 {
+        if a.y.abs() > hy {
+            return None;
+        }
+    } else {
+        let inv = 1.0 / dy;
+        let t0 = (-hy - a.y) * inv;
+        let t1 = (hy - a.y) * inv;
+        let (mn, mx) = if t0 < t1 { (t0, t1) } else { (t1, t0) };
+        if mn > lo { lo = mn; }
+        if mx < hi { hi = mx; }
         if lo > hi {
             return None;
         }

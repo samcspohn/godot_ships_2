@@ -53,7 +53,7 @@ metadata/_custom_type_script = "uid://bmckcfm6ohb58"
 script = ExtResource("8_8qd2y")
 speed = 820.0
 drag = 2.4999999999999957e-05
-damage = 10300.0
+damage = 11600.0
 size = 3.04
 caliber = 380.0
 mass = 800.0
@@ -65,7 +65,7 @@ arming_threshold = 63
 script = ExtResource("8_8qd2y")
 speed = 820.0
 drag = 2.4999999999999957e-05
-damage = 3400.0
+damage = 4400.0
 size = 3.04
 caliber = 380.0
 mass = 800.0
@@ -197,7 +197,7 @@ use_hull_collision = true
 
 [node name="HPManager" parent="Modules" index="0" unique_id=1137121331]
 params = SubResource("Resource_afiln")
-_max_hp = 79000.0
+_max_hp = 73000.0
 
 [node name="Concealment" parent="Modules" index="1" unique_id=799010002]
 params = SubResource("Resource_ktcsn")

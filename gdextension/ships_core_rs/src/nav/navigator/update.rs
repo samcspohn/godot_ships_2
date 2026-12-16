@@ -799,25 +799,27 @@ impl ShipNavigator {
             {
                 let g = self.hpa_graph.as_ref().unwrap().bind();
                 let (queries, grid, local) = g.last_find_stats.get();
-                let d = &mut self.last_plan_breakdown;
-                d.clear();
-                d.set("mode", mode);
-                d.set("circles", self.threats.borrow().len() as i64);
-                d.set("blocked", g.threat_blocked_count as i64);
-                d.set("stamp_us", stamp_us);
-                d.set("exposure_us", if mode == "detection" { self.last_exposure_us } else { 0.0 });
-                d.set("find_us", find_us);
-                d.set("queries", queries as i64);
-                d.set("grid_fallbacks", grid as i64);
-                d.set("local_searches", local as i64);
-                d.set("valid", pr.valid);
-                d.set("relaxed", self.path_threat_relaxed);
-                d.set("fail", &g.get_last_fail_stage_name());
-                d.set("waypoints", pr.waypoints.len() as i64);
-                d.set("dist", self.state.position.distance_to(self.target.position));
-                d.set("stages", &g.stage_dict());
-                d.set("bias", &PackedVector2Array::from(bias_path.as_slice()));
-                d.set("hug_clearance", hug_clearance);
+                self.last_plan_breakdown = super::PlanBreakdown {
+                    populated: true,
+                    mode,
+                    circles: self.threats.borrow().len() as i64,
+                    blocked: g.threat_blocked_count as i64,
+                    stamp_us,
+                    exposure_us: if mode == "detection" { self.last_exposure_us } else { 0.0 },
+                    find_us,
+                    queries: queries as i64,
+                    grid_fallbacks: grid as i64,
+                    local_searches: local as i64,
+                    valid: pr.valid,
+                    relaxed: self.path_threat_relaxed,
+                    fail: crate::nav::hpa::HpaGraph::fail_stage_name(g.last_fail_stage.get()),
+                    waypoints: pr.waypoints.len() as i64,
+                    dist: self.state.position.distance_to(self.target.position),
+                    stage_us: g.stage_us.get(),
+                    stage_n: g.stage_n.get(),
+                    bias: bias_path,
+                    hug_clearance,
+                };
             }
             if pr.valid && !pr.waypoints.is_empty() {
                 // Always end at the exact destination — HPA* snaps to grid nodes

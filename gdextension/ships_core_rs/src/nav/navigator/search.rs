@@ -2,10 +2,11 @@ use godot::prelude::*;
 use std::f32::consts::PI;
 
 use super::arc::SIM_DT;
-use super::hull::{rudder_to_heading, Hull, PHYSICS_DT};
+use super::hull::{rudder_to_heading, rudder_to_heading_spd, touch_reach, Hull, PHYSICS_DT};
 use super::rollout::{sense_rudder, END_HIT};
 use super::steering::{ENGINE_COMMIT_PENALTY_S, FORBID_REVERSE_PENALTY_S, RUDDER_FLIP_PENALTY_S, THROTTLE_FLIP_PENALTY_S};
 use super::{ShipNavigator, SOFT_TERRAIN_PENALTY};
+use crate::nav::map::query::MarginContact;
 use crate::nav::map::NavigationMap;
 use crate::nav::types::{angle_difference, normalize_angle, throttle_to_speed_fraction, ArcPoint, ShipParams};
 
@@ -20,11 +21,6 @@ const REACH_MAX_S: f32 = 60.0;
 pub(crate) fn scrape_margin() -> f32 {
     static M: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *M.get_or_init(|| std::env::var("SHIPS_SCRAPE_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(40.0))
-}
-
-fn margin_land(map: &NavigationMap, draft: f32, q: Vector2) -> (f32, Vector2) {
-    let d = map.hull_ground(draft, q.x, q.y) - scrape_margin();
-    (d, if d < 0.0 { map.ground_gradient(q.x, q.y) } else { Vector2::ZERO })
 }
 const REST_SAMPLES: usize = 120;
 /// Charged for leaving the previous replan's path: near-equal paths otherwise trade places every replan.
@@ -58,6 +54,8 @@ const STOP_HEADING_S: f32 = 60.0;
 struct RestSample {
     off: Vector2,
     dh: f32,
+    sdh: f32,
+    cdh: f32,
     speed: f32,
 }
 
@@ -70,12 +68,6 @@ pub(crate) struct RestTable {
 fn params_key(p: &ShipParams) -> [f32; 9] {
     [p.turning_circle_radius, p.rudder_response_time, p.acceleration_time, p.max_speed, p.ship_length, p.ship_beam,
         p.turn_speed_loss, p.linear_drag, p.turn_tightening]
-}
-
-/// Hull frame (bow +z) to world at `heading`.
-fn place(v: Vector2, heading: f32) -> Vector2 {
-    let (s, c) = heading.sin_cos();
-    Vector2::new(v.x * c + v.y * s, -v.x * s + v.y * c)
 }
 
 impl RestTable {
@@ -92,7 +84,8 @@ impl RestTable {
                     for _ in 0..per {
                         h.step(p, sense_rudder(h.speed(), order, mv.sense as f32), power, PHYSICS_DT);
                     }
-                    row.push(RestSample { off: h.pos, dh: h.heading, speed: h.speed() });
+                    let (sdh, cdh) = h.heading.sin_cos();
+                    row.push(RestSample { off: h.pos, dh: h.heading, sdh, cdh, speed: h.speed() });
                 }
                 rows.push(row);
             }
@@ -148,6 +141,10 @@ struct Cursor {
     first: Option<(f32, i32, bool)>,
     /// Any astern order, forced by a ram included: otherwise ramming launders forbid_reverse.
     reversed: bool,
+    last_g_pos: Vector2,
+    last_g: f32,
+    last_s_pos: Vector2,
+    last_s: f32,
 }
 
 pub(crate) struct SearchPlan {
@@ -294,14 +291,15 @@ impl ShipNavigator {
             return true;
         }
         let p = &self.params;
-        let land = |q: Vector2| margin_land(&m, self.draft, q);
+        let margin = scrape_margin();
         let mut h = h0;
         let mut t = 0.0;
         while t < REACH_MAX_S {
-            if angle_difference(h.heading, want).abs() < ON_ROUTE_RAD && h.speed() > -0.5 {
+            let fwd = h.fwd();
+            if angle_difference(h.heading, want).abs() < ON_ROUTE_RAD && h.vel.dot(fwd) > -0.5 {
                 return self.run_out_clear(&m, &h, p.turning_circle_radius, false);
             }
-            if h.contact(p, &land).is_some() {
+            if m.hull_touches_fwd(self.draft, h.pos, fwd, p, margin) {
                 return false;
             }
             h.step(p, rudder_to_heading(&h, p, want, false), 1.0, SIM_DT);
@@ -334,18 +332,23 @@ impl ShipNavigator {
     /// Runs the path one segment on.
     fn advance(&self, map: &NavigationMap, c: &SearchCtx, cu: &mut Cursor) {
         let p = &self.params;
-        let land = |q: Vector2| map.hull_land(self.draft, q.x, q.y);
-        let shore = |q: Vector2| map.ground_gradient(q.x, q.y);
         let route = c.goal == Goal::Route;
         let order = cu.hold_order;
         let plan_dir = if cu.follow_astern { -1 } else { 1 };
         let follow_power = throttle_to_speed_fraction(cu.follow_order);
         let reach = self.get_reach_radius();
+        let reach_sq = reach * reach;
         let emit = self.get_ship_clearance();
+        let margin = scrape_margin();
+        let treach = touch_reach(p);
+        let cell_pad = map.get_cell_size_value() * 1.5;
+        let margin_pad = treach + margin + cell_pad;
+        let track_sdf = c.sdf_here >= c.soft_clearance;
+        let soft_pad = c.soft_clearance + cell_pad;
         let end = cu.t + self.seg_s();
         while cu.t < end - 1e-4 {
             if route {
-                while cu.k < c.route.len() && cu.h.pos.distance_to(c.route[cu.k]) < reach {
+                while cu.k < c.route.len() && cu.h.pos.distance_squared_to(c.route[cu.k]) < reach_sq {
                     cu.k += 1;
                 }
                 if cu.k == c.route.len() {
@@ -360,25 +363,38 @@ impl ShipNavigator {
                 cu.commit_t = cu.t;
             }
             let want_dir = if cu.holding { order.signum() } else { plan_dir };
-            let hit = cu.h.contact(p, &land);
+            let fwd = cu.h.fwd();
+            let spd = cu.h.vel.dot(fwd);
+            let g_clear = cu.last_g - margin_pad;
+            let (hit, mhit) = if g_clear > 0.0 && cu.h.pos.distance_squared_to(cu.last_g_pos) < g_clear * g_clear {
+                (None, MarginContact::None)
+            } else {
+                cu.last_g = map.ground_distance(cu.h.pos.x, cu.h.pos.y);
+                cu.last_g_pos = cu.h.pos;
+                if cu.last_g > treach + margin {
+                    (None, MarginContact::None)
+                } else {
+                    map.hull_contact_and_margin(self.draft, cu.h.pos, fwd, p, margin, !cu.near)
+                }
+            };
             if hit.is_none() {
-                match cu.h.contact(p, &|q: Vector2| margin_land(map, self.draft, q)) {
-                    Some((_, n)) if !cu.near => {
-                        let moving = if cu.h.speed().abs() > 0.5 { cu.h.speed().signum() } else { want_dir as f32 };
-                        if (cu.h.fwd().dot(n) * moving).abs() < END_HIT {
+                match mhit {
+                    MarginContact::Touch(n) => {
+                        let moving = if spd.abs() > 0.5 { spd.signum() } else { want_dir as f32 };
+                        if (fwd.dot(n) * moving).abs() < END_HIT {
                             cu.state = State::Dropped;
                             return;
                         }
                         cu.near = true;
                     }
-                    Some(_) => {}
-                    None => cu.near = false,
+                    MarginContact::Near => {}
+                    MarginContact::None => cu.near = false,
                 }
             }
             match hit {
                 Some((_, n)) => {
-                    let moving = if cu.h.speed().abs() > 0.5 { cu.h.speed().signum() as i32 } else { cu.forced.unwrap_or(want_dir) };
-                    let into = cu.h.fwd().dot(n) * moving as f32;
+                    let moving = if spd.abs() > 0.5 { spd.signum() as i32 } else { cu.forced.unwrap_or(want_dir) };
+                    let into = fwd.dot(n) * moving as f32;
                     if into <= -END_HIT && !cu.start_touch || into <= -END_HIT && cu.t == 0.0 {
                         if !self.allow_ram {
                             cu.state = State::Dropped;
@@ -399,21 +415,21 @@ impl ShipNavigator {
                 None => {
                     cu.start_touch = false;
                     let backing = cu.forced == Some(-1) || cu.holding && order < 0;
-                    if backing && c.goal != Goal::Stop && !cu.follow_astern && cu.h.speed() < 1.0 && self.turn_clear(map, &cu.h, bow) {
+                    if backing && c.goal != Goal::Stop && !cu.follow_astern && spd < 1.0 && self.turn_clear(map, &cu.h, bow) {
                         cu.forced = None;
                         if cu.holding {
                             cu.holding = false;
                             cu.commit_t = cu.t;
                         }
-                    } else if cu.forced.is_some() && (aligned || (cu.h.fwd() * want_dir as f32).dot(shore(cu.h.pos)) >= 0.0) {
+                    } else if cu.forced.is_some() && (aligned || (fwd * want_dir as f32).dot(map.ground_gradient(cu.h.pos.x, cu.h.pos.y)) >= 0.0) {
                         cu.forced = None;
                     }
                 }
             }
-            let steer = |h: &Hull, astern: bool| if c.goal == Goal::Stop { 0.0 } else { rudder_to_heading(h, p, bow, astern) };
+            let steer = |h: &Hull, astern: bool| if c.goal == Goal::Stop { 0.0 } else { rudder_to_heading_spd(h, p, bow, astern, spd) };
             let (r, ord) = match cu.forced {
                 Some(d) => (steer(&cu.h, d < 0), if d == cu.follow_order.signum() { cu.follow_order } else if d > 0 { 4 } else { -1 }),
-                None if cu.holding => (sense_rudder(cu.h.speed(), order, cu.mv.sense as f32), order),
+                None if cu.holding => (sense_rudder(spd, order, cu.mv.sense as f32), order),
                 None => (steer(&cu.h, cu.follow_astern), cu.follow_order),
             };
             let pw = if ord == cu.follow_order { follow_power } else { throttle_to_speed_fraction(ord) };
@@ -424,16 +440,24 @@ impl ShipNavigator {
             // Ground drag at a coarse step zeroes the velocity every step.
             let dt = if hit.is_some() || cu.grounded { PHYSICS_DT } else { SIM_DT }.min(end - cu.t);
             let prev = cu.h.pos;
-            cu.h.step_hit(p, r, pw, dt, &mut cu.grounded, hit);
+            cu.h.step_hit_fwd(p, r, pw, dt, &mut cu.grounded, hit, fwd);
             cu.t += dt;
-            cu.min_sdf = cu.min_sdf.min(map.get_distance_impl(cu.h.pos.x, cu.h.pos.y));
+            if track_sdf {
+                let s_clear = cu.last_s - soft_pad;
+                if s_clear <= 0.0 || cu.h.pos.distance_squared_to(cu.last_s_pos) >= s_clear * s_clear {
+                    cu.last_s = map.get_distance_impl(cu.h.pos.x, cu.h.pos.y);
+                    cu.last_s_pos = cu.h.pos;
+                    cu.min_sdf = cu.min_sdf.min(cu.last_s);
+                }
+            }
             cu.travelled += cu.h.pos.distance_to(prev);
             if cu.travelled >= emit {
                 cu.travelled = 0.0;
                 cu.points.push(ArcPoint::new(cu.h.pos, cu.h.heading, cu.h.speed(), cu.t));
             }
         }
-        let settled = cu.forced.is_none() && (!cu.holding || c.goal == Goal::Stop) && cu.h.contact(p, &land).is_none();
+        let settled = cu.forced.is_none() && (!cu.holding || c.goal == Goal::Stop)
+            && !map.hull_touches_fwd(self.draft, cu.h.pos, cu.h.fwd(), p, 0.0);
         if settled && self.at_goal(map, c, &cu.h, cu.k, cu.follow_astern, cu.mv.stop) || cu.t >= PLAN_MAX_S {
             cu.state = State::Done;
         }
@@ -442,36 +466,83 @@ impl ShipNavigator {
     /// From rest at a ram: the cheapest table row that settles on the route, placed at the contact.
     fn rest_estimate(&self, map: &NavigationMap, c: &SearchCtx, cu: &Cursor) -> f32 {
         let ft = c.ahead_throttle;
-        let fallback = self.route_left(&cu.h, &c.route[cu.k..], ft) + REST_MISS_S;
-        let (Some(rest), Some(&wp)) = (self.rest.as_ref(), c.route.get(cu.k)) else { return fallback };
+        let route_rem = &c.route[cu.k..];
+        let Some(&wp) = route_rem.first() else { return REST_MISS_S };
         let p = &self.params;
-        let land = |q: Vector2| map.hull_land(self.draft, q.x, q.y);
+        let astern = ft < 0;
+        let cruise = (throttle_to_speed_fraction(ft).abs() * p.max_speed).max(1.0);
+        let tail_len: f32 = route_rem.windows(2).map(|w| w[0].distance_to(w[1])).sum();
+        let inv_cruise = 1.0 / cruise;
+        let inv_max = 1.0 / p.max_speed.max(0.1);
+        let route_left_fast = |pos: Vector2, heading: f32, speed: f32| -> f32 {
+            let d = wp - pos;
+            let remaining = d.length() + tail_len;
+            let b = d.x.atan2(d.y);
+            let goal = if astern { normalize_angle(b + PI) } else { b };
+            let turn = angle_difference(heading, goal).abs() * p.turning_circle_radius * inv_cruise;
+            let way_on = if astern { -speed } else { speed };
+            let spin_up = (cruise - way_on).max(0.0) * inv_max * p.acceleration_time * 0.5;
+            remaining * inv_cruise + turn + spin_up
+        };
+        let fallback = route_left_fast(cu.h.pos, cu.h.heading, cu.h.speed()) + REST_MISS_S;
+        let Some(rest) = self.rest.as_ref() else { return fallback };
         let r0 = if cu.h.rudder < -0.5 { 0 } else if cu.h.rudder > 0.5 { 2 } else { 1 };
+        let (s0, c0) = cu.h.heading.sin_cos();
+        let treach = touch_reach(p);
+        let touch_pad = treach + map.get_cell_size_value() * 1.5;
+        let g0 = map.ground_distance(cu.h.pos.x, cu.h.pos.y);
+        let ram_cost = super::ram_cost_s();
+        let cos_on_route = ON_ROUTE_RAD.cos();
+        let cos_on_route_sq = cos_on_route * cos_on_route;
         let mut best = fallback;
         for row in &rest.rows[r0 * MOVES.len()..(r0 + 1) * MOVES.len()] {
             let mut clear = false;
+            let mut last_g_pos = cu.h.pos;
+            let mut last_g = g0;
             for (i, s) in row.iter().enumerate() {
                 let t = (i + 1) as f32;
                 if t >= best {
                     break;
                 }
-                let heading = normalize_angle(cu.h.heading + s.dh);
-                let fwd = Vector2::new(heading.sin(), heading.cos());
-                let h = Hull { pos: cu.h.pos + place(s.off, cu.h.heading), vel: fwd * s.speed, heading, yaw: 0.0, rudder: 0.0, power: 0.0 };
-                if let Some((_, nrm)) = h.contact(p, &land) {
-                    if !clear {
-                        continue;
+                let pos = Vector2::new(
+                    cu.h.pos.x + s.off.x * c0 + s.off.y * s0,
+                    cu.h.pos.y - s.off.x * s0 + s.off.y * c0,
+                );
+                let fwd = Vector2::new(s0 * s.cdh + c0 * s.sdh, c0 * s.cdh - s0 * s.sdh);
+                let g_clear = last_g - touch_pad;
+                let hit = if g_clear > 0.0 && pos.distance_squared_to(last_g_pos) < g_clear * g_clear {
+                    None
+                } else {
+                    last_g = map.ground_distance(pos.x, pos.y);
+                    last_g_pos = pos;
+                    if last_g > treach {
+                        None
+                    } else if !clear {
+                        if map.hull_touches_fwd(self.draft, pos, fwd, p, 0.0) {
+                            continue;
+                        }
+                        None
+                    } else {
+                        map.hull_contact_from_centre(self.draft, pos, fwd, p, last_g)
                     }
+                };
+                if let Some((_, nrm)) = hit {
                     let into = fwd.dot(nrm) * s.speed.signum();
                     if into <= -END_HIT {
-                        best = best.min(t + super::ram_cost_s() + self.route_left(&h, &c.route[cu.k..], ft));
+                        let heading = normalize_angle(cu.h.heading + s.dh);
+                        best = best.min(t + ram_cost + route_left_fast(pos, heading, s.speed));
                     }
                     break;
                 }
                 clear = true;
-                if s.speed > 0.5 && angle_difference(heading, Self::bow_goal(h.pos, wp, false)).abs() < ON_ROUTE_RAD {
-                    best = best.min(t + self.route_left(&h, &c.route[cu.k..], ft));
-                    break;
+                if s.speed > 0.5 {
+                    let to_wp = wp - pos;
+                    let dot = fwd.dot(to_wp);
+                    if dot > 0.0 && dot * dot > to_wp.length_squared() * cos_on_route_sq {
+                        let heading = normalize_angle(cu.h.heading + s.dh);
+                        best = best.min(t + route_left_fast(pos, heading, s.speed));
+                        break;
+                    }
                 }
             }
         }
@@ -512,17 +583,19 @@ impl ShipNavigator {
     /// Best-first over six paths from the hull now; None when the hull is on the route with its leg clear (follow).
     pub(crate) fn search_steering(&self, map: &NavigationMap, c: &SearchCtx) -> Option<SearchPlan> {
         let h0 = self.hull_now();
-        let touch0 = h0.contact(&self.params, &|q: Vector2| map.hull_land(self.draft, q.x, q.y)).is_some();
-        let near0 = h0.contact(&self.params, &|q: Vector2| margin_land(map, self.draft, q)).is_some();
+        let fwd0 = h0.fwd();
+        let touch0 = map.hull_touches_fwd(self.draft, h0.pos, fwd0, &self.params, 0.0);
+        let near0 = touch0 || map.hull_touches_fwd(self.draft, h0.pos, fwd0, &self.params, scrape_margin());
         let fast = match c.goal {
             Goal::Route => self.on_route(map, c, &h0, 0, false),
             Goal::Heading(_) => self.at_goal(map, c, &h0, 0, c.order < 0, false),
-            Goal::Stop => self.run_out_clear(map, &h0, self.get_stopping_distance(), h0.speed() < 0.0),
+            Goal::Stop => self.run_out_clear(map, &h0, self.get_stopping_distance(), h0.vel.dot(fwd0) < 0.0),
         };
         if !touch0 && fast {
             return None;
         }
-        let start = ArcPoint::new(h0.pos, h0.heading, h0.speed(), 0.0);
+        let g0 = map.ground_distance(h0.pos.x, h0.pos.y);
+        let start = ArcPoint::new(h0.pos, h0.heading, h0.vel.dot(fwd0), 0.0);
         // Stern first only to a waypoint close by; farther, turning round wins and open-water steering would undo it.
         let near = c.goal != Goal::Route || c.route[0].distance_to(h0.pos) < 3.0 * self.params.turning_circle_radius;
         let stop = matches!(c.goal, Goal::Heading(_)).then_some(STOP_MOVE);
@@ -532,6 +605,7 @@ impl ShipNavigator {
             mv, hold_order, follow_order, follow_astern, h: h0, grounded: self.grounded, t: 0.0, k: 0, holding: mv.sense != 0,
             forced: None, start_touch: touch0, near: near0, rams: 0, ram_t: f32::INFINITY, commit_t: if mv.sense != 0 { PLAN_MAX_S } else { 0.0 },
             min_sdf: f32::INFINITY, pen0: self.root_penalty(mv, hold_order), points: vec![start], travelled: 0.0, state: State::Running, first: None, reversed: false,
+            last_g_pos: h0.pos, last_g: g0, last_s_pos: h0.pos, last_s: c.sdf_here,
         }).collect();
         let mut cost: Vec<f32> = cursors.iter().map(|cu| self.cursor_cost(map, c, cu)).collect();
         let mut segments = 0;

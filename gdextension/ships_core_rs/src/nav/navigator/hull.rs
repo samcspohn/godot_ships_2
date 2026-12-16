@@ -13,8 +13,8 @@ const OUTLINE_STEPS: usize = 9;
 const CONTACT_SLACK: f32 = 1.5;
 
 // Interpolated SDF is not exactly 1-Lipschitz, hence the slack over the outline's half diagonal.
-fn touch_reach(p: &ShipParams) -> f32 {
-    CONTACT_SLACK * 0.5 * p.ship_length.hypot(p.ship_beam)
+pub(crate) fn touch_reach(p: &ShipParams) -> f32 {
+    CONTACT_SLACK * 0.5 * (p.ship_length * p.ship_length + p.ship_beam * p.ship_beam).sqrt()
 }
 
 /// Land distance at a point (m, negative on land) and its outward unit normal.
@@ -33,16 +33,20 @@ pub struct Hull {
 }
 
 impl Hull {
+    #[inline]
     pub fn fwd(&self) -> Vector2 {
-        Vector2::new(self.heading.sin(), self.heading.cos())
+        let (s, c) = self.heading.sin_cos();
+        Vector2::new(s, c)
     }
 
+    #[inline]
     pub fn speed(&self) -> f32 {
         self.vel.dot(self.fwd())
     }
 
     pub fn step(&mut self, p: &ShipParams, cmd_rudder: f32, target_power: f32, dt: f32) {
-        self.advance(p, cmd_rudder, target_power, dt, &mut false, None);
+        let fwd = self.fwd();
+        self.advance_fwd(p, cmd_rudder, target_power, dt, &mut false, None, fwd);
     }
 
     /// The deepest point of the hull box's outline inside land: (from it to the hull centre, land normal).
@@ -85,15 +89,22 @@ impl Hull {
 
     /// `step_land` with `contact` already taken.
     pub fn step_hit(&mut self, p: &ShipParams, cmd_rudder: f32, target_power: f32, dt: f32, grounded: &mut bool, hit: Option<(Vector2, Vector2)>) {
+        let fwd = self.fwd();
+        self.step_hit_fwd(p, cmd_rudder, target_power, dt, grounded, hit, fwd);
+    }
+
+    #[inline]
+    pub fn step_hit_fwd(&mut self, p: &ShipParams, cmd_rudder: f32, target_power: f32, dt: f32, grounded: &mut bool, hit: Option<(Vector2, Vector2)>, fwd: Vector2) {
         if let Some((_, n)) = hit {
             self.vel -= n * self.vel.dot(n).min(0.0);
         }
-        self.advance(p, cmd_rudder, target_power, dt, grounded, hit.map(|h| h.0));
+        self.advance_fwd(p, cmd_rudder, target_power, dt, grounded, hit.map(|h| h.0), fwd);
     }
 
-    fn advance(&mut self, p: &ShipParams, cmd_rudder: f32, target_power: f32, dt: f32, grounded: &mut bool, away: Option<Vector2>) {
+    #[inline]
+    fn advance_fwd(&mut self, p: &ShipParams, cmd_rudder: f32, target_power: f32, dt: f32, grounded: &mut bool, away: Option<Vector2>, fwd: Vector2) {
         let mut helm = Helm { rudder: self.rudder, power: self.power, grounded: *grounded };
-        let o = control(p, &mut helm, self.fwd(), self.vel, cmd_rudder, target_power, away, dt);
+        let o = control(p, &mut helm, fwd, self.vel, cmd_rudder, target_power, away, dt);
         (self.rudder, self.power, *grounded) = (helm.rudder, helm.power, helm.grounded);
         if let Some(w) = o.yaw {
             self.yaw = w;
@@ -110,7 +121,13 @@ impl Hull {
 
 /// Rudder that brings the bow onto `desired` with the least overshoot: full over
 /// until the swing still to come while the rudder centres would carry it there.
+#[inline]
 pub fn rudder_to_heading(h: &Hull, p: &ShipParams, desired: f32, reverse: bool) -> f32 {
+    rudder_to_heading_spd(h, p, desired, reverse, h.speed())
+}
+
+#[inline]
+pub fn rudder_to_heading_spd(h: &Hull, p: &ShipParams, desired: f32, reverse: bool, spd: f32) -> f32 {
     let diff = normalize_angle(desired - h.heading);
     let drift = h.yaw * h.rudder.abs() * p.rudder_response_time;
     let eff = normalize_angle(desired - drift * 0.5 - h.heading);
@@ -125,7 +142,7 @@ pub fn rudder_to_heading(h: &Hull, p: &ShipParams, desired: f32, reverse: bool) 
         rudder *= diff.abs() / lead.max(0.01);
     }
     // Rudder authority follows the water over it, not the throttle order.
-    let astern = if h.speed().abs() > 0.5 { h.speed() < 0.0 } else { reverse };
+    let astern = if spd.abs() > 0.5 { spd < 0.0 } else { reverse };
     if astern {
         rudder = -rudder;
     }

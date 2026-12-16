@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::field::has;
 use super::hive::wrap;
 use super::station::{Scan, WINDOW_M};
+use crate::nav::sail_table::NO_NEIGHBOUR;
 
 pub const AWAY_RATIO: f32 = 2.0;
 pub const CONE_HALF: f32 = 40.0 * std::f32::consts::PI / 180.0;
@@ -128,7 +129,7 @@ impl Scan<'_> {
         }
         if a.offense {
             for m in 0..2 {
-                if has(&self.seen[m][0], k) {
+                if self.is_seen(m, false, k) {
                     d.map(|d| bump(&d.why[1 + m]));
                     return None;
                 }
@@ -159,9 +160,13 @@ impl Scan<'_> {
     /// v4 cover_deep: every hull-deep neighbour safe too.
     fn cover_deep(&self, a: &CoverArgs, k: usize) -> bool {
         let v = self.vis;
-        let (ix, iz) = v.grid_of(v.centres[k]);
-        NEIGHBOURS.iter().all(|&(dx, dz)| v.water(ix + dx, iz + dz)
-            .is_none_or(|n| v.sdf_c[n] < self.clearance || self.cover_safe(a, n, v.centres[n], None).is_some()))
+        self.lay.adj[k].iter().all(|&nu| {
+            if nu == NO_NEIGHBOUR {
+                return true;
+            }
+            let n = nu as usize;
+            v.sdf_c[n] < self.clearance || self.cover_safe(a, n, v.centres[n], None).is_some()
+        })
     }
 
     fn eta(&self, k: usize, p: Vector2) -> f32 {
@@ -196,12 +201,12 @@ impl Scan<'_> {
     /// quarter, the island mesh says.
     fn lead(&self, k: usize, p: Vector2, d: Option<&CoverDiag>, used: &Cell<u32>) -> u32 {
         let v = self.vis;
-        let (ix, iz) = v.grid_of(v.centres[k]);
         let centre = p == v.centres[k];
+        let adj = &self.lay.adj[k];
         self.cover_targets(self.eta(k, p)).into_iter().filter(|&(q, col)| {
-            let Some(col) = col.filter(|_| p.distance_to(q) <= self.reach) else { return false };
+            let Some(col) = col.filter(|_| p.distance_squared_to(q) <= self.reach * self.reach) else { return false };
             let here = has(col, k);
-            let edge = !centre || NEIGHBOURS.iter().any(|&(dx, dz)| v.water(ix + dx, iz + dz).is_some_and(|n| has(col, n) != here));
+            let edge = !centre || adj.iter().any(|&nu| nu != NO_NEIGHBOUR && has(col, nu as usize) != here);
             if edge { self.mesh(p, q, d, used).unwrap_or(here) } else { here }
         }).count() as u32
     }
@@ -247,7 +252,7 @@ impl Scan<'_> {
     pub fn cover_search(&self, a: &CoverArgs, d: &mut CoverDiag) -> Option<Hit> {
         let own;
         let route: &[f32] = if a.from.distance_to(self.my) < self.vis.cell { self.route() } else {
-            own = self.vis.water_route(a.from, self.clearance, WINDOW_M);
+            own = self.route_from(a.from, WINDOW_M);
             &own
         };
         let mut cells: Vec<(f32, usize, bool)> = route.iter().enumerate().filter(|(_, r)| r.is_finite())

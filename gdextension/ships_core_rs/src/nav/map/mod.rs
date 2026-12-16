@@ -7,7 +7,7 @@ mod build;
 mod cover;
 mod path;
 mod sdf;
-mod query;
+pub(crate) mod query;
 
 /// Direction offsets for the 8-connected grid. `dir_from_offset` and
 /// `turn_angle_lut` are both indexed in this order.

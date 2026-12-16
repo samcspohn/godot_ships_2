@@ -59,6 +59,9 @@ fn segment_clips_aabb(
 fn los_clear_raw(map: &NavigationMap, cell_size: f32, a: Vector2, b: Vector2, cl: f32) -> bool {
     let step = cell_size * 0.25;
     let thresh = cl + step * 0.5;
+    if map.get_distance_impl(b.x, b.y) < thresh {
+        return false;
+    }
     let d = b - a;
     let len = d.length();
     if len < 1e-4 {
@@ -74,7 +77,7 @@ fn los_clear_raw(map: &NavigationMap, cell_size: f32, a: Vector2, b: Vector2, cl
         }
         t += (sdf - thresh).max(step);
     }
-    map.get_distance_impl(b.x, b.y) >= thresh
+    true
 }
 
 impl HpaGraph {
@@ -98,8 +101,24 @@ impl HpaGraph {
             return true;
         }
         if !self.circles.is_empty() {
-            return self.circles_clear(a, b);
+            let vis = self.vis.as_ref().map(|v| v.bind());
+            let vis = vis.as_deref().filter(|v| v.is_ready());
+            return self.circles_clear_with(a, b, vis);
         }
+        self.segment_threat_grid_clear(a, b)
+    }
+
+    fn segment_threat_clear_with(&self, a: Vector2, b: Vector2, active: bool, vis: Option<&VisibilityGrid>) -> bool {
+        if !active {
+            return true;
+        }
+        if !self.circles.is_empty() {
+            return self.circles_clear_with(a, b, vis);
+        }
+        self.segment_threat_grid_clear(a, b)
+    }
+
+    fn segment_threat_grid_clear(&self, a: Vector2, b: Vector2) -> bool {
         let sub = self.sub_layer_active.get();
         let node_cells = if sub { self.sub_size } else { self.cluster_size };
         let (nx, nz) = if sub { (self.nsubx, self.nsubz) } else { (self.ncx, self.ncz) };
@@ -179,32 +198,37 @@ impl HpaGraph {
         self.circles.iter().any(|(c, oc)| Self::circle_sees(c, *oc, p, vis))
     }
 
-    fn circles_clear(&self, a: Vector2, b: Vector2) -> bool {
-        let vis = self.vis.as_ref().map(|v| v.bind());
-        let vis = vis.as_deref().filter(|v| v.is_ready());
+    fn circles_clear_with(&self, a: Vector2, b: Vector2, vis: Option<&VisibilityGrid>) -> bool {
         let step = vis.map_or(self.cell_size, |v| v.cell * 0.5).max(self.cell_size);
         let node_w = self.cluster_size as f32 * self.cell_size;
+        let inv_node_w = 1.0 / node_w;
+        let half_cell = self.cell_size * 0.5;
         let node = |p: Vector2| -> (i32, i32) {
-            (((p.x - self.min_x + self.cell_size * 0.5) / node_w).floor() as i32,
-             ((p.y - self.min_z + self.cell_size * 0.5) / node_w).floor() as i32)
+            (((p.x - self.min_x + half_cell) * inv_node_w).floor() as i32,
+             ((p.y - self.min_z + half_cell) * inv_node_w).floor() as i32)
         };
         let (start_node, goal_node) = (node(a), node(b));
         let ab = b - a;
         let len2 = ab.length_squared();
+        let len = len2.sqrt();
+        let inv_len = if len > 0.0 { 1.0 / len } else { 0.0 };
         for (c, oc) in &self.circles {
             let (o, r) = (c.origin, c.radius);
             if r <= 0.0 {
                 continue;
             }
+            let r2 = r * r;
             let t_close = if len2 > 0.0 { ((o - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
-            if (a + ab * t_close).distance_squared_to(o) >= r * r || t_close <= 0.0 {
+            let d2 = (a + ab * t_close).distance_squared_to(o);
+            if d2 >= r2 || t_close <= 0.0 {
                 continue;
             }
-            let half = (r * r - (a + ab * t_close).distance_squared_to(o)).sqrt() / len2.sqrt();
+            let half = (r2 - d2).sqrt() * inv_len;
             let (t0, t1) = ((t_close - half).max(0.0), (t_close + half).min(1.0));
-            let n = (((t1 - t0) * len2.sqrt() / step).ceil() as usize).max(1);
+            let n = (((t1 - t0) * len / step).ceil() as usize).max(1);
+            let inv_n = (t1 - t0) / n as f32;
             for k in 0..=n {
-                let p = a + ab * (t0 + (t1 - t0) * k as f32 / n as f32);
+                let p = a + ab * (t0 + k as f32 * inv_n);
                 if node(p) == goal_node || node(p) == start_node {
                     continue;
                 }
@@ -279,54 +303,59 @@ impl HpaGraph {
             return input.to_vec();
         }
 
-        // Bind once: los_clear and this pass are both called in tight loops.
+        // Bind once: los_clear and threat checks are both called in tight loops.
         let map = self.nav_map.as_ref().unwrap().bind();
+        let vis_guard = if threat_active && !self.circles.is_empty() {
+            self.vis.as_ref().map(|v| v.bind())
+        } else {
+            None
+        };
+        let vis = vis_guard.as_deref().filter(|v| v.is_ready());
 
         // Terrain + threat visibility, the single predicate the whole pass runs on.
         let clear = |a: Vector2, b: Vector2, cl: f32| -> bool {
             los_clear_raw(&map, self.cell_size, a, b, cl)
-                && self.segment_threat_clear(a, b, threat_active)
+                && self.segment_threat_clear_with(a, b, threat_active, vis)
         };
 
         let merge_eps = self.cell_size * 0.1;
 
-        // With exposure priced, a shortcut may not cost more than the
-        // corridor it replaces: a -> pts... -> end against a -> end.
         let priced = self.threat_cost_mode.get() && !self.threats_muted.get();
-        let corridor_ok = |a: Vector2, pts: &[Vector2], end: Vector2| -> bool {
-            if !priced {
-                return true;
-            }
-            let mut prev = a;
-            let mut total = 0.0f32;
-            for &q in pts {
-                total += self.priced_len(prev, q);
-                prev = q;
-            }
-            total += self.priced_len(prev, end);
-            self.priced_len(a, end) <= total + merge_eps
-        };
 
         // -- Steps 1 & 4: tangent sweep --
         let sweep_pass = |src: &[Vector2]| -> Vec<Vector2> {
             let n = src.len() as i32;
+            let mut prefix: Vec<f32> = Vec::new();
+            if priced {
+                prefix.reserve(src.len());
+                prefix.push(0.0);
+                for k in 0..src.len() - 1 {
+                    prefix.push(prefix[k] + self.priced_len(src[k], src[k + 1]));
+                }
+            }
             let mut out: Vec<Vector2> = Vec::with_capacity(src.len());
             out.push(src[0]);
 
             let mut i: i32 = 0;
             while i + 1 < n {
                 let a_anchor = *out.last().unwrap();
+                let first_leg = if priced { self.priced_len(a_anchor, src[(i + 1) as usize]) } else { 0.0 };
 
-                // Farthest route point the anchor can still see. Two tiers:
-                // preferred stand-off first; if nothing ahead is reachable at
-                // hug_cl, retry at the passability floor. That second scan
-                // cannot fail because the input route already satisfies
-                // hard_cl throughout, so t = i + 1 is always reachable.
                 let mut j: i32 = -1;
                 let mut use_cl = hug_cl;
                 let sees = |t: i32, cl: f32| -> bool {
-                    clear(a_anchor, src[t as usize], cl)
-                        && corridor_ok(a_anchor, &src[(i + 1) as usize..t as usize], src[t as usize])
+                    if !clear(a_anchor, src[t as usize], cl) {
+                        return false;
+                    }
+                    if !priced {
+                        return true;
+                    }
+                    let total = if t == i + 1 {
+                        first_leg
+                    } else {
+                        first_leg + (prefix[t as usize] - prefix[(i + 1) as usize])
+                    };
+                    self.priced_len(a_anchor, src[t as usize]) <= total + merge_eps
                 };
                 for t in (i + 1..n).rev() {
                     if sees(t, hug_cl) {
@@ -345,25 +374,27 @@ impl HpaGraph {
                 }
 
                 if j < 0 {
-                    // Belt-and-braces: the input route itself fails its own
-                    // floor. Copy its next vertex rather than inventing one.
                     out.push(src[(i + 1) as usize]);
                     i += 1;
                     continue;
                 }
                 if j >= n - 1 {
-                    break; // goal is visible -- appended below
+                    break;
                 }
 
-                // src[j + 1] is hidden from the anchor. Bisect src[j] -> src[j+1]
-                // for the last point that is not: the ray that just grazes the
-                // obstacle, validated at whichever tier found j.
+                let base_to_j = if priced {
+                    if j == i + 1 { first_leg } else { first_leg + (prefix[j as usize] - prefix[(i + 1) as usize]) }
+                } else {
+                    0.0
+                };
                 let mut lo = 0.0f32;
                 let mut hi = 1.0f32;
                 for _ in 0..PULL_BISECT_STEPS {
                     let mid = (lo + hi) * 0.5;
                     let q = src[j as usize].lerp(src[(j + 1) as usize], mid);
-                    if clear(a_anchor, q, use_cl) && corridor_ok(a_anchor, &src[(i + 1) as usize..=j as usize], q) {
+                    let ok = clear(a_anchor, q, use_cl)
+                        && (!priced || self.priced_len(a_anchor, q) <= base_to_j + self.priced_len(src[j as usize], q) + merge_eps);
+                    if ok {
                         lo = mid;
                     } else {
                         hi = mid;
@@ -450,11 +481,14 @@ impl HpaGraph {
                     hard_cl
                 };
 
+                let base_via = if priced {
+                    self.priced_len(u, v) + self.priced_len(v, w) + merge_eps
+                } else {
+                    0.0
+                };
                 let via_ok = |c: Vector2| -> bool {
                     clear(u, c, v_cl) && clear(c, w, v_cl)
-                        && (!priced
-                            || self.priced_len(u, c) + self.priced_len(c, w)
-                                <= self.priced_len(u, v) + self.priced_len(v, w) + merge_eps)
+                        && (!priced || self.priced_len(u, c) + self.priced_len(c, w) <= base_via)
                 };
                 let mut lo = 0.0f32;
                 if via_ok(v + delta) {

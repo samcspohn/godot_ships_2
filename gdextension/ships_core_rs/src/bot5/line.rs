@@ -35,34 +35,66 @@ pub struct Column {
     pub a1: f32,
     /// How far past its edges the sector reaches.
     pub margin: f32,
+    d0: Vector2,
+    d1: Vector2,
 }
 
 impl Column {
-    pub fn ang(&self, p: Vector2) -> f32 {
-        let v = p - self.centre;
-        v.dot(self.back.rotated(FRAC_PI_2)).atan2(v.dot(self.back))
+    pub fn new(centre: Vector2, back: Vector2, a0: f32, a1: f32, margin: f32) -> Self {
+        Column { centre, back, a0, a1, margin, d0: back.rotated(a0), d1: back.rotated(a1) }
     }
 
+    pub fn with_margin(&self, margin: f32) -> Self {
+        Column { margin, ..*self }
+    }
+
+    #[inline]
+    pub fn ang(&self, p: Vector2) -> f32 {
+        let v = p - self.centre;
+        let perp = Vector2::new(-self.back.y, self.back.x);
+        v.dot(perp).atan2(v.dot(self.back))
+    }
+
+    #[inline]
+    fn inside_wedge(&self, v: Vector2) -> bool {
+        let c0 = self.d0.cross(v);
+        let c1 = self.d1.cross(v);
+        if self.a1 - self.a0 <= PI {
+            c0 >= 0.0 && c1 <= 0.0
+        } else {
+            c0 >= 0.0 || c1 <= 0.0
+        }
+    }
+
+    #[inline]
     pub fn contains(&self, p: Vector2) -> bool {
-        self.nearest(p).is_none_or(|q| q.distance_to(p) <= self.margin)
+        let v = p - self.centre;
+        if self.inside_wedge(v) {
+            return true;
+        }
+        let q0 = self.d0 * v.dot(self.d0).max(0.0);
+        let q1 = self.d1 * v.dot(self.d1).max(0.0);
+        let m2 = self.margin * self.margin;
+        (v - q0).length_squared() <= m2 || (v - q1).length_squared() <= m2
     }
 
     /// `p`, or the nearest point `margin` outside the wedge.
     pub fn clamp(&self, p: Vector2) -> Vector2 {
         match self.nearest(p) {
-            Some(q) if q.distance_to(p) > self.margin => q + (p - q).normalized() * self.margin,
+            Some(q) if q.distance_squared_to(p) > self.margin * self.margin => q + (p - q).normalized() * self.margin,
             _ => p,
         }
     }
 
     /// Nearest point of the bare wedge; None inside it.
     fn nearest(&self, p: Vector2) -> Option<Vector2> {
-        if (self.a0..=self.a1).contains(&self.ang(p)) {
+        let v = p - self.centre;
+        if self.inside_wedge(v) {
             return None;
         }
-        let v = p - self.centre;
-        [self.a0, self.a1].map(|a| { let d = self.back.rotated(a); self.centre + d * v.dot(d).max(0.0) })
-            .into_iter().min_by(|x, y| x.distance_to(p).total_cmp(&y.distance_to(p)))
+        let q0 = self.centre + self.d0 * v.dot(self.d0).max(0.0);
+        let q1 = self.centre + self.d1 * v.dot(self.d1).max(0.0);
+        Some(if q0.distance_squared_to(p) <= q1.distance_squared_to(p) { q0 } else { q1 })
     }
 
     /// The wedge grown by `margin`, from `near` to `far` along the centre line: the a0 edge, the tip's arc when
@@ -82,7 +114,7 @@ impl Column {
     /// Grown by `n` of its own widths each side.
     pub fn widened(&self, n: f32) -> Column {
         let w = (self.a1 - self.a0) * n;
-        Column { a0: (self.a0 - w).max(-PI), a1: (self.a1 + w).min(PI), ..*self }
+        Column::new(self.centre, self.back, (self.a0 - w).max(-PI), (self.a1 + w).min(PI), self.margin)
     }
 
     /// Bearing from the midline in half-widths: 1 on the edges.
@@ -131,7 +163,7 @@ impl Line {
     }
 
     fn frame(&self) -> Column {
-        Column { centre: self.centre(), back: -self.fwd, a0: self.a0, a1: self.a1, margin: SECTOR_MARGIN_M }
+        Column::new(self.centre(), -self.fwd, self.a0, self.a1, SECTOR_MARGIN_M)
     }
 
     /// The enemy front (lateral offsets from the axis, `pad` added each side) as bearings at the enemy's line, kept
@@ -225,7 +257,7 @@ impl Line {
     pub fn column(&self, id: i64) -> Option<Column> {
         let k = self.ids.iter().position(|x| *x == id)?;
         let w = self.width(self.ids.len());
-        Some(Column { a0: self.a0 + k as f32 * w, a1: self.a0 + (k + 1) as f32 * w, ..self.frame() })
+        Some(Column::new(self.centre(), -self.fwd, self.a0 + k as f32 * w, self.a0 + (k + 1) as f32 * w, SECTOR_MARGIN_M))
     }
 }
 
@@ -262,7 +294,7 @@ mod tests {
     fn sector_reaches_its_margin_past_the_edges_and_rounds_the_tip() {
         let mut l = line();
         l.r = 20000.0;
-        let c = Column { a0: -0.1, a1: 0.1, ..l.frame() };
+        let c = Column::new(l.centre(), -l.fwd, -0.1, 0.1, SECTOR_MARGIN_M);
         let edge = c.ray(0.1, 10000.0);
         let out = edge + c.back.rotated(0.1 + FRAC_PI_2);
         assert!(c.contains(edge + (out - edge) * 1100.0) && !c.contains(edge + (out - edge) * 1300.0));
@@ -275,7 +307,8 @@ mod tests {
 
     #[test]
     fn soft_sector_widens_by_its_width_and_measures_off_the_midline() {
-        let c = Column { a0: 0.1, a1: 0.3, ..line().frame() };
+        let l = line();
+        let c = Column::new(l.centre(), -l.fwd, 0.1, 0.3, SECTOR_MARGIN_M);
         let w = c.widened(1.0);
         assert!((w.a0 + 0.1).abs() < 1e-6 && (w.a1 - 0.5).abs() < 1e-6);
         assert!(c.off_mid(c.ray(0.2, 5000.0)) < 1e-3 && (c.off_mid(c.ray(0.3, 5000.0)) - 1.0).abs() < 1e-3);
@@ -305,7 +338,7 @@ mod tests {
         l.r = 0.0;
         let own = [Vector2::new(-9000.0, -1000.0), Vector2::new(9000.0, 3000.0), Vector2::new(0.0, -9000.0)];
         let (a0, a1) = l.span(&own, Some((-1000.0, 1000.0)), (FRONT_PAD_M, FRONT_PAD_M));
-        let f = Column { a0, a1, ..l.frame() };
+        let f = Column::new(l.centre(), -l.fwd, a0, a1, SECTOR_MARGIN_M);
         assert!(a1 - a0 > SPAN_MAX && own.iter().all(|p| f.contains(*p)));
     }
 

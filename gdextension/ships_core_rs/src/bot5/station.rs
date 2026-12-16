@@ -7,9 +7,10 @@ use crate::nav::visibility::VisibilityGrid;
 use crate::projectile::manager::point_store::{pool_room, PtTable, Store, ROLES};
 
 use super::features::Features;
-use super::field::{has, Layout, TeamField};
+use super::field::{has, or_span, Layout, TeamField};
 use super::hive::wrap;
 use super::snapshot::{rot_y, ShipState};
+use crate::nav::sail_table::NO_NEIGHBOUR;
 
 /// An incomplete curve is re-read from its table at most this often, and only once the table has grown.
 const CURVE_RETRY_S: f64 = 5.0;
@@ -88,6 +89,9 @@ pub struct Curve {
     /// Per LUT_M step: per aspect value, and the aspect mean.
     lut: Vec<f32>,
     lut_mean: Vec<f32>,
+    /// >0 when `aspects` is uniform starting at 0; enables O(1) aspect lookup in `at()`.
+    inv_aspect_step: f32,
+    aspect_max: f32,
     done: bool,
     at: f64,
     buckets: usize,
@@ -132,7 +136,7 @@ impl Curve {
         let done = t.built() >= nr * na;
         let mean = (0..nr).map(|ri| v[ri * na..(ri + 1) * na].iter().sum::<f32>() / na.max(1) as f32).collect();
         let mut c = Curve { ranges: t.ranges.iter().map(|&r| r as f32).collect(), aspects: t.aspects.iter().map(|&a| a as f32).collect(),
-            v, rv, hit, mean, lut: Vec::new(), lut_mean: Vec::new(), done, at: now, buckets: t.built() };
+            v, rv, hit, mean, lut: Vec::new(), lut_mean: Vec::new(), inv_aspect_step: 0.0, aspect_max: 0.0, done, at: now, buckets: t.built() };
         c.resample();
         c
     }
@@ -155,6 +159,14 @@ impl Curve {
         let na = self.aspects.len();
         self.lut = (0..n).flat_map(|i| (0..na).map(move |ai| (i as f32 * LUT_M, ai))).map(|(r, ai)| self.exact_at(r, ai)).collect();
         self.lut_mean = (0..n).map(|i| self.exact_mean(i as f32 * LUT_M)).collect();
+        self.inv_aspect_step = 0.0;
+        self.aspect_max = self.aspects.last().copied().unwrap_or(0.0);
+        if na >= 2 && self.aspects[0].abs() < 1e-4 {
+            let step = self.aspects[1] - self.aspects[0];
+            if step > 1e-4 && self.aspects.iter().enumerate().all(|(i, &a)| (a - i as f32 * step).abs() < 1e-3) {
+                self.inv_aspect_step = 1.0 / step;
+            }
+        }
     }
 
     fn exact_at(&self, range: f32, ai: usize) -> f32 {
@@ -169,8 +181,10 @@ impl Curve {
         self.mean[ri] * (1.0 - rf) + self.mean[(ri + 1).min(n - 1)] * rf
     }
 
+    #[inline]
     fn step(&self, range: f32) -> usize {
-        ((range / LUT_M).round().max(0.0) as usize).min(self.lut_mean.len() - 1)
+        let i = if range <= 0.0 { 0 } else { (range * (1.0 / LUT_M) + 0.5) as usize };
+        i.min(self.lut_mean.len() - 1)
     }
 
     fn frac(xs: &[f32], x: f32) -> (usize, f32) {
@@ -184,9 +198,22 @@ impl Curve {
         (i, (x - xs[i]) / (xs[i + 1] - xs[i]))
     }
 
+    #[inline]
     pub fn at(&self, range: f32, aspect: f32) -> f32 {
         let na = self.aspects.len();
         let row = &self.lut[self.step(range) * na..][..na];
+        if self.inv_aspect_step > 0.0 {
+            if aspect <= 0.0 {
+                return row[0];
+            }
+            if aspect >= self.aspect_max {
+                return row[na - 1];
+            }
+            let f = aspect * self.inv_aspect_step;
+            let ai = (f as usize).min(na - 2);
+            let af = f - ai as f32;
+            return row[ai] * (1.0 - af) + row[ai + 1] * af;
+        }
         let (ai, af) = Self::frac(&self.aspects, aspect);
         row[ai] * (1.0 - af) + row[(ai + 1).min(na - 1)] * af
     }
@@ -274,65 +301,72 @@ impl Curves {
 }
 
 /// Damage per minute from a shooter's AP/HE curves (the better shell at each range) plus its secondaries in their reach.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct Fire<'a> {
     curves: [Option<&'a Curve>; 2],
     gun: &'a ShipState,
     /// Whose pose sets the aspect: the target, or the shooter itself for fire on us.
     pub ship: &'a ShipState,
-    /// Per LUT_M step, aspect mean, mains only, already in damage per minute.
-    mean: Vec<f32>,
+    per_min: f32,
     /// Calibration books mains only.
     pub sec_on: bool,
 }
 
 impl<'a> Fire<'a> {
+    #[inline]
     pub fn new(curves: [Option<&'a Curve>; 2], gun: &'a ShipState, ship: &'a ShipState) -> Self {
-        let n = curves.iter().flatten().map(|c| c.lut_mean.len()).max().unwrap_or(1);
-        let mut f = Fire { curves, gun, ship, mean: Vec::new(), sec_on: true };
-        let pm = f.per_min();
-        f.mean = (0..n).map(|i| {
-            let r = i as f32 * LUT_M;
-            (0..2).filter_map(|a| f.curves[a].map(|c| c.mean_at(r) * gun.damage[a])).fold(0.0, f32::max) * pm
-        }).collect();
-        f
+        let per_min = if gun.reload <= 0.0 { 0.0 } else { gun.barrels * 60.0 / gun.reload };
+        Fire { curves, gun, ship, per_min, sec_on: true }
     }
 
     /// Only `ammo`'s curve (0 AP, 1 HE) when it has one; None keeps the worse of the two.
+    #[inline]
     pub fn read(self, ammo: Option<usize>) -> Self {
         match ammo.filter(|&a| self.curves[a].is_some()) {
             Some(a) => {
                 let mut c = self.curves;
                 c[1 - a] = None;
-                Fire { sec_on: self.sec_on, ..Fire::new(c, self.gun, self.ship) }
+                Fire { curves: c, ..self }
             }
             None => self,
         }
     }
 
+    #[inline]
     pub fn mains(self) -> Self {
         Fire { sec_on: false, ..self }
     }
 
-    fn per_min(&self) -> f32 {
-        if self.gun.reload <= 0.0 { 0.0 } else { self.gun.barrels * 60.0 / self.gun.reload }
-    }
-
+    #[inline]
     pub fn gun_range(&self) -> f32 {
         self.gun.gun_range
     }
 
+    #[inline]
     pub fn sec_at(&self, d: f32) -> f32 {
         if self.sec_on && d <= self.gun.sec_range { self.gun.sec_dpm } else { 0.0 }
     }
 
+    #[inline]
     pub fn mean_at(&self, d: f32) -> f32 {
-        self.mean[((d / LUT_M).round().max(0.0) as usize).min(self.mean.len() - 1)] + self.sec_at(d)
+        let v = match self.curves {
+            [Some(c0), Some(c1)] => (c0.mean_at(d) * self.gun.damage[0]).max(c1.mean_at(d) * self.gun.damage[1]),
+            [Some(c0), None] => c0.mean_at(d) * self.gun.damage[0],
+            [None, Some(c1)] => c1.mean_at(d) * self.gun.damage[1],
+            [None, None] => 0.0,
+        };
+        v * self.per_min + self.sec_at(d)
     }
 
+    #[inline]
     pub fn at(&self, d: f32, aspect: f32) -> f32 {
-        let v = (0..2).filter_map(|a| self.curves[a].map(|c| c.at(d, aspect) * self.gun.damage[a])).fold(0.0, f32::max);
-        v * self.per_min() + self.sec_at(d)
+        let v = match self.curves {
+            [Some(c0), Some(c1)] => (c0.at(d, aspect) * self.gun.damage[0]).max(c1.at(d, aspect) * self.gun.damage[1]),
+            [Some(c0), None] => c0.at(d, aspect) * self.gun.damage[0],
+            [None, Some(c1)] => c1.at(d, aspect) * self.gun.damage[1],
+            [None, None] => 0.0,
+        };
+        v * self.per_min + self.sec_at(d)
     }
 
     /// One main salvo of `shells` against `pools` (section HP left, SAT_SECTIONS order): its damage, and the HP it
@@ -353,6 +387,7 @@ impl<'a> Fire<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Threat<'a> {
     pub at: Vector2,
     pub range: f32,
@@ -461,26 +496,49 @@ pub fn harm_by(threats: &[Threat], seen: bool, k: usize, p: Vector2, heading: Op
         return 0.0;
     }
     let (mut harm, mut shooters) = (0.0f32, 0.0f32);
-    let mut b: Vec<(f32, f32)> = Vec::new();
+    let mut b_buf = [(0.0f32, 0.0f32); 32];
+    let mut nb = 0usize;
+    let mut top = 0.0f32;
+    let w_idx = k / 64;
+    let w_bit = k % 64;
     for t in threats {
-        let d = t.at.distance_to(p);
-        if d > t.range || !t.row.is_none_or(|r| r[k / 64].load(Relaxed) >> (k % 64) & 1 != 0) {
+        let d2 = t.at.distance_squared_to(p);
+        if d2 > t.range * t.range || !t.row.is_none_or(|r| r[w_idx].load(Relaxed) >> w_bit & 1 != 0) {
             continue;
         }
+        let d = d2.sqrt();
         let (dps, h) = threat_h(t, d);
         if dps <= 0.0 {
             continue;
         }
-        let shown = heading.map_or(1.0, |h| t.fire.at(d, wrap((t.at.x - p.x).atan2(t.at.y - p.y) - h).abs().to_degrees()) * t.weight / dps);
+        let need_brg = heading.is_some() || h > 0.0;
+        let brg = if need_brg { (t.at.x - p.x).atan2(t.at.y - p.y) } else { 0.0 };
+        let shown = heading.map_or(1.0, |hd| t.fire.at(d, wrap(brg - hd).abs().to_degrees()) * t.weight / dps);
         harm += shown * h;
         shooters += h / dps;
         if h > 0.0 {
-            b.push(((t.at.x - p.x).atan2(t.at.y - p.y), h));
+            if h > top {
+                top = h;
+            }
+            if nb < b_buf.len() {
+                b_buf[nb] = (brg, h);
+                nb += 1;
+            }
         }
     }
-    let top = b.iter().map(|x| x.1).fold(0.0f32, f32::max);
-    let mut arc: Vec<f32> = b.iter().filter(|x| x.1 >= top * CROSSFIRE_MIN_SHARE).map(|x| x.0).collect();
-    let spread = ((arc_of(&mut arc) - CROSSFIRE_FREE) / (CROSSFIRE_FULL - CROSSFIRE_FREE)).clamp(0.0, 1.0);
+    if nb == 0 {
+        return 0.0;
+    }
+    let mut arc_buf = [0.0f32; 32];
+    let mut na = 0usize;
+    let thresh = top * CROSSFIRE_MIN_SHARE;
+    for &(brg, h) in &b_buf[..nb] {
+        if h >= thresh {
+            arc_buf[na] = brg;
+            na += 1;
+        }
+    }
+    let spread = ((arc_of(&mut arc_buf[..na]) - CROSSFIRE_FREE) / (CROSSFIRE_FULL - CROSSFIRE_FREE)).clamp(0.0, 1.0);
     harm * (1.0 + HARM_FOCUS * (shooters - 1.0).max(0.0)) * (1.0 + HARM_CROSSFIRE * spread)
 }
 
@@ -537,6 +595,134 @@ pub struct Foe<'a> {
     pub at: [Pos; 2],
 }
 
+const DIAL_CARD: u32 = 70;
+const DIAL_DIAG: u32 = 99;
+const DIAL_BUCKETS: usize = 128;
+const DIR_HDG: [f32; 8] = [
+    std::f32::consts::FRAC_PI_2,
+    -std::f32::consts::FRAC_PI_2,
+    0.0,
+    std::f32::consts::PI,
+    std::f32::consts::FRAC_PI_4,
+    3.0 * std::f32::consts::FRAC_PI_4,
+    -std::f32::consts::FRAC_PI_4,
+    -3.0 * std::f32::consts::FRAC_PI_4,
+];
+
+pub struct RouteTree {
+    dist: Vec<f32>,
+    parent: Vec<u32>,
+    dir: Vec<u8>,
+}
+
+fn dial_tree(lay: &Layout, vis: &VisibilityGrid, from: Vector2, clearance: f32, max_m: f32) -> RouteTree {
+    let n = vis.centres.len();
+    let mut dist = vec![f32::INFINITY; n];
+    let mut parent = vec![NO_NEIGHBOUR; n];
+    let mut dir = vec![0u8; n];
+    let Some(start) = vis.cell_of(from) else {
+        return RouteTree { dist, parent, dir };
+    };
+    let max_u = ((max_m / vis.cell) * DIAL_CARD as f32).floor().max(0.0) as u32;
+    let mut dist_u = vec![u32::MAX; n];
+    let mut buckets: [Vec<u32>; DIAL_BUCKETS] = std::array::from_fn(|_| Vec::new());
+    dist_u[start] = 0;
+    dist[start] = 0.0;
+    buckets[0].push(start as u32);
+    let mut queued = 1usize;
+    let mut cur_d = 0u32;
+    let adj = &lay.adj;
+    let sdf_c = &vis.sdf_c;
+    let cell = vis.cell;
+    let diag_m = cell * std::f32::consts::SQRT_2;
+    while queued > 0 && cur_d <= max_u {
+        let b = (cur_d as usize) & (DIAL_BUCKETS - 1);
+        while let Some(ku) = buckets[b].pop() {
+            queued -= 1;
+            let k = ku as usize;
+            if cur_d > dist_u[k] {
+                continue;
+            }
+            let dk = dist[k];
+            for (slot, &nu) in adj[k].iter().enumerate() {
+                if nu == NO_NEIGHBOUR {
+                    continue;
+                }
+                let m = nu as usize;
+                if sdf_c[m] < clearance {
+                    continue;
+                }
+                let nd_u = cur_d + if slot < 4 { DIAL_CARD } else { DIAL_DIAG };
+                if nd_u < dist_u[m] && nd_u <= max_u {
+                    let nd = dk + if slot < 4 { cell } else { diag_m };
+                    if nd <= max_m {
+                        dist_u[m] = nd_u;
+                        dist[m] = nd;
+                        parent[m] = ku;
+                        dir[m] = slot as u8;
+                        buckets[(nd_u as usize) & (DIAL_BUCKETS - 1)].push(nu);
+                        queued += 1;
+                    }
+                }
+            }
+        }
+        cur_d += 1;
+    }
+    RouteTree { dist, parent, dir }
+}
+
+fn dial_dist(lay: &Layout, vis: &VisibilityGrid, from: Vector2, clearance: f32, max_m: f32) -> Vec<f32> {
+    let n = vis.centres.len();
+    let mut dist = vec![f32::INFINITY; n];
+    let Some(start) = vis.cell_of(from) else {
+        return dist;
+    };
+    let max_u = ((max_m / vis.cell) * DIAL_CARD as f32).floor().max(0.0) as u32;
+    let mut dist_u = vec![u32::MAX; n];
+    let mut buckets: [Vec<u32>; DIAL_BUCKETS] = std::array::from_fn(|_| Vec::new());
+    dist_u[start] = 0;
+    dist[start] = 0.0;
+    buckets[0].push(start as u32);
+    let mut queued = 1usize;
+    let mut cur_d = 0u32;
+    let adj = &lay.adj;
+    let sdf_c = &vis.sdf_c;
+    let cell = vis.cell;
+    let diag_m = cell * std::f32::consts::SQRT_2;
+    while queued > 0 && cur_d <= max_u {
+        let b = (cur_d as usize) & (DIAL_BUCKETS - 1);
+        while let Some(ku) = buckets[b].pop() {
+            queued -= 1;
+            let k = ku as usize;
+            if cur_d > dist_u[k] {
+                continue;
+            }
+            let dk = dist[k];
+            for (slot, &nu) in adj[k].iter().enumerate() {
+                if nu == NO_NEIGHBOUR {
+                    continue;
+                }
+                let m = nu as usize;
+                if sdf_c[m] < clearance {
+                    continue;
+                }
+                let nd_u = cur_d + if slot < 4 { DIAL_CARD } else { DIAL_DIAG };
+                if nd_u < dist_u[m] && nd_u <= max_u {
+                    let nd = dk + if slot < 4 { cell } else { diag_m };
+                    if nd <= max_m {
+                        dist_u[m] = nd_u;
+                        dist[m] = nd;
+                        buckets[(nd_u as usize) & (DIAL_BUCKETS - 1)].push(nu);
+                        queued += 1;
+                    }
+                }
+            }
+        }
+        cur_d += 1;
+    }
+    dist
+}
+
 pub struct Scan<'a> {
     pub lay: &'a Layout,
     pub vis: &'a VisibilityGrid,
@@ -544,8 +730,10 @@ pub struct Scan<'a> {
     pub foes: Vec<Foe<'a>>,
     /// Now, and ahead.
     pub threats: [Vec<Threat<'a>>; 2],
-    /// [moment][firing, dark]: cells some enemy sees us in.
-    pub seen: [[Vec<u64>; 2]; 2],
+    /// [moment][firing, dark]: cells some enemy sees us in, built lazily on first full-scan read.
+    pub seen: [[std::cell::OnceCell<Vec<u64>>; 2]; 2],
+    /// True on single-cell `req.only` probes: checks sources directly instead of building full-map seen bitsets.
+    pub single_cell: bool,
     /// Team field: some enemy's shells land here.
     pub shot: &'a [u64],
     pub field: &'a TeamField,
@@ -560,10 +748,11 @@ pub struct Scan<'a> {
     pub route: std::cell::OnceCell<Vec<f32>>,
     pub moved: std::cell::OnceCell<Vec<f32>>,
     pub window: std::cell::OnceCell<f32>,
-    /// [firing, dark]: water route metres from us, and harm summed over its metres.
-    pub transit: [std::cell::OnceCell<(Vec<f32>, Vec<f32>)>; 2],
-    /// Water-route metres to the nearest cell the rock hides from every enemy, INF past the escape run.
-    pub shadow: std::cell::OnceCell<Vec<f32>>,
+    /// Shared shortest-path tree for `path_x`; `transit_acc[dark]` lazily memoizes accumulated harm along parent chains.
+    pub route_tree: std::cell::OnceCell<RouteTree>,
+    pub transit_acc: [std::cell::RefCell<Vec<f32>>; 2],
+    /// 1 where the cell can reach rock-hidden water within the escape run.
+    pub shadow: std::cell::OnceCell<Vec<u8>>,
     pub no_escape: std::cell::Cell<bool>,
     pub escape: bool,
     /// Defense: dark water with no escape route pays cover::DARK_BACKED_M.
@@ -671,6 +860,31 @@ pub struct Diag {
 }
 
 impl Scan<'_> {
+    pub(super) fn seen_bits(&self, m: usize, dark: bool) -> &[u64] {
+        self.seen[m][dark as usize].get_or_init(|| {
+            let r = if dark { self.conceal * super::snapshot::SPOT_SAFE } else { self.conceal.max(self.reach) };
+            self.field.seen_by(self.lay, self.vis, r, |s| m != 0 || !s.ahead)
+        })
+    }
+
+    #[inline]
+    pub(super) fn is_seen(&self, m: usize, dark: bool, k: usize) -> bool {
+        if let Some(bits) = self.seen[m][dark as usize].get() {
+            return has(bits, k);
+        }
+        if self.single_cell {
+            let r = if dark { self.conceal * super::snapshot::SPOT_SAFE } else { self.conceal.max(self.reach) };
+            let r2 = r * r;
+            let p = self.vis.centres[k];
+            return self.field.sources.iter().filter(|s| m != 0 || !s.ahead).any(|s| {
+                let d2 = s.at.distance_squared_to(p);
+                let force = if s.force > 0.0 { s.force + super::snapshot::SENSOR_MARGIN_M } else { 0.0 };
+                (force > 0.0 && d2 <= force * force) || (d2 <= r2 && self.vis.visible_idx(s.cell, k))
+            });
+        }
+        has(self.seen_bits(m, dark), k)
+    }
+
     /// Gun value over our targets at moment m (best full, the rest as options), the spot value, and the gate counts.
     fn offence(&self, k: usize, p: Vector2, m: usize, req: &Req, dark: bool) -> (f32, f32, usize, usize, bool) {
         let (mut primary, mut rest, mut spot, mut n_range, mut n_band) = (None, [0.0f32; 4], 0.0, 0, 0);
@@ -708,7 +922,7 @@ impl Scan<'_> {
         if self.foes.is_empty() {
             // Nothing believed in reach: approach the anchor's band, out of the field's sight and fire.
             let d = p.distance_to(req.anchor);
-            let x = if has(&self.seen[0][0], k) && has(self.shot, k) { 1.0 } else { 0.0 };
+            let x = if self.is_seen(0, false, k) && has(self.shot, k) { 1.0 } else { 0.0 };
             let hidden = self.vis.cell_of(req.anchor).is_some_and(|a| !self.vis.visible_idx(a, k)) as u8 as f32;
             let flank = self.allies.map_or(0.0, |c| {
                 let (u, v) = (p - req.anchor, c - req.anchor);
@@ -719,7 +933,7 @@ impl Scan<'_> {
         }
         if req.escape {
             let dark = self.dark_ok;
-            let x = (0..1 + full as usize).map(|m| exposure_at(&self.threats[m], has(&self.seen[m][dark as usize], k), k, p))
+            let x = (0..1 + full as usize).map(|m| exposure_at(&self.threats[m], self.is_seen(m, dark, k), k, p))
                 .fold(0.0, f32::max) * self.k_in / self.my_hp;
             return Some(Eval { value: 0.0, spot: 0.0, exposure: x, net: -self.risk * x, dark, at: k, walked: false });
         }
@@ -747,12 +961,13 @@ impl Scan<'_> {
                     e.net = f32::NEG_INFINITY;
                     break;
                 }
-                let x = harm_at(&self.threats[m], has(&self.seen[m][dark as usize], k), k, p) * self.k_in / self.my_hp;
+                let is_s = self.is_seen(m, dark, k);
+                let x = harm_at(&self.threats[m], is_s, k, p) * self.k_in / self.my_hp;
                 if m == 0 {
                     (e.value, e.spot, e.exposure) = (value, spot, x);
                 }
                 if req.cover.is_some() {
-                    worst_x = worst_x.max(exposure_w(&self.threats[m], has(&self.seen[m][dark as usize], k), k, p, true) * self.k_in / self.my_hp);
+                    worst_x = worst_x.max(exposure_w(&self.threats[m], is_s, k, p, true) * self.k_in / self.my_hp);
                 }
                 e.net = e.net.min(value * spread + spot - self.risk * x);
             }
@@ -778,11 +993,14 @@ impl Scan<'_> {
     }
 
     /// Inside some enemy's ring where its shells land; when `only` is set, only that enemy's ring applies.
-    fn ringed_for(&self, p: Vector2, only: Option<i64>) -> bool {
-        let k = self.vis.cell_of(p);
+    fn ringed_cell(&self, k: Option<usize>, p: Vector2, only: Option<i64>) -> bool {
         self.threats.iter().flatten().any(|t| only.is_none_or(|id| t.fire.ship.id == id)
-            && t.ring > 0.0 && t.at.distance_to(p) < t.ring
+            && t.ring > 0.0 && t.at.distance_squared_to(p) < t.ring * t.ring
             && k.is_none_or(|k| t.row.is_none_or(|r| r[k / 64].load(Relaxed) >> (k % 64) & 1 != 0)))
+    }
+
+    fn ringed_for(&self, p: Vector2, only: Option<i64>) -> bool {
+        self.ringed_cell(self.vis.cell_of(p), p, only)
     }
 
     fn chase_cell(&self, p: Vector2, target: Option<i64>) -> Option<i64> {
@@ -928,67 +1146,169 @@ impl Scan<'_> {
         })
     }
 
+    #[inline]
     fn reaches(&self, t: &Threat, k: usize, p: Vector2) -> bool {
-        t.at.distance_to(p) <= t.range && t.row.is_none_or(|r| r[k / 64].load(Relaxed) >> (k % 64) & 1 != 0)
+        t.at.distance_squared_to(p) <= t.range * t.range && t.row.is_none_or(|r| r[k / 64].load(Relaxed) >> (k % 64) & 1 != 0)
     }
 
     pub(super) fn escapes(&self, k: usize, p: Vector2) -> bool {
-        let on: Vec<Vector2> = self.threats[0].iter().filter(|t| self.reaches(t, k, p)).map(|t| t.at).collect();
-        if on.is_empty() || self.shadow_route().get(k).is_some_and(|d| d.is_finite()) {
+        let mut away = Vector2::ZERO;
+        let mut any = false;
+        for t in &self.threats[0] {
+            if self.reaches(t, k, p) {
+                any = true;
+                away += (p - t.at).normalized_or_zero();
+            }
+        }
+        if !any || self.shadow_mask().get(k).copied().unwrap_or(0) != 0 {
             return true;
         }
-        let away: Vector2 = on.iter().map(|&a| (p - a).normalized_or_zero()).sum();
-        if away.length() < 1e-3 {
+        if away.length_squared() < 1e-6 {
             return false;
         }
         let (run, h) = (self.speed * ESCAPE_S, away.x.atan2(away.y));
         let n = (run / self.vis.cell).ceil().max(1.0) as usize;
         ESCAPE_FAN.iter().any(|&o| {
-            let f = Vector2::new((h + o).sin(), (h + o).cos());
+            let (s, c) = (h + o).sin_cos();
+            let f = Vector2::new(s, c);
             (1..=n).all(|i| (self.land)(p + f * (i as f32 * self.vis.cell).min(run)) >= self.clearance)
         })
     }
 
-    fn shadow_route(&self) -> &[f32] {
+    fn shadow_mask(&self) -> &[u8] {
         self.shadow.get_or_init(|| {
-            let (run, v) = (self.speed * ESCAPE_S, self.vis);
+            let (run, v, lay) = (self.speed * ESCAPE_S, self.vis, self.lay);
             let far = self.route_max() + run;
-            let hid = |k: usize| {
-                let q = v.centres[k];
-                q.distance_to(self.my) <= far && v.sdf_c[k] >= self.clearance && self.field.sources.iter().all(|s| {
-                    let r = s.at.distance_to(q);
-                    (s.force <= 0.0 || r > s.force + super::snapshot::SENSOR_MARGIN_M) && (r > self.conceal.max(s.range) || !v.visible_idx(s.cell, k))
-                })
-            };
-            v.water_route_multi((0..v.centres.len()).filter(|&k| hid(k)), self.clearance, run)
+            let n = v.centres.len();
+            let mut blocked = vec![0u64; lay.words];
+            for s in &self.field.sources {
+                let los = &v.bits[s.cell * v.stride..(s.cell + 1) * v.stride];
+                lay.spans(s.at, self.conceal.max(s.range), |a, b| or_span(&mut blocked, a, b, |w| los[w]));
+                if s.force > 0.0 {
+                    lay.spans(s.at, s.force + super::snapshot::SENSOR_MARGIN_M, |a, b| or_span(&mut blocked, a, b, |_| !0));
+                }
+            }
+            let max_u = ((run / v.cell) * DIAL_CARD as f32).floor().max(0.0) as u32;
+            let mut dist_u = vec![u32::MAX; n];
+            let mut hidden = Vec::new();
+            let sdf_c = &v.sdf_c;
+            lay.spans(self.my, far, |a, b| for k in a..b {
+                if sdf_c[k] >= self.clearance && !has(&blocked, k) {
+                    dist_u[k] = 0;
+                    hidden.push(k as u32);
+                }
+            });
+            let adj = &lay.adj;
+            let mut buckets: [Vec<u32>; DIAL_BUCKETS] = std::array::from_fn(|_| Vec::new());
+            let mut queued = 0usize;
+            for ku in hidden {
+                let k = ku as usize;
+                let boundary = adj[k].iter().any(|&nu| nu != NO_NEIGHBOUR && sdf_c[nu as usize] >= self.clearance && dist_u[nu as usize] != 0);
+                if boundary {
+                    buckets[0].push(ku);
+                    queued += 1;
+                }
+            }
+            let mut cur_d = 0u32;
+            while queued > 0 && cur_d <= max_u {
+                let b = (cur_d as usize) & (DIAL_BUCKETS - 1);
+                while let Some(ku) = buckets[b].pop() {
+                    queued -= 1;
+                    let k = ku as usize;
+                    if cur_d > dist_u[k] {
+                        continue;
+                    }
+                    for (slot, &nu) in adj[k].iter().enumerate() {
+                        if nu == NO_NEIGHBOUR {
+                            continue;
+                        }
+                        let m = nu as usize;
+                        if sdf_c[m] < self.clearance {
+                            continue;
+                        }
+                        let nd = cur_d + if slot < 4 { DIAL_CARD } else { DIAL_DIAG };
+                        if nd < dist_u[m] && nd <= max_u {
+                            dist_u[m] = nd;
+                            buckets[(nd as usize) & (DIAL_BUCKETS - 1)].push(nu);
+                            queued += 1;
+                        }
+                    }
+                }
+                cur_d += 1;
+            }
+            dist_u.into_iter().map(|d| (d != u32::MAX) as u8).collect()
         })
     }
 
     fn crossfire(&self, m: usize, k: usize, p: Vector2, dark: bool) -> f32 {
-        if !has(&self.seen[m][dark as usize], k) {
+        if !self.is_seen(m, dark, k) {
             return 0.0;
         }
-        let b: Vec<(f32, f32)> = self.threats[m].iter().filter(|t| self.reaches(t, k, p))
-            .map(|t| ((t.at.x - p.x).atan2(t.at.y - p.y), threat_h(t, t.at.distance_to(p)).1))
-            .filter(|x| x.1 > 0.0).collect();
-        let top = b.iter().map(|x| x.1).fold(0.0f32, f32::max);
-        let mut arc: Vec<f32> = b.iter().filter(|x| x.1 >= top * CROSSFIRE_MIN_SHARE).map(|x| x.0).collect();
-        arc_of(&mut arc)
+        let mut b_buf = [(0.0f32, 0.0f32); 32];
+        let mut nb = 0usize;
+        let mut top = 0.0f32;
+        let w_idx = k / 64;
+        let w_bit = k % 64;
+        for t in &self.threats[m] {
+            let d2 = t.at.distance_squared_to(p);
+            if d2 > t.range * t.range || !t.row.is_none_or(|r| r[w_idx].load(Relaxed) >> w_bit & 1 != 0) {
+                continue;
+            }
+            let h = threat_h(t, d2.sqrt()).1;
+            if h > 0.0 {
+                if h > top {
+                    top = h;
+                }
+                if nb < b_buf.len() {
+                    b_buf[nb] = ((t.at.x - p.x).atan2(t.at.y - p.y), h);
+                    nb += 1;
+                }
+            }
+        }
+        if nb < 2 {
+            return 0.0;
+        }
+        let mut arc_buf = [0.0f32; 32];
+        let mut na = 0usize;
+        let thresh = top * CROSSFIRE_MIN_SHARE;
+        for &(brg, h) in &b_buf[..nb] {
+            if h >= thresh {
+                arc_buf[na] = brg;
+                na += 1;
+            }
+        }
+        arc_of(&mut arc_buf[..na])
     }
 
     /// Share of the water within DEF_R that no enemy sees, or no enemy's shells reach.
     fn defensible(&self, p: Vector2, dark: bool) -> f32 {
-        let seen = &self.seen[0][dark as usize];
         let (mut n, mut ok) = (0u32, 0u32);
-        self.lay.spans(p, DEF_R, |a, b| for j in a..b {
-            n += 1;
-            ok += (!has(seen, j) || !has(self.shot, j)) as u32;
-        });
+        if self.single_cell {
+            self.lay.spans(p, DEF_R, |a, b| for j in a..b {
+                n += 1;
+                ok += (!has(self.shot, j) || !self.is_seen(0, dark, j)) as u32;
+            });
+        } else {
+            let seen = self.seen_bits(0, dark);
+            self.lay.spans(p, DEF_R, |a, b| for j in a..b {
+                n += 1;
+                ok += (!has(seen, j) || !has(self.shot, j)) as u32;
+            });
+        }
         if n == 0 { 0.0 } else { ok as f32 / n as f32 }
     }
 
     fn usable(&self, k: usize, req: &Req) -> bool {
+        if self.vis.sdf_c[k] < self.clearance {
+            return false;
+        }
         let p = self.vis.centres[k];
+        if !self.in_column(p) || req.avoid.is_some_and(|q| q.distance_squared_to(p) < MOVE_ON_M * MOVE_ON_M) {
+            return false;
+        }
+        if self.cone_ratio(req, p).is_none() {
+            return false;
+        }
         let near = |f: &Foe| {
             let d = p.distance_to(f.at[0].at);
             d >= f.band.0 && d <= f.band.1 || self.dark_ok && f.spot > 0.0 && d <= f.fire.ship.conceal
@@ -998,18 +1318,19 @@ impl Scan<'_> {
             d >= f.band.0 && d <= f.band.1 && self.vis.visible_idx(k, f.at[0].cell)
         };
         let placed = if req.escape || self.foes.is_empty() {
-            (req.lo..=req.hi).contains(&p.distance_to(req.anchor)) && self.cone_ratio(req, p).is_some()
+            (req.lo..=req.hi).contains(&p.distance_to(req.anchor))
         } else if let Some(f) = self.foes.iter().find(|f| f.must) {
             spots(f)
         } else {
             self.foes.iter().any(near)
         };
+        if !placed {
+            return false;
+        }
         let fighting = !req.escape && !self.foes.is_empty();
-        placed && self.vis.sdf_c[k] >= self.clearance && self.cone_ratio(req, p).is_some() && self.in_column(p)
-            && !req.avoid.is_some_and(|q| q.distance_to(p) < MOVE_ON_M)
-            && (self.foes.is_empty() || p.distance_to(self.entry()) <= self.window())
-            && !(fighting && (self.ringed(p, req.target) || self.past_front(p)))
-            && (req.escape || self.taken.iter().all(|q| q.distance_to(p) >= MATE_SEP_M))
+        (self.foes.is_empty() || p.distance_to(self.entry()) <= self.window())
+            && !(fighting && (self.ringed_cell(Some(k), p, self.chase_cell(p, req.target)) || self.past_front(p)))
+            && (req.escape || self.taken.iter().all(|q| q.distance_squared_to(p) >= MATE_SEP_M * MATE_SEP_M))
     }
 
     /// Lee berths of islands in reach of the anchor, gaps in reach, our own cell and the kept station; kind 0 berth, 1 gap, 2 other.
@@ -1062,32 +1383,95 @@ impl Scan<'_> {
     /// Cell k is a station on f as `usable` and `offence` see it, the window aside: in our sector and f's band and reach,
     /// our shells land on f, clear of land and of every ring.
     fn holds_on(&self, k: usize, f: &Foe) -> bool {
+        if self.vis.sdf_c[k] < self.clearance {
+            return false;
+        }
         let p = self.vis.centres[k];
-        let d = p.distance_to(f.at[0].at);
-        d >= f.band.0 && d <= f.band.1 && d <= self.reach && f.at[0].col.as_ref().is_none_or(|c| has(c, k))
-            && (!self.needs_los || self.vis.visible_idx(k, f.at[0].cell)) && self.vis.sdf_c[k] >= self.clearance
-            && self.in_column(p) && !self.ringed_for(p, f.chase.then_some(f.fire.ship.id))
+        if !self.in_column(p) {
+            return false;
+        }
+        let d2 = p.distance_squared_to(f.at[0].at);
+        let hi = f.band.1.min(self.reach);
+        d2 >= f.band.0 * f.band.0 && d2 <= hi * hi && f.at[0].col.as_ref().is_none_or(|c| has(c, k))
+            && (!self.needs_los || self.vis.visible_idx(k, f.at[0].cell))
+            && !self.ringed_cell(Some(k), p, f.chase.then_some(f.fire.ship.id))
+    }
+
+    pub(super) fn route_from(&self, from: Vector2, max_m: f32) -> Vec<f32> {
+        dial_dist(self.lay, self.vis, from, self.clearance, max_m)
     }
 
     /// Water-route metres from us, INF past WINDOW_M.
     pub(super) fn route(&self) -> &[f32] {
-        self.route.get_or_init(|| self.vis.water_route(self.my, self.clearance, WINDOW_M))
+        self.route.get_or_init(|| dial_dist(self.lay, self.vis, self.my, self.clearance, WINDOW_M))
     }
-
 
     /// Weighted route metres from `from` (v4 route_field weights).
     fn moved(&self, from: Vector2) -> &[f32] {
         self.moved.get_or_init(|| {
-            let w = |k: usize| if has(&self.seen[0][0], k) && has(self.shot, k) { ROUTE_W[0] }
-                else if self.foes.iter().any(|f| f.at[0].col.as_ref().is_some_and(|c| has(c, k))) { ROUTE_W[1] } else { ROUTE_W[2] };
-            self.vis.water_route_by(from, self.clearance, WINDOW_M + from.distance_to(self.my), &w)
+            use std::cmp::Reverse;
+            use std::collections::BinaryHeap;
+            let n = self.vis.centres.len();
+            let mut dist = vec![f32::INFINITY; n];
+            let Some(start) = self.vis.cell_of(from) else { return dist };
+            let max_m = WINDOW_M + from.distance_to(self.my);
+            let max_m2 = max_m * max_m;
+            let seen0 = self.seen_bits(0, false);
+            let w_of = |k: usize| {
+                if has(seen0, k) && has(self.shot, k) {
+                    ROUTE_W[0]
+                } else if self.foes.iter().any(|f| f.at[0].col.as_ref().is_some_and(|c| has(c, k))) {
+                    ROUTE_W[1]
+                } else {
+                    ROUTE_W[2]
+                }
+            };
+            let mut weight = vec![f32::NAN; n];
+            let adj = &self.lay.adj;
+            let sdf_c = &self.vis.sdf_c;
+            let centres = &self.vis.centres;
+            let cell = self.vis.cell;
+            let diag_m = cell * std::f32::consts::SQRT_2;
+            dist[start] = 0.0;
+            let mut heap = BinaryHeap::new();
+            heap.push(Reverse((0u32, start as u32)));
+            while let Some(Reverse((bits, ku))) = heap.pop() {
+                let d = f32::from_bits(bits);
+                let k = ku as usize;
+                if d > dist[k] {
+                    continue;
+                }
+                if weight[k].is_nan() {
+                    weight[k] = w_of(k);
+                }
+                let wk = weight[k];
+                for (slot, &nu) in adj[k].iter().enumerate() {
+                    if nu == NO_NEIGHBOUR {
+                        continue;
+                    }
+                    let m = nu as usize;
+                    if (sdf_c[m] < self.clearance && m != start) || centres[m].distance_squared_to(from) > max_m2 {
+                        continue;
+                    }
+                    if weight[m].is_nan() {
+                        weight[m] = w_of(m);
+                    }
+                    let step = if slot < 4 { cell } else { diag_m };
+                    let nd = d + step * 0.5 * (wk + weight[m]);
+                    if nd < dist[m] {
+                        dist[m] = nd;
+                        heap.push(Reverse((nd.to_bits(), nu)));
+                    }
+                }
+            }
+            dist
         })
     }
 
     /// SHIPS_BOT5_SCAN_TRACE: each threat at p as class:km:dps:aggro, `!` its shells don't land there, `?` its row unbuilt.
     pub fn explain(&self, p: Vector2, dark: bool) -> String {
         let Some(k) = self.vis.cell_of(p) else { return String::from("land") };
-        let seen = has(&self.seen[0][dark as usize], k);
+        let seen = self.is_seen(0, dark, k);
         let path = self.path_x(k, dark).map_or(f32::NAN, |x| x);
         let parts: Vec<String> = self.threats[0].iter().filter(|t| t.at.distance_to(p) <= t.range).map(|t| {
             let d = t.at.distance_to(p);
@@ -1096,7 +1480,8 @@ impl Scan<'_> {
                 t.aggro, if t.row.is_none() { "?" } else { "" })
         }).collect();
         let max_m = self.route_max();
-        let (dist, seen_m) = self.vis.water_route_acc(self.my, self.clearance, max_m, &|j, _| has(&self.seen[0][dark as usize], j) as u8 as f32);
+        let seen_b = self.seen_bits(0, dark);
+        let (dist, seen_m) = self.vis.water_route_acc(self.my, self.clearance, max_m, &|j, _| has(seen_b, j) as u8 as f32);
         let (_, open) = self.vis.water_route_acc(self.my, self.clearance, max_m,
             &|j, hdg| harm_by(&self.threats[0], true, j, self.vis.centres[j], Some(hdg)) * self.k_in / self.my_hp);
         let d = dist[k];
@@ -1104,17 +1489,49 @@ impl Scan<'_> {
             harm_at(&self.threats[0], seen, k, p) * self.k_in / self.my_hp, path, self.risk * path * d / self.speed.max(1.0) / 60.0, d, max_m, seen_m[k] / d, open[k] / d, self.risk, parts.join(" "))
     }
 
+    fn tree(&self) -> &RouteTree {
+        self.route_tree.get_or_init(|| dial_tree(self.lay, self.vis, self.my, self.clearance, self.route_max()))
+    }
+
     /// Mean HP share per minute along the water route to cell k, seen as `dark` sees.
     fn path_x(&self, k: usize, dark: bool) -> Option<f32> {
-        let (dist, acc) = self.transit[dark as usize].get_or_init(|| {
-            let h = |j: usize, hdg: f32| harm_by(&self.threats[0], has(&self.seen[0][dark as usize], j), j, self.vis.centres[j], Some(hdg)) * self.k_in / self.my_hp;
-            self.vis.water_route_acc(self.my, self.clearance, self.route_max(), &h)
-        });
-        let x = dist.get(k).copied().filter(|d| d.is_finite() && *d > 0.0).map(|d| acc[k] / d);
-        if x.is_none() && k != self.vis.cell_of(self.my).unwrap_or(usize::MAX) {
-            self.why.borrow_mut().push("route_unpriced");
+        let tree = self.tree();
+        let d = tree.dist.get(k).copied().filter(|d| d.is_finite() && *d > 0.0);
+        let Some(d) = d else {
+            if k != self.vis.cell_of(self.my).unwrap_or(usize::MAX) {
+                self.why.borrow_mut().push("route_unpriced");
+            }
+            return None;
+        };
+        let mut acc = self.transit_acc[dark as usize].borrow_mut();
+        if acc.is_empty() {
+            acc.resize(tree.dist.len(), f32::NAN);
         }
-        x
+        if acc[k].is_nan() {
+            let mut chain: Vec<usize> = Vec::new();
+            let mut cur = k;
+            while acc[cur].is_nan() {
+                let p = tree.parent[cur];
+                if p == NO_NEIGHBOUR {
+                    acc[cur] = 0.0;
+                    break;
+                }
+                chain.push(cur);
+                cur = p as usize;
+            }
+            let cell = self.vis.cell;
+            let diag_m = cell * std::f32::consts::SQRT_2;
+            let scale = self.k_in / self.my_hp;
+            let seen_b = self.seen_bits(0, dark);
+            for &j in chain.iter().rev() {
+                let p = tree.parent[j] as usize;
+                let slot = tree.dir[j] as usize;
+                let step = if slot < 4 { cell } else { diag_m };
+                let h = harm_by(&self.threats[0], has(seen_b, j), j, self.vis.centres[j], Some(DIR_HDG[slot])) * scale;
+                acc[j] = acc[p] + step * h;
+            }
+        }
+        Some(acc[k] / d)
     }
 
     /// Far enough to route to every candidate: they lie within the window of our column's entry.
@@ -1264,7 +1681,7 @@ impl Scan<'_> {
             return (!needs || exact(q)).then(|| found(&Cand { k, p: q, e, score: e.net, transit_s: 0.0 }, needs, e.net < 0.0, 1));
         }
         let mut d = Diag::default();
-        let here_x = v.cell_of(self.my).map_or(0.0, |k| harm_at(&self.threats[0], has(&self.seen[0][0], k), k, self.my)) * self.k_in / self.my_hp;
+        let here_x = v.cell_of(self.my).map_or(0.0, |k| harm_at(&self.threats[0], self.is_seen(0, false, k), k, self.my)) * self.k_in / self.my_hp;
         let here = v.cell_of(self.my).and_then(|k| self.eval(k, req, 1, true)).map_or(-self.risk * here_x, |e| e.net);
         let lattice = || -> Vec<(usize, u8)> { self.feats.lattice.iter().map(|&k| (k as usize, 2u8)).filter(|&(k, _)| self.usable(k, req)).collect() };
         let open_chase = self.foes.iter().any(|f| f.chase && (req.target.is_none() || f.primary));
@@ -1312,7 +1729,7 @@ impl Scan<'_> {
             let cell = |c: &Cand| DiagCell { p: c.p, range: c.p.distance_to(req.anchor), value: c.e.value, exposure: c.e.exposure,
                 transit_s: c.transit_s, score: c.score };
             for c in cands.iter().filter(|c| c.e.exposure <= 0.0) {
-                if has(&self.seen[0][c.e.dark as usize], c.k) { d.shielded += 1 } else { d.hidden += 1 }
+                if self.is_seen(0, c.e.dark, c.k) { d.shielded += 1 } else { d.hidden += 1 }
             }
             d.pick = chosen.map(|(i, shot, _)| (cell(&cands[i]), shot));
             let best = cands.iter().enumerate().filter(|(_, c)| c.e.exposure <= 0.0).max_by(|a, b| a.1.e.net.total_cmp(&b.1.e.net));
@@ -1390,7 +1807,7 @@ mod tests {
     #[test]
     fn curve_blends_range_and_aspect() {
         let mut c = Curve { ranges: vec![1000.0, 2000.0], aspects: vec![0.0, 90.0], v: vec![1.0, 3.0, 5.0, 7.0], rv: Vec::new(),
-            hit: vec![0.5, 1.0, 1.5, 2.0], mean: vec![2.0, 6.0], lut: Vec::new(), lut_mean: Vec::new(), done: true, at: 0.0, buckets: 4 };
+            hit: vec![0.5, 1.0, 1.5, 2.0], mean: vec![2.0, 6.0], lut: Vec::new(), lut_mean: Vec::new(), inv_aspect_step: 0.0, aspect_max: 0.0, done: true, at: 0.0, buckets: 4 };
         c.resample();
         assert_eq!(c.at(1500.0, 45.0), 4.0);
         assert_eq!(c.at(500.0, 0.0), 1.0);

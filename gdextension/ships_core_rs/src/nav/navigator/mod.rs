@@ -148,6 +148,65 @@ impl Default for ThreatEval {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PlanBreakdown {
+    pub populated: bool,
+    pub mode: &'static str,
+    pub circles: i64,
+    pub blocked: i64,
+    pub stamp_us: f32,
+    pub exposure_us: f32,
+    pub find_us: f32,
+    pub queries: i64,
+    pub grid_fallbacks: i64,
+    pub local_searches: i64,
+    pub valid: bool,
+    pub relaxed: bool,
+    pub fail: &'static str,
+    pub waypoints: i64,
+    pub dist: f32,
+    pub stage_us: [f32; crate::nav::hpa::STAGES.len()],
+    pub stage_n: [u32; crate::nav::hpa::STAGES.len()],
+    pub bias: Vec<Vector2>,
+    pub hug_clearance: f32,
+}
+
+impl PlanBreakdown {
+    pub(crate) fn to_dict(&self) -> VarDictionary {
+        let mut d = VarDictionary::new();
+        if !self.populated {
+            return d;
+        }
+        d.set("mode", self.mode);
+        d.set("circles", self.circles);
+        d.set("blocked", self.blocked);
+        d.set("stamp_us", self.stamp_us);
+        d.set("exposure_us", self.exposure_us);
+        d.set("find_us", self.find_us);
+        d.set("queries", self.queries);
+        d.set("grid_fallbacks", self.grid_fallbacks);
+        d.set("local_searches", self.local_searches);
+        d.set("valid", self.valid);
+        d.set("relaxed", self.relaxed);
+        d.set("fail", self.fail);
+        d.set("waypoints", self.waypoints);
+        d.set("dist", self.dist);
+        let mut stages = VarDictionary::new();
+        for k in 0..crate::nav::hpa::STAGES.len() {
+            if self.stage_n[k] > 0 {
+                stages.set(
+                    crate::nav::hpa::STAGES[k],
+                    &GString::from(format!("{:.0}us/{}", self.stage_us[k], self.stage_n[k]).as_str()),
+                );
+            }
+        }
+        d.set("stages", &stages);
+        d.set("bias", &PackedVector2Array::from(self.bias.as_slice()));
+        d.set("hug_clearance", self.hug_clearance);
+        d
+    }
+}
+
 #[derive(GodotClass)]
 #[class(base = RefCounted)]
 pub struct ShipNavigator {
@@ -190,7 +249,7 @@ pub struct ShipNavigator {
     pub(crate) timing_update_us: f32,
     pub(crate) timing_avoidance_us: f32,
     pub(crate) timing_plan_us: f32,
-    pub(crate) last_plan_breakdown: VarDictionary,
+    pub(crate) last_plan_breakdown: PlanBreakdown,
     pub(crate) last_exposure_us: f32,
     pub(crate) timing_steering_us: f32,
     /// 0 = none (all non-zero codes currently unused).
@@ -366,7 +425,7 @@ impl IRefCounted for ShipNavigator {
             timing_update_us: 0.0,
             timing_avoidance_us: 0.0,
             timing_plan_us: 0.0,
-            last_plan_breakdown: VarDictionary::new(),
+            last_plan_breakdown: PlanBreakdown::default(),
             last_exposure_us: 0.0,
             timing_steering_us: 0.0,
             timing_replan_reason: 0,
@@ -637,7 +696,7 @@ impl ShipNavigator {
     /// Where the last navigate_to's time went.
     #[func]
     fn get_last_plan_breakdown(&self) -> VarDictionary {
-        self.last_plan_breakdown.clone()
+        self.last_plan_breakdown.to_dict()
     }
 
     #[func]
