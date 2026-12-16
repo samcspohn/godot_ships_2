@@ -2,7 +2,7 @@
 
 [ext_resource type="PackedScene" uid="uid://dxbyw7cqpkytc" path="res://assets/turrets/glb/AMER_203mm_3b_auto.glb" id="1_stwq3"]
 [ext_resource type="AudioStream" uid="uid://c2b5b1iuq2t0q" path="res://assets/audio/500mm_muzzle.wav" id="2_7gshe"]
-[ext_resource type="Material" uid="uid://dp22xlndafmvq" path="res://assets/Ships/Armor_viewer_material.tres" id="2_aulbs"]
+[ext_resource type="Material" uid="uid://dp22xlndafmvq" path="res://assets/Ships/materials/Armor_viewer_material.tres" id="2_aulbs"]
 
 [node name="AMER_203mm_3b_auto2" unique_id=1706508907 instance=ExtResource("1_stwq3")]
 _sound = ExtResource("2_7gshe")

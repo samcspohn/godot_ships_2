@@ -7,7 +7,7 @@
   "ship": {
    "team": "1",
    "player_id": "ship",
-   "ship": "res://assets/Ships/H44/H44.2.tscn",
+   "ship": "H44",
    "is_bot": true,
    "aptitude": 1.0,
    "spawn_position": 0.0,
@@ -22,7 +22,7 @@
   "ship2": {
    "team": "0",
    "player_id": "ship2",
-   "ship": "res://assets/Ships/Vermont/Montana_t11.tscn",
+   "ship": "Montana_t11",
    "is_bot": true,
    "aptitude": 1.0,
    "spawn_position": 1.0,

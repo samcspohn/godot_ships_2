@@ -9,7 +9,7 @@ On the first run for a given file, whatever `size` values currently sit in
 that file are treated as the baseline ("source of truth") and are recorded in
 a JSON map file, keyed by the res:// path of the file, e.g.:
 
-    "res://assets/Ships/H44/H44.tscn": [5.0, 5.0, 2.25, 2.25]
+    "res://assets/Ships/H44.tscn": [5.0, 5.0, 2.25, 2.25]
 
 On every run (including the first), the new size written to disk is
 `baseline_size * scale_factor`, so re-running with different scale factors

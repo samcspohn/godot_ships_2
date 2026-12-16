@@ -13,10 +13,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 
 def scene(name):
-    for d in os.listdir(os.path.join(ROOT, "assets/Ships")):
-        p = os.path.join(ROOT, "assets/Ships", d, name + ".tscn")
-        if os.path.exists(p):
-            return "res://" + os.path.relpath(p, ROOT)
+    p = os.path.join(ROOT, "assets/Ships", name + ".tscn")
+    if os.path.exists(p):
+        return name
     sys.exit(f"no scene {name}.tscn under assets/Ships")
 
 

@@ -625,7 +625,7 @@ func set_waypoint_at_aim(append: bool) -> void:
 			launch_squadron(sh_index)
 		squadrons[sh_index].set_waypoint(Vector2(aim_point.x, aim_point.z), append)
 
-@rpc("any_peer", "call_remote")
+@rpc("any_peer", "call_remote", "reliable")
 func set_fire_held(held: bool) -> void:
 	if !fire_held and held and attack_point == null:
 		attack_point = aim_point

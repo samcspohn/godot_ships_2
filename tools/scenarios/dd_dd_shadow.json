@@ -31,7 +31,7 @@
   "sp1": {
    "team": "0",
    "player_id": "sp1",
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "is_bot": true,
    "aptitude": 1,
    "spawn_position": 0,
@@ -53,7 +53,7 @@
   "shima": {
    "team": "1",
    "player_id": "shima",
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "is_bot": true,
    "aptitude": 1,
    "spawn_position": 0,

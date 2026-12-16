@@ -349,6 +349,71 @@ func set_input(input_array: Array, aim_point: Vector3) -> void:
 	movement_controller.set_movement_input([input_array[0], input_array[1]])
 	artillery_controller.set_aim_input(aim_point)
 
+const NET_SMOOTH_RATE: float = 15.0
+const NET_SNAP_DIST_SQ: float = 100.0 * 100.0
+const NET_MAX_EXTRAP_S: float = 0.25
+var _net_pos: Vector3 = Vector3.ZERO
+var _net_basis: Basis = Basis.IDENTITY
+var _net_has_vel: bool = false
+var _net_initialized: bool = false
+var _net_extrap_s: float = 0.0
+
+static var _frustum_frame: int = -1
+static var _frustum_cam_id: int = 0
+static var _frustum_planes: Array[Plane] = []
+
+static func _get_cam_frustum(cam: Camera3D) -> Array[Plane]:
+	var f := Engine.get_process_frames()
+	var cid := cam.get_instance_id()
+	if f != _frustum_frame or cid != _frustum_cam_id:
+		_frustum_frame = f
+		_frustum_cam_id = cid
+		_frustum_planes = cam.get_frustum()
+	return _frustum_planes
+
+static func _is_aabb_in_frustum(box: AABB, planes: Array[Plane]) -> bool:
+	for plane in planes:
+		var neg := Vector3(
+			box.position.x if plane.normal.x >= 0.0 else box.end.x,
+			box.position.y if plane.normal.y >= 0.0 else box.end.y,
+			box.position.z if plane.normal.z >= 0.0 else box.end.z
+		)
+		if plane.is_point_over(neg):
+			return false
+	return true
+
+func _should_smooth_transform(cam: Camera3D, pos: Vector3, basis: Basis) -> bool:
+	if cam == null:
+		return false
+	if control != null:
+		return true
+	if cam is BattleCamera and (cam.follow_ship == self or cam.locked_target == self):
+		return true
+	if cam.global_position.distance_squared_to(pos) < 500.0 * 500.0:
+		return true
+	var box := (Transform3D(basis, pos) * self.aabb).grow(50.0)
+	return _is_aabb_in_frustum(box, _get_cam_frustum(cam))
+
+func apply_net_transform(pos: Vector3, basis: Basis, lv: Vector3, has_vel: bool, age: float = 0.0) -> void:
+	var target_pos := pos
+	var clamped_age := clampf(age, 0.0, NET_MAX_EXTRAP_S)
+	if has_vel:
+		linear_velocity = lv
+		if clamped_age > 0.0:
+			target_pos += lv * clamped_age
+			target_pos.x = clampf(target_pos.x, -MAP_BOUNDARY, MAP_BOUNDARY)
+			target_pos.z = clampf(target_pos.z, -MAP_BOUNDARY, MAP_BOUNDARY)
+	_net_pos = target_pos
+	_net_basis = basis.orthonormalized()
+	_net_has_vel = has_vel
+	_net_extrap_s = clamped_age if has_vel else 0.0
+	var cam: Camera3D = get_viewport().get_camera_3d() if is_inside_tree() else null
+	var smooth := _should_smooth_transform(cam, target_pos, _net_basis)
+	if not _net_initialized or not client_positioned or not visible or not smooth \
+			or global_position.distance_squared_to(target_pos) > NET_SNAP_DIST_SQ:
+		global_transform = Transform3D(_net_basis, _net_pos)
+		_net_initialized = true
+
 var registered = false
 func _process(delta: float) -> void:
 	_update_radar_ghost()
@@ -360,13 +425,30 @@ func _process(delta: float) -> void:
 	if !registered and is_instance_valid(WaveManager):
 		WaveManager.register_ship(self, movement_controller.ship_length * 0.45, movement_controller.ship_beam * 0.5, movement_controller.ship_draft)
 		registered = true
-	var cam = get_viewport().get_camera_3d()
-	if cam != null:
-		if cam.is_position_in_frustum((global_position)) and \
-		(cam.global_position.distance_to(global_position) < 4000 or cam.fov < 20) and \
-		Engine.get_frames_drawn() % 2 == 0:
-			global_position += linear_velocity * delta
-			_clamp_to_map_bounds()
+	if not _net_initialized:
+		return
+	var step_dt := 0.0
+	if _net_has_vel and _net_extrap_s < NET_MAX_EXTRAP_S:
+		step_dt = minf(delta, NET_MAX_EXTRAP_S - _net_extrap_s)
+		_net_extrap_s += step_dt
+		_net_pos += linear_velocity * step_dt
+		_net_pos.x = clampf(_net_pos.x, -MAP_BOUNDARY, MAP_BOUNDARY)
+		_net_pos.z = clampf(_net_pos.z, -MAP_BOUNDARY, MAP_BOUNDARY)
+	var cam := get_viewport().get_camera_3d()
+	if not _should_smooth_transform(cam, _net_pos, _net_basis):
+		return
+	var pos := global_position
+	if step_dt > 0.0:
+		pos += linear_velocity * step_dt
+		pos.x = clampf(pos.x, -MAP_BOUNDARY, MAP_BOUNDARY)
+		pos.z = clampf(pos.z, -MAP_BOUNDARY, MAP_BOUNDARY)
+	var cur_basis := global_basis.orthonormalized()
+	if step_dt == 0.0 and pos.distance_squared_to(_net_pos) < 1e-4 and cur_basis.is_equal_approx(_net_basis):
+		return
+	var alpha := 1.0 - exp(-NET_SMOOTH_RATE * delta)
+	pos = pos.lerp(_net_pos, alpha)
+	var basis := cur_basis.slerp(_net_basis, alpha)
+	global_transform = Transform3D(basis, pos)
 
 
 
@@ -437,19 +519,13 @@ func sync_ship_transform(include_waypoints: bool = true) -> PackedByteArray:
 	pb = writer.get_data_array()
 	return pb
 
-func parse_ship_transform(b: PackedByteArray) -> void:
+func parse_ship_transform(b: PackedByteArray, age: float = 0.0) -> void:
 	if native_sync:
-		ShipSync.parse_ship_transform(self, b)
+		ShipSync.parse_ship_transform(self, b, age)
 		return
 	var reader = StreamPeerBuffer.new()
 	reader.data_array = b
-	# `global_position.x = ...` is a read-modify-write: it runs the getter, edits
-	# a copy, then runs the setter - and each setter walks the ship's whole
-	# subtree (turrets, guns, armor parts, hitboxes, modules) marking transforms
-	# dirty. Doing it once per axis meant three of those walks per snapshot per
-	# ship. Read the floats first, then write the position once.
 	var rot_y := reader.get_float()
-	# server_rotation.y = reader.get_float()
 	var pos_x := reader.get_float()
 	var pos_z := reader.get_float()
 	var rot := rotation
@@ -460,7 +536,7 @@ func parse_ship_transform(b: PackedByteArray) -> void:
 		xf = parent.global_transform * xf
 	xf.origin.x = pos_x
 	xf.origin.z = pos_z
-	global_transform = xf
+	apply_net_transform(xf.origin, xf.basis, Vector3.ZERO, false, age)
 	# # global_position.y = 0
 	# health_controller.current_hp = reader.get_float()
 	# health_controller.max_hp = reader.get_float()
@@ -544,26 +620,20 @@ func sync_ship_data2(vs: bool, friendly: bool) -> PackedByteArray:
 	return pb
 
 @rpc("authority", "call_remote")
-func sync2(b: PackedByteArray, friendly: bool):
+func sync2(b: PackedByteArray, friendly: bool, age: float = 0.0):
 	if native_sync:
-		ShipSync.sync2(self, b, friendly)
+		ShipSync.sync2(self, b, friendly, age)
 		return
-	# print("here")
 	if !self.initialized:
 		return
-	# print("here2")
-
 
 	var reader = StreamPeerBuffer.new()
 	reader.data_array = b
 
-	# movement_controller.throttle_level = reader.get_32()
-	#movement_controller.thrust_vector = Vector3(reader.get_float_array())
-	# movement_controller.rudder_input = reader.get_float()
-	linear_velocity = reader.get_var()
-	# global_basis = reader.get_var()
+	var lv: Vector3 = reader.get_var()
 	var euler: Vector3 = reader.get_var()
-	global_transform = Transform3D(Basis.from_euler(euler), reader.get_var())
+	var pos: Vector3 = reader.get_var()
+	apply_net_transform(pos, Basis.from_euler(euler), lv, true, age)
 	# server_rotation = Basis.from_euler(euler)
 	# server_position = reader.get_var()
 	# health_controller.current_hp = reader.get_float()
@@ -704,7 +774,7 @@ func sync_player_data() -> PackedByteArray:
 	pb = writer.get_data_array()
 	return pb
 
-@rpc("authority", "call_remote", "unreliable_ordered", 1)
+@rpc("authority", "call_remote", "unreliable_ordered", 2)
 func sync_player(b: PackedByteArray):
 	if native_sync:
 		ShipSync.sync_player(self, b)
@@ -716,12 +786,11 @@ func sync_player(b: PackedByteArray):
 	reader.data_array = b
 
 	movement_controller.throttle_level = reader.get_32()
-	#movement_controller.thrust_vector = Vector3(reader.get_float_array())
 	movement_controller.rudder_input = reader.get_float()
-	linear_velocity = reader.get_var()
-	# global_basis = reader.get_var()
+	var lv: Vector3 = reader.get_var()
 	var euler: Vector3 = reader.get_var()
-	global_transform = Transform3D(Basis.from_euler(euler), reader.get_var())
+	var pos: Vector3 = reader.get_var()
+	apply_net_transform(pos, Basis.from_euler(euler), lv, true, 0.0)
 	# health_controller.current_hp = reader.get_float()
 	# health_controller.max_hp = reader.get_float()
 	health_controller.from_bytes(reader.get_var())
@@ -873,7 +942,7 @@ func sync_ship_lkp(pos: Vector3, rot: float, active: bool, source: int = 1) -> P
 ## Received by a client when the server performs a hydro LKP update for this
 ## ship.  Updates position and heading so the minimap shows the new contact
 ## without making the ship visible in 3-D.
-@rpc("authority", "unreliable_ordered", "call_remote")
+@rpc("authority", "unreliable_ordered", "call_remote", 5)
 func sync_unspotted(b: PackedByteArray) -> void:
 	if not initialized:
 		return
@@ -888,16 +957,8 @@ func sync_unspotted(b: PackedByteArray) -> void:
 		1: hydro_detected = _active
 		2: radar_detected = _active
 		3: air_detected = _active
-	# Only apply the LKP position when the ship is NOT already LOS-visible.
-	# When visible_to_enemy is true the normal sync path keeps global_position
-	# accurate; writing a stale frozen LKP on top of that causes flickering.
-	# The heading on the wire is already frozen to match the position it arrived
-	# with (live only while the ship really is visible), so it can be adopted
-	# directly. This used to stream the live heading every frame and guess at
-	# which ones to apply by watching for the position to move, which still let
-	# the contact turn in place whenever a refresh happened to land mid-turn.
-	rotation.y = lkp_rot
 	if not visible_to_enemy:
+		rotation.y = lkp_rot
 		global_position.x = lkp_x
 		global_position.z = lkp_z
 	client_positioned = true
@@ -906,6 +967,7 @@ func sync_unspotted(b: PackedByteArray) -> void:
 func _hide():
 	self.visible = false
 	self.visible_to_enemy = false
+	_net_initialized = false
 
 ## Seeded from the first part: merging into the default AABB() would pull in the origin.
 func _grow_aabb(b: AABB) -> void:

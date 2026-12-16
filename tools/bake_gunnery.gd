@@ -3,7 +3,7 @@ extends Node3D
 
 ## Offline bake of BotGunnery lattices:
 ##   make bake                       (all hulls under assets/Ships, skipping up-to-date)
-##   make bake ARGS="--force res://assets/Ships/Yamato/Yamato.tscn"
+##   make bake ARGS="--force Yamato"   (or res://assets/Ships/Yamato.tscn)
 ##   ARGS may add --threads=N and --no-smt.
 ##
 ## One process, one native call for every stale hull's buckets; each hull still
@@ -48,8 +48,10 @@ func _ready() -> void:
 			merge()
 			get_tree().quit()
 			return
-		elif String(a).ends_with(".tscn"):
-			paths.append(String(a))
+		else:
+			var resolved := ShipDirectory.resolve_scene_path(String(a))
+			if not resolved.is_empty():
+				paths.append(resolved)
 	# Every hull is loaded so the reference shell and speeds do not depend on
 	# which hulls are being baked; only `paths` are written.
 	var all := _all_hull_scenes()
@@ -79,17 +81,20 @@ func _spawn(path: String, at: Vector3) -> Ship:
 
 
 static func _all_hull_scenes() -> Array:
+	var loop := Engine.get_main_loop()
+	if loop is SceneTree:
+		var reg := (loop as SceneTree).root.get_node_or_null("ShipDirectory")
+		if reg != null:
+			var reg_paths: Array = reg.get_all_scene_paths()
+			reg_paths.sort()
+			return reg_paths
 	var out: Array = []
 	var dir := DirAccess.open(SHIPS_DIR)
 	if dir == null:
 		return out
-	for sub in dir.get_directories():
-		var d := DirAccess.open(SHIPS_DIR + "/" + sub)
-		if d == null:
-			continue
-		for f in d.get_files():
-			if f.ends_with(".tscn"):
-				out.append(SHIPS_DIR + "/" + sub + "/" + f)
+	for f in dir.get_files():
+		if f.ends_with(".tscn"):
+			out.append(SHIPS_DIR + "/" + f)
 	out.sort()
 	return out
 

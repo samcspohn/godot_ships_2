@@ -30,7 +30,7 @@
   "wotan": {
    "team": "0",
    "player_id": "wotan",
-   "ship": "res://assets/Ships/H44/H44.2.tscn",
+   "ship": "H44",
    "is_bot": true,
    "aptitude": 1.0,
    "spawn_position": 0.0,
@@ -45,7 +45,7 @@
   "desmoines": {
    "team": "1",
    "player_id": "desmoines",
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "is_bot": true,
    "aptitude": 1.0,
    "spawn_position": 0.0,

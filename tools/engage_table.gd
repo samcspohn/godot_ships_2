@@ -45,15 +45,20 @@ func _ready() -> void:
 			_out = a.get_slice("=", 1)
 		elif a.ends_with(".json"):
 			lineup = a
-		elif a.ends_with(".tscn"):
-			extra.append(a)
+		else:
+			var resolved := ShipDirectory.resolve_scene_path(String(a))
+			if not resolved.is_empty():
+				extra.append(resolved)
 	if paths.is_empty():
 		paths = _lineup_hulls(lineup)
 	for p in extra:
 		if not paths.has(p):
 			paths.append(p)
 	for p in paths:
-		var ps = load(p)
+		var resolved_p := ShipDirectory.resolve_scene_path(String(p))
+		if resolved_p.is_empty():
+			continue
+		var ps = load(resolved_p)
 		var inst = ps.instantiate() if ps is PackedScene else null
 		if not (inst is Ship):
 			if inst != null:
@@ -64,8 +69,8 @@ func _ready() -> void:
 		inst.global_position = Vector3(_hulls.size() * SPACING_M, 0.0, 0.0)
 		inst.set_physics_process(false)
 		_hulls.append(inst)
-		_paths.append(p)
-		_names.append(String(p).get_file().get_basename())
+		_paths.append(resolved_p)
+		_names.append(ShipDirectory.normalize_config_key(resolved_p))
 
 
 ## What server._load_and_apply_player_config does, applied now rather than on the ship's next physics frame.
@@ -101,7 +106,10 @@ func _physics_process(_delta: float) -> void:
 		var cfg := ConfigFile.new()
 		cfg.load(GameServer.BOT_SHIP_CONFIG_PATH)
 		for i in _hulls.size():
-			_apply_build(_hulls[i], cfg.get_value("ships", _paths[i], {}))
+			var build: Dictionary = cfg.get_value("ships", _names[i], {})
+			if build.is_empty():
+				build = cfg.get_value("ships", _paths[i], {})
+			_apply_build(_hulls[i], build)
 	BotGunnery.warm(_hulls)
 	for s in _hulls:
 		var b := BotBehavior.new()

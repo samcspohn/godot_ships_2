@@ -24,8 +24,8 @@ extends Node3D
 ## several frames never returns, because something in the full headless boot
 ## stops the loop advancing after frame one.
 
-const DEFAULT_TARGET := "res://assets/Ships/Bismarck/Bismarck3.tscn"
-const DEFAULT_SHOOTER := "res://assets/Ships/Bismarck/Bismarck3.tscn"
+const DEFAULT_TARGET := "Bismarck3"
+const DEFAULT_SHOOTER := "Bismarck3"
 
 ## Aspect is measured the way BotGunnery measures it: 0 is bow-on, 90 abeam.
 const ASPECTS_DEG := [90, 60, 30]
@@ -105,13 +105,13 @@ func _ready() -> void:
 	if args.size() >= 2 and String(args[1]).ends_with(".tscn"):
 		shooter_path = args[1]
 
-	_target = load(target_path).instantiate()
+	_target = ShipDirectory.instantiate_ship(target_path)
 	add_child(_target)
 	_target.freeze = true
 	_target.global_position = Vector3.ZERO
 	_target.set_physics_process(false)
 
-	_shooter = load(shooter_path).instantiate()
+	_shooter = ShipDirectory.instantiate_ship(shooter_path)
 	add_child(_shooter)
 	_shooter.freeze = true
 	_shooter.global_position = Vector3(0.0, 0.0, 20000.0)

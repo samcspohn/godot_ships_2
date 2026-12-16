@@ -2,7 +2,7 @@ GODOTS_BIN := $(HOME)/.local/share/godot/app_userdata/Godots/versions/Godot_v4_7
 GODOT ?= $(if $(shell command -v godot),godot,$(GODOTS_BIN))
 ARGS ?=
 JOBS ?= $(shell nproc)
-HULLS ?= $(wildcard assets/Ships/*/*.tscn assets/Ships/*.tscn)
+HULLS ?= $(wildcard assets/Ships/*.tscn)
 
 .PHONY: native bake sim smoke ab watch watch-vs vs learn
 
@@ -11,7 +11,7 @@ native:
 
 # Bake BotGunnery lattices in one Godot process (all threads, NUMA-pinned) and
 # pack assets/gunnery.db. ARGS="--force" rebakes, plus --threads=N / --no-smt;
-# HULLS="assets/Ships/Yamato/Yamato.tscn" limits the set.
+# HULLS="assets/Ships/Yamato.tscn" limits the set.
 bake:
 	@command -v "$(GODOT)" >/dev/null || { echo "bake: GODOT=$(GODOT) not found; pass GODOT=<path>"; exit 1; }
 	@$(GODOT) --headless --path . res://tools/bake_gunnery.tscn -- $(ARGS) \

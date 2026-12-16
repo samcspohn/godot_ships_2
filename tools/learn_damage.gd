@@ -77,9 +77,11 @@ static func _add(table: Dictionary, key: String, cell: Dictionary, w: float) -> 
 
 
 func _fingerprint(de, scene_path: String) -> String:
-	if not ResourceLoader.exists(scene_path):
+	var ship_reg = load("res://src/autoload/ship_directory.gd")
+	var resolved: String = ship_reg.resolve_unregistered_path(scene_path)
+	if resolved.is_empty() or not ResourceLoader.exists(resolved):
 		return ""
-	var ship = load(scene_path).instantiate()
+	var ship = load(resolved).instantiate()
 	root.add_child(ship)
 	ship.global_position = Vector3(0, 0, 100000.0 * root.get_child_count())
 	await physics_frame

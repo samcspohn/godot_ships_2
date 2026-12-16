@@ -13,7 +13,7 @@
   "wotan": {
    "team": "0",
    "player_id": "wotan",
-   "ship": "res://assets/Ships/H44/H44.2.tscn",
+   "ship": "H44",
    "is_bot": true,
    "aptitude": 1.0,
    "spawn_position": 0.0,
@@ -28,7 +28,7 @@
   "spot0": {
    "team": "0",
    "player_id": "spot0",
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "is_bot": true,
    "aptitude": 1.0,
    "spawn_position": 1.0,
@@ -43,7 +43,7 @@
   "desmoines": {
    "team": "1",
    "player_id": "desmoines",
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "is_bot": true,
    "aptitude": 1.0,
    "spawn_position": 0.0,
@@ -70,7 +70,7 @@
   "spot1": {
    "team": "1",
    "player_id": "spot1",
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "is_bot": true,
    "aptitude": 1.0,
    "spawn_position": 1.0,

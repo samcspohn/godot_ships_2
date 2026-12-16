@@ -11,7 +11,7 @@ names!(
     artillery_controller, secondary_controller, torpedo_controller, aviation_controller,
     movement_controller, fire_manager, flood_manager, concealment, skills, stats, guns,
     sub_controllers, launchers, active, from_bytes, throttle_level, rudder_input, fparams,
-    rparams, dot_params, fires, floods, curr_buildup, lifetime, _hide;
+    rparams, dot_params, fires, floods, curr_buildup, lifetime, _hide, apply_net_transform;
 );
 
 thread_local! {
@@ -93,13 +93,15 @@ fn finish(ship: &mut Gd<RigidBody3D>, n: &Names, visible_to_enemy: bool) {
     o.set(&n.client_positioned, &true.to_variant());
 }
 
-// One global-transform write instead of basis then position: each write walks the ship subtree.
-fn apply_body(ship: &mut Gd<RigidBody3D>, r: &mut Reader) {
+fn apply_body(ship: &mut Gd<RigidBody3D>, n: &Names, r: &mut Reader, age: f64) {
     let lv = r.vec3();
     let euler = r.vec3();
     let pos = r.vec3();
-    ship.set_linear_velocity(lv);
-    ship.set_global_transform(Transform3D::new(Basis::from_euler(EulerOrder::YXZ, euler), pos));
+    let basis = Basis::from_euler(EulerOrder::YXZ, euler);
+    ship.call(
+        &n.apply_net_transform,
+        &[pos.to_variant(), basis.to_variant(), lv.to_variant(), true.to_variant(), age.to_variant()],
+    );
 }
 
 fn guns_from_bytes(r: &mut Reader, n: &Names, guns: &AnyArray, count: i32, full: bool) {
@@ -128,7 +130,7 @@ fn dots_from_bytes(r: &mut Reader, n: &Names, mgr: &Gd<Object>, dot: &StringName
     }
 }
 
-fn parse_ship_transform_impl(ship: &mut Gd<RigidBody3D>, n: &Names, b: &PackedByteArray) {
+fn parse_ship_transform_impl(ship: &mut Gd<RigidBody3D>, n: &Names, b: &PackedByteArray, age: f64) {
     let o: Gd<Object> = ship.clone().upcast();
     let mut r = Reader::new(b);
     let rot_y = r.f32();
@@ -142,7 +144,10 @@ fn parse_ship_transform_impl(ship: &mut Gd<RigidBody3D>, n: &Names, b: &PackedBy
     let mut xf = parent * Transform3D::new(local_basis, ship.get_position());
     xf.origin.x = x;
     xf.origin.z = z;
-    ship.set_global_transform(xf);
+    ship.call(
+        &n.apply_net_transform,
+        &[xf.origin.to_variant(), xf.basis.to_variant(), Vector3::ZERO.to_variant(), false.to_variant(), age.to_variant()],
+    );
 
     read_hp(&o, n, r.var());
     if let Some(av) = sub(&o, &n.aviation_controller) {
@@ -152,13 +157,13 @@ fn parse_ship_transform_impl(ship: &mut Gd<RigidBody3D>, n: &Names, b: &PackedBy
     finish(ship, n, vte);
 }
 
-fn sync2_impl(ship: &mut Gd<RigidBody3D>, n: &Names, b: &PackedByteArray, friendly: bool) {
+fn sync2_impl(ship: &mut Gd<RigidBody3D>, n: &Names, b: &PackedByteArray, friendly: bool, age: f64) {
     let mut o: Gd<Object> = ship.clone().upcast();
     if !o.get(&n.initialized).to_bool() {
         return;
     }
     let mut r = Reader::new(b);
-    apply_body(ship, &mut r);
+    apply_body(ship, n, &mut r, age);
     read_hp(&o, n, r.var());
     if friendly {
         let bytes = r.var();
@@ -215,7 +220,7 @@ fn sync_player_impl(ship: &mut Gd<RigidBody3D>, n: &Names, b: &PackedByteArray) 
         mc.set(&n.throttle_level, &(throttle as i64).to_variant());
         mc.set(&n.rudder_input, &rudder.to_variant());
     }
-    apply_body(ship, &mut r);
+    apply_body(ship, n, &mut r, 0.0);
     read_hp(&o, n, r.var());
     let healable = r.f32() as f64;
     if let Some(mut hc) = sub(&o, &n.health_controller) {
@@ -288,13 +293,13 @@ pub struct ShipSync {
 #[godot_api]
 impl ShipSync {
     #[func]
-    fn parse_ship_transform(mut ship: Gd<RigidBody3D>, b: PackedByteArray) {
-        NAMES.with(|n| parse_ship_transform_impl(&mut ship, n, &b));
+    fn parse_ship_transform(mut ship: Gd<RigidBody3D>, b: PackedByteArray, #[opt(default = 0.0)] age: f64) {
+        NAMES.with(|n| parse_ship_transform_impl(&mut ship, n, &b, age));
     }
 
     #[func]
-    fn sync2(mut ship: Gd<RigidBody3D>, b: PackedByteArray, friendly: bool) {
-        NAMES.with(|n| sync2_impl(&mut ship, n, &b, friendly));
+    fn sync2(mut ship: Gd<RigidBody3D>, b: PackedByteArray, friendly: bool, #[opt(default = 0.0)] age: f64) {
+        NAMES.with(|n| sync2_impl(&mut ship, n, &b, friendly, age));
     }
 
     #[func]
@@ -303,7 +308,7 @@ impl ShipSync {
     }
 
     #[func]
-    fn defer_sync_ship(players: Variant, friendly: i32, player_name: GString, ship_data: Variant) {
+    fn defer_sync_ship(players: Variant, friendly: i32, player_name: GString, ship_data: Variant, #[opt(default = 0.0)] age: f64) {
         let Ok(players) = players.try_to::<AnyDictionary>() else { return };
         let Some(entry) = players.get(&player_name.to_variant()) else { return };
         let Some(mut ship) = entry.to_any_array().get(0)
@@ -319,9 +324,9 @@ impl ShipSync {
             }
             let o: Gd<Object> = ship.clone().upcast();
             match friendly {
-                2 => parse_ship_transform_impl(&mut ship, n, &ship_data.try_to().unwrap_or_default()),
+                2 => parse_ship_transform_impl(&mut ship, n, &ship_data.try_to().unwrap_or_default(), age),
                 3 => sub_from_bytes(&o, &n.aviation_controller, n, ship_data),
-                _ => sync2_impl(&mut ship, n, &ship_data.try_to().unwrap_or_default(), friendly == 1),
+                _ => sync2_impl(&mut ship, n, &ship_data.try_to().unwrap_or_default(), friendly == 1, age),
             }
         });
     }

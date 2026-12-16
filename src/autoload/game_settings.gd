@@ -38,10 +38,10 @@ func save_settings():
 	config.set_value("display", "borderless_window", borderless_window)
 	config.set_value("display", "minimap_size_idx", minimap_size_idx)
 
-	# Save each ship's upgrades individually
-	for ship_path in ship_config:
-		var ship_key = ship_path
-		config.set_value("ships", ship_key, ship_config[ship_path])
+	# Save each ship's upgrades individually (keyed by canonical ship ID)
+	for ship_key in ship_config:
+		var normalized_key: String = ShipDirectory.normalize_config_key(ship_key)
+		config.set_value("ships", normalized_key, ship_config[ship_key])
 
 	var dir = OS.get_data_dir()
 	print("user dir: %s" % dir)
@@ -60,17 +60,15 @@ func load_settings():
 		server_ip = config.get_value("network", "server_ip", "127.0.0.1")
 		matchmaker_ip = config.get_value("network", "matchmaker_ip", "127.0.0.1")
 		is_single_player = config.get_value("game", "is_single_player", false)
-		selected_ship = config.get_value("game", "selected_ship", "")
+		selected_ship = ShipDirectory.normalize_config_key(config.get_value("game", "selected_ship", ""))
 		borderless_window = config.get_value("display", "borderless_window", false)
 		minimap_size_idx = config.get_value("display", "minimap_size_idx", 2)
 
-		# Load ship configs
+		# Load ship configs (migrating legacy res:// paths to canonical ship IDs)
 		ship_config = {}
 		if config.has_section("ships"):
 			for ship_key in config.get_section_keys("ships"):
-				# Convert key back to path
-				var ship_path = ship_key
-
-				ship_config[ship_path] = config.get_value("ships", ship_key, {})
+				var normalized_key: String = ShipDirectory.normalize_config_key(ship_key)
+				ship_config[normalized_key] = config.get_value("ships", ship_key, {})
 
 	apply_display_settings()

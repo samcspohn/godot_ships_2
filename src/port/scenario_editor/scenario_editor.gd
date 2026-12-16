@@ -1,6 +1,5 @@
 extends Control
 
-const SHIP_DATA: Dictionary = preload("res://src/matchmaker/matchmaker.gd").SHIP_DATA
 const MATCHMAKER_PORT := 28961
 const HALF_MAP := 17500.0
 ## Control entry that watches the all-bot scenario from the spectator camera.
@@ -11,7 +10,7 @@ var path: String = ""
 var selected: String = ""
 var _syncing := false
 var _udp: PacketPeerUDP = null
-var _ship_paths: Array = SHIP_DATA.keys()
+var _ship_ids: Array[String] = []
 
 var map: ScenarioMap
 var file_label: Label
@@ -121,10 +120,11 @@ func _build_ui() -> void:
 	_row(form, "Team", f_team)
 	f_team.item_selected.connect(func(i): _set_field("team", str(i)))
 	f_ship = OptionButton.new()
-	for p in _ship_paths:
-		f_ship.add_item(String(p).get_file().get_basename())
+	_ship_ids = ShipDirectory.get_all_ids()
+	for id in _ship_ids:
+		f_ship.add_item(id)
 	_row(form, "Ship", f_ship)
-	f_ship.item_selected.connect(func(i): _set_field("ship", _ship_paths[i]))
+	f_ship.item_selected.connect(func(i): _set_field("ship", _ship_ids[i]))
 	f_x = _spin(form, "X (m)", -HALF_MAP, HALF_MAP, 10)
 	f_z = _spin(form, "Z (m)", -HALF_MAP, HALF_MAP, 10)
 	f_x.value_changed.connect(func(x): _set_pos(0, x))
@@ -251,7 +251,7 @@ func _refresh() -> void:
 	control_opt.add_item(SPECTATE)
 	for key in data.team:
 		var e: Dictionary = data.team[key]
-		var i := ships.add_item("[%s] %s  %s" % [e.get("team", "?"), key, String(e.get("ship", "")).get_file().get_basename()])
+		var i := ships.add_item("[%s] %s  %s" % [e.get("team", "?"), key, ShipDirectory.normalize_config_key(String(e.get("ship", "")))])
 		ships.set_item_metadata(i, key)
 		ships.set_item_custom_fg_color(i, ScenarioMap.TEAM_COLORS[clampi(int(e.get("team", 0)), 0, 1)])
 		if key == selected:
@@ -275,7 +275,7 @@ func _fill_form() -> void:
 		var e: Dictionary = data.team[selected]
 		f_name.text = selected
 		f_team.select(clampi(int(e.get("team", 0)), 0, 1))
-		f_ship.select(_ship_paths.find(e.get("ship", "")))
+		f_ship.select(_ship_ids.find(ShipDirectory.normalize_config_key(String(e.get("ship", "")))))
 		var p := ScenarioMap.pos_of(e)
 		f_x.value = p.x
 		f_z.value = p.y
@@ -378,7 +378,7 @@ func _unique_key(base: String) -> String:
 func _add() -> void:
 	var c := map.to_world(map.size * 0.5)
 	var key := _unique_key("ship")
-	data.team[key] = {"team": "1", "player_id": key, "ship": _ship_paths[0], "is_bot": true, "aptitude": 1,
+	data.team[key] = {"team": "1", "player_id": key, "ship": _ship_ids[0] if not _ship_ids.is_empty() else "", "is_bot": true, "aptitude": 1,
 		"spawn_position": data.team.size(), "pos": [snappedf(c.x, 10.0), snappedf(c.y, 10.0)],
 		"heading_deg": 0.0, "speed": 0.0, "identified": true}
 	selected = key

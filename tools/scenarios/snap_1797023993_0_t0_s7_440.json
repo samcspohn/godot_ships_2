@@ -61,7 +61,7 @@
     0.115,
     0.117
    ],
-   "ship": "res://assets/Ships/Yamato/Yamato.tscn",
+   "ship": "Yamato",
    "speed": 20.96,
    "team": "0",
    "throttle": 3
@@ -95,7 +95,7 @@
     0.187,
     0.181
    ],
-   "ship": "res://assets/Ships/Montana/Montana.tscn",
+   "ship": "Montana",
    "speed": 32.73,
    "team": "0",
    "throttle": 4
@@ -146,7 +146,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/H42/H42.tscn",
+   "ship": "H42",
    "speed": 22.26,
    "team": "0",
    "throttle": 2
@@ -191,7 +191,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Yamato/Yamato.tscn",
+   "ship": "Yamato",
    "speed": 24.39,
    "team": "0",
    "throttle": 4
@@ -236,7 +236,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": 38.32,
    "team": "0",
    "throttle": 3
@@ -281,7 +281,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": 44.08,
    "team": "0",
    "throttle": 4
@@ -326,7 +326,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": 36.74,
    "team": "0",
    "throttle": 3
@@ -367,7 +367,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "ship": "MLK-16-130",
    "speed": 35.84,
    "team": "0",
    "throttle": 4
@@ -388,7 +388,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "speed": -10.93,
    "team": "0",
    "throttle": 4,
@@ -438,7 +438,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "speed": 54.53,
    "team": "0",
    "throttle": 4,
@@ -483,7 +483,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 41.32,
    "team": "0",
    "throttle": 4
@@ -523,7 +523,7 @@
     0.917,
     0.862
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 44.45,
    "team": "0",
    "throttle": 4,
@@ -560,7 +560,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Yamato/Yamato.tscn",
+   "ship": "Yamato",
    "speed": 27.22,
    "team": "1",
    "throttle": 4
@@ -606,7 +606,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Montana/Montana.tscn",
+   "ship": "Montana",
    "speed": 26.89,
    "team": "1",
    "throttle": 4
@@ -652,7 +652,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/H42/H42.tscn",
+   "ship": "H42",
    "speed": 21.15,
    "team": "1",
    "throttle": 4
@@ -692,7 +692,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Yamato/Yamato.tscn",
+   "ship": "Yamato",
    "speed": 13.77,
    "team": "1",
    "throttle": -1
@@ -737,7 +737,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": 0.39,
    "team": "1",
    "throttle": 0
@@ -782,7 +782,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": -18.61,
    "team": "1",
    "throttle": 0
@@ -827,7 +827,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": 36.15,
    "team": "1",
    "throttle": 4
@@ -848,7 +848,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "speed": 57.53,
    "team": "1",
    "throttle": 4,
@@ -893,7 +893,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "speed": 40.52,
    "team": "1",
    "throttle": 4,
@@ -938,7 +938,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 40.92,
    "team": "1",
    "throttle": 4
@@ -978,7 +978,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": -23.72,
    "team": "1",
    "throttle": -1

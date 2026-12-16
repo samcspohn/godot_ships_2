@@ -1,0 +1,162 @@
+[gd_scene format=3 uid="uid://c6n3p7xak2x4m"]
+
+[ext_resource type="Script" path="res://src/autoload/ship_directory.gd" id="1_registry"]
+[ext_resource type="Script" path="res://src/autoload/ship_entry.gd" id="2_entry"]
+
+[sub_resource type="Resource" id="ShipEntry_Bismarck3"]
+resource_name = "Bismarck3"
+script = ExtResource("2_entry")
+id = "Bismarck3"
+display_name = "Bismarck3"
+scene_path = "uid://dk3in5cberhsg"
+ship_class = 0
+tier = 8
+in_port = true
+in_bot_pool = false
+
+[sub_resource type="Resource" id="ShipEntry_GrafZeppelin"]
+resource_name = "Graf Zeppelin (GrafZeppelin)"
+script = ExtResource("2_entry")
+id = "GrafZeppelin"
+display_name = "Graf Zeppelin"
+scene_path = "uid://bwpv876p0pnhg"
+ship_class = 3
+tier = 10
+in_port = true
+in_bot_pool = true
+
+[sub_resource type="Resource" id="ShipEntry_H42"]
+resource_name = "Kaiser Wilhelm (H42)"
+script = ExtResource("2_entry")
+id = "H42"
+display_name = "Kaiser Wilhelm"
+scene_path = "uid://bjfm3l8b6q0rm"
+ship_class = 0
+tier = 10
+in_port = true
+in_bot_pool = true
+
+[sub_resource type="Resource" id="ShipEntry_SP1"]
+resource_name = "SP1"
+script = ExtResource("2_entry")
+id = "SP1"
+display_name = "SP1"
+scene_path = "uid://bv8ttrxjjhwv7"
+ship_class = 2
+tier = 10
+in_port = true
+in_bot_pool = true
+
+[sub_resource type="Resource" id="ShipEntry_H44"]
+resource_name = "Wotan (H44)"
+script = ExtResource("2_entry")
+id = "H44"
+display_name = "Wotan"
+scene_path = "uid://uuec35b0ahur"
+ship_class = 0
+tier = 11
+in_port = true
+in_bot_pool = true
+
+[sub_resource type="Resource" id="ShipEntry_SP1_t11"]
+resource_name = "Jötunn (SP1_t11)"
+script = ExtResource("2_entry")
+id = "SP1_t11"
+display_name = "Jötunn"
+scene_path = "uid://ccuhhtr6yqjdx"
+ship_class = 2
+tier = 11
+in_port = true
+in_bot_pool = false
+
+[sub_resource type="Resource" id="ShipEntry_H45"]
+resource_name = "Götterdämmarung (H45)"
+script = ExtResource("2_entry")
+id = "H45"
+display_name = "Götterdämmarung"
+scene_path = "uid://pjerbuq5g6xb"
+ship_class = 0
+tier = 11
+in_port = false
+in_bot_pool = false
+
+[sub_resource type="Resource" id="ShipEntry_Yamato"]
+resource_name = "Yamato"
+script = ExtResource("2_entry")
+id = "Yamato"
+display_name = "Yamato"
+scene_path = "uid://b7nc4smeen2gi"
+ship_class = 0
+tier = 10
+in_port = true
+in_bot_pool = true
+
+[sub_resource type="Resource" id="ShipEntry_Shimakaze"]
+resource_name = "Shimakaze"
+script = ExtResource("2_entry")
+id = "Shimakaze"
+display_name = "Shimakaze"
+scene_path = "uid://eovuir5enue4"
+ship_class = 2
+tier = 10
+in_port = true
+in_bot_pool = true
+
+[sub_resource type="Resource" id="ShipEntry_DesMoines"]
+resource_name = "Des Moines (DesMoines)"
+script = ExtResource("2_entry")
+id = "DesMoines"
+display_name = "Des Moines"
+scene_path = "uid://yjxdk16hffim"
+ship_class = 1
+tier = 10
+in_port = true
+in_bot_pool = true
+
+[sub_resource type="Resource" id="ShipEntry_Montana"]
+resource_name = "Montana"
+script = ExtResource("2_entry")
+id = "Montana"
+display_name = "Montana"
+scene_path = "uid://dgtcbjxkcdydv"
+ship_class = 0
+tier = 10
+in_port = true
+in_bot_pool = true
+
+[sub_resource type="Resource" id="ShipEntry_Montana_t11"]
+resource_name = "Vermont (Montana_t11)"
+script = ExtResource("2_entry")
+id = "Montana_t11"
+display_name = "Vermont"
+scene_path = "uid://ctmdqnf3aswx0"
+ship_class = 0
+tier = 11
+in_port = true
+in_bot_pool = true
+
+[sub_resource type="Resource" id="ShipEntry_MLK-16-130"]
+resource_name = "MLK-16-130"
+script = ExtResource("2_entry")
+id = "MLK-16-130"
+display_name = "MLK-16-130"
+scene_path = "uid://csa5fi5ysrejo"
+ship_class = 1
+tier = 10
+in_port = true
+in_bot_pool = true
+
+[sub_resource type="Resource" id="ShipEntry_MLK-24-130"]
+resource_name = "MLK-24-130"
+script = ExtResource("2_entry")
+id = "MLK-24-130"
+display_name = "MLK-24-130"
+scene_path = "uid://botybu286ho3g"
+ship_class = 1
+tier = 11
+in_port = true
+in_bot_pool = false
+
+[node name="ShipDirectory" type="Node"]
+script = ExtResource("1_registry")
+ships = Array[ExtResource("2_entry")]([SubResource("ShipEntry_Bismarck3"), SubResource("ShipEntry_GrafZeppelin"), SubResource("ShipEntry_H42"), SubResource("ShipEntry_SP1"), SubResource("ShipEntry_H44"), SubResource("ShipEntry_SP1_t11"), SubResource("ShipEntry_H45"), SubResource("ShipEntry_Yamato"), SubResource("ShipEntry_Shimakaze"), SubResource("ShipEntry_DesMoines"), SubResource("ShipEntry_Montana"), SubResource("ShipEntry_Montana_t11"), SubResource("ShipEntry_MLK-16-130"), SubResource("ShipEntry_MLK-24-130")])

@@ -37,7 +37,7 @@
   "yamato": {
    "team": "0",
    "player_id": "yamato",
-   "ship": "res://assets/Ships/Yamato/Yamato.tscn",
+   "ship": "Yamato",
    "is_bot": true,
    "aptitude": 1,
    "spawn_position": 0,
@@ -52,7 +52,7 @@
   "desmoines": {
    "team": "1",
    "player_id": "desmoines",
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "is_bot": true,
    "aptitude": 1,
    "spawn_position": 0,

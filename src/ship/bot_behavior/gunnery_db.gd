@@ -53,9 +53,22 @@ static func read_hull(key: String, index: Dictionary) -> Variant:
 	var p: String = String(index.get("_path", SHIPPED))
 	var idx := index
 	var hulls = idx.get("hulls")
-	if not (hulls is Dictionary) or not hulls.has(key):
+	if not (hulls is Dictionary):
 		return null
-	var e: Dictionary = hulls[key]
+	var e: Dictionary
+	if hulls.has(key):
+		e = hulls[key]
+	else:
+		# Fallback by filename so a gunnery.db baked before ship scenes moved still resolves.
+		var want_file := key.get_file()
+		var matched_key := ""
+		for k in hulls:
+			if String(k).get_file() == want_file:
+				matched_key = k
+				break
+		if matched_key.is_empty():
+			return null
+		e = hulls[matched_key]
 	var f := FileAccess.open(p, FileAccess.READ)
 	if f == null:
 		return null

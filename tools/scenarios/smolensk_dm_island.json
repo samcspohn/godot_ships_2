@@ -38,7 +38,7 @@
   "spot0": {
    "team": "0",
    "player_id": "spot0",
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "is_bot": true,
    "aptitude": 1.0,
    "spawn_position": 1.0,
@@ -53,7 +53,7 @@
   "desmoines": {
    "team": "1",
    "player_id": "desmoines",
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "is_bot": true,
    "aptitude": 1.0,
    "spawn_position": 0.0,
@@ -80,7 +80,7 @@
   "spot1": {
    "team": "1",
    "player_id": "spot1",
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "is_bot": true,
    "aptitude": 1.0,
    "spawn_position": 1.0,
@@ -95,7 +95,7 @@
   "smolensk": {
    "team": "0",
    "player_id": "smolensk",
-   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "ship": "MLK-16-130",
    "is_bot": true,
    "aptitude": 1.0,
    "spawn_position": 0.0,

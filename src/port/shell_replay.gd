@@ -391,11 +391,12 @@ func _on_armor_hit_selected(idx: int) -> void:
 	# Reuse the existing instance if it's already the correct ship type.
 	var scene_path: String = hit.get("victim_scene_path", "")
 	if scene_path != "":
-		if scene_path != _current_ship_scene_path:
+		var resolved_key: String = ShipDirectory.normalize_config_key(scene_path)
+		if resolved_key != _current_ship_scene_path:
 			if ship != null and is_instance_valid(ship):
 				ship.queue_free()
 				ship = null
-			var ship_scene = load(scene_path)
+			var ship_scene = ShipDirectory.load_scene(scene_path)
 			if ship_scene != null:
 				ship = ship_scene.instantiate()
 				world_3d.add_child(ship)
@@ -403,7 +404,7 @@ func _on_armor_hit_selected(idx: int) -> void:
 					ship.gravity_scale = 0.0
 					ship.freeze = true
 				_enable_armor_overlay(ship)
-				_current_ship_scene_path = scene_path
+				_current_ship_scene_path = resolved_key
 		if ship != null and is_instance_valid(ship):
 			ship.global_position = Vector3(
 				hit.get("victim_pos_x", 0.0),
@@ -660,7 +661,7 @@ func start_replay():
 		ship = null
 
 	# Load and instantiate the ship
-	var ship_scene = load(ship_scene_path)
+	var ship_scene = ShipDirectory.load_scene(ship_scene_path)
 	if ship_scene == null:
 		push_error("Failed to load ship scene: " + ship_scene_path)
 		return
@@ -979,7 +980,7 @@ func start_validation():
 		ship = null
 
 	# Load and instantiate the ship
-	var ship_scene = load(ship_scene_path)
+	var ship_scene = ShipDirectory.load_scene(ship_scene_path)
 	if ship_scene == null:
 		return
 
@@ -1410,7 +1411,7 @@ func _start_validate_for_hit(hit: Dictionary) -> void:
 		_val_ship.queue_free()
 		_val_ship = null
 
-	var ship_scene = load(scene_path)
+	var ship_scene = ShipDirectory.load_scene(scene_path)
 	if ship_scene == null:
 		push_error("ShellReplay validate: failed to load scene '%s'" % scene_path)
 		return

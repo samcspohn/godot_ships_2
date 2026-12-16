@@ -67,7 +67,7 @@ func setup(entry: Dictionary) -> void:
 	var loaded_scene: PackedScene = null
 
 	if scene_path != "":
-		loaded_scene = load(scene_path) as PackedScene
+		loaded_scene = ShipDirectory.load_scene(scene_path)
 
 	if loaded_scene != null:
 		_model = loaded_scene.instantiate() as Node3D

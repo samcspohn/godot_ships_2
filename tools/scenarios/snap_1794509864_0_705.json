@@ -69,7 +69,7 @@
     0.174,
     0.168
    ],
-   "ship": "res://assets/Ships/H44/H44.2.tscn",
+   "ship": "H44",
    "speed": 31.53,
    "team": "1",
    "throttle": -1
@@ -110,7 +110,7 @@
     0.229,
     0.223
    ],
-   "ship": "res://assets/Ships/Vermont/Montana_t11.tscn",
+   "ship": "Montana_t11",
    "speed": 42.12,
    "team": "0",
    "throttle": 4

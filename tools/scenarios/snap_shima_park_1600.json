@@ -121,7 +121,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "speed": 43.49,
    "team": "1",
    "throttle": 4,
@@ -167,7 +167,7 @@
     0.488,
     0.482
    ],
-   "ship": "res://assets/Ships/Montana/Montana.tscn",
+   "ship": "Montana",
    "speed": 26.73,
    "team": "1",
    "throttle": 2
@@ -212,7 +212,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "speed": 43.24,
    "team": "1",
    "throttle": 4,
@@ -257,7 +257,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "speed": 39.85,
    "team": "0",
    "throttle": 3,
@@ -283,7 +283,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "speed": 39.21,
    "team": "0",
    "throttle": 3,
@@ -339,7 +339,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "ship": "MLK-16-130",
    "speed": 33.13,
    "team": "0",
    "throttle": 3,
@@ -387,7 +387,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 48.32,
    "team": "0",
    "throttle": 4
@@ -433,7 +433,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "ship": "MLK-16-130",
    "speed": 45.34,
    "team": "0",
    "throttle": 0
@@ -474,7 +474,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Montana/Montana.tscn",
+   "ship": "Montana",
    "speed": 38.65,
    "team": "0",
    "throttle": 4
@@ -514,7 +514,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "speed": 53.5,
    "team": "0",
    "throttle": 4,
@@ -574,7 +574,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": 0.0,
    "team": "0",
    "throttle": 0

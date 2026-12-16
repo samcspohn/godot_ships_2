@@ -29,7 +29,7 @@
   "yamato": {
    "team": "0",
    "player_id": "yamato",
-   "ship": "res://assets/Ships/Yamato/Yamato.tscn",
+   "ship": "Yamato",
    "is_bot": true,
    "aptitude": 1,
    "spawn_position": 0,
@@ -48,7 +48,7 @@
   "montana": {
    "team": "1",
    "player_id": "montana",
-   "ship": "res://assets/Ships/Montana/Montana.tscn",
+   "ship": "Montana",
    "is_bot": true,
    "aptitude": 1,
    "spawn_position": 0,

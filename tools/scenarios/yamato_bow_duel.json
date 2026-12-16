@@ -12,11 +12,11 @@
  },
  "team": {
   "yamato_a": {
-   "team": "0", "player_id": "yamato_a", "ship": "res://assets/Ships/Yamato/Yamato.tscn", "is_bot": true, "aptitude": 1,
+   "team": "0", "player_id": "yamato_a", "ship": "Yamato", "is_bot": true, "aptitude": 1,
    "spawn_position": 0, "pos": [-8500, -11000], "heading_deg": 90, "speed": 15, "identified": true
   },
   "yamato_b": {
-   "team": "1", "player_id": "yamato_b", "ship": "res://assets/Ships/Yamato/Yamato.tscn", "is_bot": true, "aptitude": 1,
+   "team": "1", "player_id": "yamato_b", "ship": "Yamato", "is_bot": true, "aptitude": 1,
    "spawn_position": 0, "pos": [-3500, -11000], "heading_deg": 270, "speed": 15, "identified": true
   }
  }

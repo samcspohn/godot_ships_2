@@ -1,0 +1,416 @@
+[gd_scene format=3 uid="uid://bwpv876p0pnhg"]
+
+[ext_resource type="PackedScene" uid="uid://cgpr5qi6po5v8" path="res://assets/Ships/glb/GrafZeppelin.glb" id="1_duhqh"]
+[ext_resource type="PackedScene" uid="uid://d4mxymjiltp2p" path="res://assets/turrets/GER_105mm_2b.tscn" id="2_cit4j"]
+[ext_resource type="PackedScene" uid="uid://5qbpr6jjvoj6" path="res://src/modules.tscn" id="2_vx2y6"]
+[ext_resource type="Script" uid="uid://bhhhrilvw6s5b" path="res://src/hp_manager/hp_params.gd" id="3_njww4"]
+[ext_resource type="PackedScene" uid="uid://ruv6mhxhqe6v" path="res://assets/turrets/GER_150mm_2b_rf.tscn" id="5_0gh44"]
+[ext_resource type="Script" uid="uid://bmckcfm6ohb58" path="res://src/concealment/concealment_params.gd" id="5_h1073"]
+[ext_resource type="Script" uid="uid://dytt41ol6shn4" path="res://src/artillary/secondary_controller/sec_sub_controller.gd" id="6_h1073"]
+[ext_resource type="Curve" uid="uid://b0pf7bur34d3n" path="res://src/artillary/default_dispersion.tres" id="6_imprb"]
+[ext_resource type="Script" uid="uid://f5a1lbtgbbk7" path="res://src/artillary/Guns/gun_params.gd" id="7_fsyle"]
+[ext_resource type="Curve" uid="uid://comrss3kxqy4s" path="res://src/artillary/default_v_dispersion.tres" id="8_3ralp"]
+[ext_resource type="Script" uid="uid://d0r4vucnli08f" path="res://src/artillary/Shells/shell_params.gd" id="8_fsyle"]
+[ext_resource type="Script" uid="uid://bucnglt43enq8" path="res://src/movement/movement_params.gd" id="9_f4xba"]
+[ext_resource type="Script" uid="uid://dnb0sat2lxj21" path="res://src/Consumable/consumable_item.gd" id="10_iib35"]
+[ext_resource type="Curve" uid="uid://m234hst2eqo6" path="res://src/artillary/default_sec_disp.tres" id="11_3ralp"]
+[ext_resource type="Resource" uid="uid://cj43pm5o6aibf" path="res://src/Consumable/DamageControl.tres" id="11_n0r6v"]
+[ext_resource type="Curve" uid="uid://dt13bvxo82mnx" path="res://src/artillary/default_sec_v_disp.tres" id="12_8261o"]
+[ext_resource type="Resource" uid="uid://b3mu68ctnhpnv" path="res://src/Consumable/Registry/GER_T8-10_HYDRO.tres" id="12_seuen"]
+[ext_resource type="Script" uid="uid://dkqfpprasyxmh" path="res://src/weapon/fire_arc.gd" id="12_y1u82"]
+[ext_resource type="PackedScene" uid="uid://e1skh7d26jgi" path="res://src/aviation/AviationController.tscn" id="13_3ralp"]
+[ext_resource type="Script" uid="uid://dr7ents37sxlk" path="res://src/Upgrades/upgrade.gd" id="13_whceh"]
+[ext_resource type="Script" uid="uid://c1b4m6o6v8jtx" path="res://src/aviation/aircraft_params.gd" id="14_8261o"]
+[ext_resource type="Resource" uid="uid://rcvxbov740x0" path="res://src/Fire/default_fire.tres" id="14_seuen"]
+[ext_resource type="PackedScene" uid="uid://dgvhh8a6kaxbp" path="res://src/aviation/torpedo_plane.tscn" id="15_6vanc"]
+[ext_resource type="Script" uid="uid://kgwonrqfsvxk" path="res://src/Fire/resistance_params.gd" id="15_whceh"]
+[ext_resource type="PackedScene" uid="uid://c0chw5qnmt7o0" path="res://src/aviation/dive_bomber.tscn" id="16_8261o"]
+[ext_resource type="Resource" uid="uid://c38psq1gkcxld" path="res://src/Flood/default_flood.tres" id="16_whceh"]
+[ext_resource type="PackedScene" uid="uid://duqydpqkhoko4" path="res://src/aviation/spotter_plane.tscn" id="17_6vanc"]
+[ext_resource type="Script" uid="uid://cqvqu5qahwwrs" path="res://addons/Godot-Unified-Particle-System/particles/particle_emitter.gd" id="29_pl0w1"]
+[ext_resource type="Resource" uid="uid://y0b3hgvb71lx" path="res://assets/particles/templates/funnel_exhaust_smoke_template.tres" id="30_8tg1i"]
+[ext_resource type="Script" uid="uid://bt4mqhp2dxlvn" path="res://src/artillary/dispersion_params.gd" id="disp_script"]
+
+[sub_resource type="Resource" id="Resource_vx2y6"]
+script = ExtResource("3_njww4")
+torpedo_protection = 0.2
+metadata/_custom_type_script = "uid://bhhhrilvw6s5b"
+
+[sub_resource type="Resource" id="Resource_njww4"]
+script = ExtResource("5_h1073")
+radius = 10500.0
+air_radius = 5250.0
+unspotted_bloom_duration = 2.5
+metadata/_custom_type_script = "uid://bmckcfm6ohb58"
+
+[sub_resource type="Resource" id="Resource_imprb"]
+script = ExtResource("8_fsyle")
+speed = 650.0
+metadata/_custom_type_script = "uid://d0r4vucnli08f"
+
+[sub_resource type="Resource" id="Resource_fsyle"]
+script = ExtResource("8_fsyle")
+speed = 650.0
+metadata/_custom_type_script = "uid://d0r4vucnli08f"
+
+[sub_resource type="Resource" id="Resource_7ggnw"]
+script = ExtResource("7_fsyle")
+shell1 = SubResource("Resource_imprb")
+shell2 = SubResource("Resource_fsyle")
+_range = 20000.0
+metadata/_custom_type_script = "uid://f5a1lbtgbbk7"
+
+[sub_resource type="Resource" id="Resource_lv0yt"]
+script = ExtResource("8_fsyle")
+speed = 875.0
+drag = 5.9999999999999995e-05
+damage = 4000.0
+size = 1.8
+caliber = 150.0
+mass = 45.3
+auto_bounce = 1.0472
+ricochet_angle = 0.785398
+overmatch = 10
+arming_threshold = 25
+
+[sub_resource type="Resource" id="Resource_2kkbv"]
+script = ExtResource("8_fsyle")
+speed = 875.0
+drag = 5.9999999999999995e-05
+damage = 1700.0
+size = 1.8
+caliber = 150.0
+mass = 45.3
+fire_buildup = 5.0
+fuze_delay = 0.001
+type = 0
+auto_bounce = 1.571
+ricochet_angle = 0.785398
+overmatch = 38
+metadata/_custom_type_script = "uid://d0r4vucnli08f"
+
+[sub_resource type="Resource" id="Resource_disp_6vanc"]
+script = ExtResource("disp_script")
+sigma = 1.0
+h_curve = ExtResource("11_3ralp")
+v_curve = ExtResource("12_8261o")
+reference_range = 5000.0
+h_disp = 180.0
+v_disp = 90.0
+metadata/_custom_type_script = "uid://bt4mqhp2dxlvn"
+
+[sub_resource type="Resource" id="Resource_6vanc"]
+script = ExtResource("7_fsyle")
+elevation_speed = 50.0
+shell1 = SubResource("Resource_lv0yt")
+shell2 = SubResource("Resource_2kkbv")
+dispersion = SubResource("Resource_disp_6vanc")
+reload_time = 7.5
+traverse_speed = 50.0
+_range = 5000.0
+metadata/_custom_type_script = "uid://f5a1lbtgbbk7"
+
+[sub_resource type="Resource" id="Resource_4w3ul"]
+script = ExtResource("8_fsyle")
+speed = 900.0
+drag = 6.999999999999997e-05
+damage = 2200.0
+size = 1.4
+caliber = 105.0
+mass = 15.1
+auto_bounce = 1.0472
+ricochet_angle = 0.785398
+overmatch = 7
+arming_threshold = 17
+
+[sub_resource type="Resource" id="Resource_3ralp"]
+script = ExtResource("8_fsyle")
+speed = 900.0
+drag = 6.999999999999997e-05
+damage = 1100.0
+size = 1.4
+caliber = 105.0
+mass = 15.1
+fire_buildup = 5.0
+fuze_delay = 0.001
+type = 0
+penetration_modifier = 0.3
+auto_bounce = 1.571
+ricochet_angle = 0.785398
+overmatch = 26
+metadata/_custom_type_script = "uid://d0r4vucnli08f"
+
+[sub_resource type="Resource" id="Resource_disp_8261o"]
+script = ExtResource("disp_script")
+sigma = 1.0
+reference_range = 5000.0
+h_disp = 169.378
+v_disp = 80.341
+metadata/_custom_type_script = "uid://bt4mqhp2dxlvn"
+
+[sub_resource type="Resource" id="Resource_8261o"]
+script = ExtResource("7_fsyle")
+elevation_speed = 50.0
+shell1 = SubResource("Resource_4w3ul")
+shell2 = SubResource("Resource_3ralp")
+dispersion = SubResource("Resource_disp_8261o")
+reload_time = 3.3
+traverse_speed = 50.0
+_range = 4400.0
+metadata/_custom_type_script = "uid://f5a1lbtgbbk7"
+
+[sub_resource type="Resource" id="Resource_gjp7r"]
+script = ExtResource("14_8261o")
+type = "Bomber"
+squadron_size = 5
+formation_spacing = 45.0
+_range = 19000.0
+altitude = 500.0
+attack_altitude = 200.0
+attack_descent_radius = 500.0
+plane_scene = ExtResource("16_8261o")
+metadata/_custom_type_script = "uid://c1b4m6o6v8jtx"
+
+[sub_resource type="Resource" id="Resource_p52uv"]
+script = ExtResource("14_8261o")
+type = "Torpedo"
+squadron_size = 5
+_range = 14000.0
+speed = 250.0
+radio_range = 1000.0
+altitude = 500.0
+attack_altitude = 30.0
+ordnance_reload_time = 50.0
+plane_scene = ExtResource("15_6vanc")
+metadata/_custom_type_script = "uid://c1b4m6o6v8jtx"
+
+[sub_resource type="Resource" id="Resource_pl0w1"]
+script = ExtResource("14_8261o")
+hp = 3000.0
+_range = 18000.0
+speed = 200.0
+spotting_range = 8000.0
+altitude = 500.0
+attack_descent_radius = 500.0
+fuel_time = 120.0
+plane_scene = ExtResource("17_6vanc")
+metadata/_custom_type_script = "uid://c1b4m6o6v8jtx"
+
+[sub_resource type="Resource" id="Resource_8tg1i"]
+script = ExtResource("14_8261o")
+hp = 3000.0
+_range = 18000.0
+speed = 200.0
+spotting_range = 8000.0
+altitude = 500.0
+attack_descent_radius = 500.0
+ordnance_reload_time = 200.0
+fuel_time = 120.0
+plane_scene = ExtResource("17_6vanc")
+metadata/_custom_type_script = "uid://c1b4m6o6v8jtx"
+
+[sub_resource type="Resource" id="Resource_seuen"]
+script = ExtResource("9_f4xba")
+acceleration_time = 40.0
+deceleration_time = 40.0
+turning_circle_radius = 300.0
+rudder_response_time = 15.0
+metadata/_custom_type_script = "uid://bucnglt43enq8"
+
+[sub_resource type="Resource" id="Resource_whceh"]
+script = ExtResource("15_whceh")
+max_buildup = 180.0
+metadata/_custom_type_script = "uid://kgwonrqfsvxk"
+
+[sub_resource type="Resource" id="Resource_jeuia"]
+script = ExtResource("15_whceh")
+max_buildup = 180.0
+metadata/_custom_type_script = "uid://kgwonrqfsvxk"
+
+[sub_resource type="Resource" id="Resource_iib35"]
+script = ExtResource("12_y1u82")
+min_angle = 4.008273744593548
+max_angle = 6.022556499691469
+
+[sub_resource type="Resource" id="Resource_n0r6v"]
+script = ExtResource("12_y1u82")
+min_angle = 0.37579427826413614
+max_angle = 2.727914447802684
+
+[sub_resource type="ConvexPolygonShape3D" id="ConvexPolygonShape3D_pl0w1"]
+points = PackedVector3Array(0, 11.871878, -133.89676, 0, 3.824699, -128.02805, 0, -1.4864393, -125.2624, 0, -8.246069, -122.07819, 0, -4.22248, -124.0513, 0, 15.370863, -101.111435, 0, 15.370863, -117.5041, 0, -8.246069, -101.111435, 0, 7.848288, -130.51993, 0, -8.246069, -111.59482, 0, 15.370863, -35.54077, 0, 15.370863, -2.7554436, 0, 15.370863, -68.3261, 0, 15.370863, 30.029884, 0, 15.370863, 62.815212, 0, 15.370863, 95.60054, 0, -8.246069, 78.97125, 0, 15.370863, 110.27577, 0, -8.246069, -68.3261, 0, -8.246069, -35.54077, 0, -8.246069, -2.7554436, 0, -8.246069, 30.029884, 0, -8.246069, 62.815212, 0, 10.35322, 128.38586, 0, 7.848288, 128.38586, 0, 15.370863, 113.522, 0, -0.19889069, 124.13363, 0, 3.824699, 128.38586, 0, -0.1988908, -125.93287, 0, 11.871878, -117.5041, 0, 11.871877, -117.5041, 0, 7.848288, -101.13654, 0, 0.97201115, -101.111435, 0, 3.824699, -101.111435, 0, 11.871877, -101.111435, 0, 0.97201115, -101.111435, 0, 11.871877, -68.3261, 0, 0.97201115, -35.540775, 0, 0.97201115, -2.7554483, 0, 0.97201115, 30.029879, 0, 0.97201115, 62.815212, 0, 11.871878, 95.60054, 0, 0.97201115, 95.60054, 0, -5.9920635, 100.185555, 0, -5.9920635, 100.185555, 0, 4.465357, 110.273026, 0, 3.824699, 110.27579, 0, 0.97201115, 110.27579, 0, -4.9199824, 110.27579, 0, 3.824699, 110.27579, 0, -4.9199824, 110.27579, 0, 3.824699, 110.27579, 0, -1.0002656, 110.27579, 0, 7.848288, 110.27579, 0, 3.824699, 110.27579, 0, -4.6012936, 113.27523, 0, -4.6012936, 113.27523, 0, 10.3532, 113.522, 0, 10.353201, 113.522, 0, -1.1851667, 114.338295, 0, -1.1851666, 114.338295, 4.486174, 11.871878, -120.78307, -4.486174, 11.871878, -120.78307, 9.129694, 15.370863, -104.92073, -9.129694, 15.370863, -104.92073, 2.3223155, -8.246069, -105.40416, -2.3223155, -8.246069, -105.40416, 2.3641918, -0.1988908, -114.131355, -2.3641918, -0.1988908, -114.131355, 7.125108, -0.19889069, 120.32848, -7.125108, -0.19889069, 120.32848, 4.5818467, -2.3441415, 99.7881, -4.5818467, -2.3441415, 99.7881, 11.563516, -8.227131, 62.815212, -11.563516, -8.227131, 62.815212, 8.796008, -8.246069, 78.97125, -8.796008, -8.246069, 78.97125, 13.267157, 3.824699, -68.3261, -13.267157, 3.824699, -68.3261, 14.225216, 3.824699, 95.60054, -14.225216, 3.824699, 95.60054, 16.492558, 15.370863, 62.815212, -16.492558, 15.370863, 62.815212, 10.978149, 7.848288, 113.52249, -10.978149, 7.848288, 113.52249, 12.039376, -8.227131, 30.029879, -12.039376, -8.227131, 30.029879, 16.492558, -4.22248, -2.7554498, -16.492558, -4.22248, -2.7554498, 12.378718, -8.246069, -35.54078, -12.378718, -8.246069, -35.54078, 8.47626, -8.246069, -68.32611, -8.47626, -8.246069, -68.32611, 12.090532, 0.97201115, -35.540775, -12.090532, 0.97201115, -35.540775, 16.492558, 11.871878, -2.7554436, -16.492558, 11.871878, -2.7554436, 16.492558, 11.871878, 30.029884, -16.492558, 11.871878, 30.029884, 8.974641, 10.35322, 124.58072, -8.974641, 10.35322, 124.58072)
+
+[node name="ship" unique_id=628679219 instance=ExtResource("1_duhqh")]
+collision_layer = 4
+collision_mask = 5
+mass = 34088000.0
+contact_monitor = true
+max_contacts_reported = 4
+ship_name = "Graf Zeppelin"
+short_name = "G. Zeppelin"
+ship_class = 3
+tier = 8
+ship_model_glb_path = "uid://cgpr5qi6po5v8"
+
+[node name="Modules" parent="." index="0" unique_id=2063116617 instance=ExtResource("2_vx2y6")]
+
+[node name="HPManager" parent="Modules" index="0" unique_id=1137121331]
+params = SubResource("Resource_vx2y6")
+_max_hp = 64000.0
+
+[node name="Concealment" parent="Modules" index="1" unique_id=799010002]
+params = SubResource("Resource_njww4")
+
+[node name="ArtilleryController" parent="Modules" index="2" unique_id=1614620833]
+params = SubResource("Resource_7ggnw")
+
+[node name="SecondaryController" parent="Modules" index="3" unique_id=1908453476 node_paths=PackedStringArray("sub_controllers")]
+sub_controllers = [NodePath("SecSubController"), NodePath("SecSubController2")]
+
+[node name="SecSubController" type="Node" parent="Modules/SecondaryController" index="0" unique_id=2037259944 node_paths=PackedStringArray("guns")]
+script = ExtResource("6_h1073")
+params = SubResource("Resource_6vanc")
+guns = [NodePath("../../../TurretMount_GER_150mm_2b_rf/GER_150mm_2b_rf"), NodePath("../../../TurretMount_GER_150mm_2b_rf_001/GER_150mm_2b_rf_001"), NodePath("../../../TurretMount_GER_150mm_2b_rf_002/GER_150mm_2b_rf_002"), NodePath("../../../TurretMount_GER_150mm_2b_rf_003/GER_150mm_2b_rf_003"), NodePath("../../../TurretMount_GER_150mm_2b_rf_004/GER_150mm_2b_rf_004"), NodePath("../../../TurretMount_GER_150mm_2b_rf_005/GER_150mm_2b_rf_005"), NodePath("../../../TurretMount_GER_150mm_2b_rf_006/GER_150mm_2b_rf_006"), NodePath("../../../TurretMount_GER_150mm_2b_rf_007/GER_150mm_2b_rf_007")]
+metadata/_custom_type_script = "uid://dytt41ol6shn4"
+
+[node name="SecSubController2" type="Node" parent="Modules/SecondaryController" index="1" unique_id=1183814766 node_paths=PackedStringArray("guns")]
+script = ExtResource("6_h1073")
+params = SubResource("Resource_8261o")
+guns = [NodePath("../../../TurretMount_GER_105mm_2b/GER_105mm_2b"), NodePath("../../../TurretMount_GER_105mm_2b_001/GER_105mm_2b_001"), NodePath("../../../TurretMount_GER_105mm_2b_002/GER_105mm_2b_002"), NodePath("../../../TurretMount_GER_105mm_2b_003/GER_105mm_2b_003"), NodePath("../../../TurretMount_GER_105mm_2b_004/GER_105mm_2b_004"), NodePath("../../../TurretMount_GER_105mm_2b_005/GER_105mm_2b_005")]
+metadata/_custom_type_script = "uid://dytt41ol6shn4"
+
+[node name="AviationController" parent="Modules" index="4" unique_id=643396560 node_paths=PackedStringArray("launcher") instance=ExtResource("13_3ralp")]
+params = Array[ExtResource("14_8261o")]([SubResource("Resource_gjp7r"), SubResource("Resource_gjp7r"), SubResource("Resource_gjp7r"), SubResource("Resource_p52uv"), SubResource("Resource_p52uv"), SubResource("Resource_pl0w1"), SubResource("Resource_8tg1i")])
+launcher = NodePath("../../Launcher")
+
+[node name="MovementController" parent="Modules" index="6" unique_id=1088594109]
+params = SubResource("Resource_seuen")
+
+[node name="ConsumableManager" parent="Modules" index="7" unique_id=1189768979]
+equipped_consumables = Array[ExtResource("10_iib35")]([ExtResource("11_n0r6v"), ExtResource("12_seuen")])
+
+[node name="Upgrades" parent="Modules" index="8" unique_id=151881377]
+upgrades = Array[ExtResource("13_whceh")]([null, null, null, null, null])
+
+[node name="FireManager" parent="Modules" index="10" unique_id=384504544]
+fparams = ExtResource("14_seuen")
+rparams = SubResource("Resource_whceh")
+
+[node name="Fire" parent="Modules/FireManager" index="0" unique_id=1244247199]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 14.40974, -105.78078)
+
+[node name="Fire2" parent="Modules/FireManager" index="1" unique_id=85705832]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 16.6161, -42.144707)
+
+[node name="Fire3" parent="Modules/FireManager" index="2" unique_id=1592598222]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 16.481365, 26.222618)
+
+[node name="Fire4" parent="Modules/FireManager" index="3" unique_id=1410703645]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 14.7941475, 90.57309)
+
+[node name="FloodManager" parent="Modules" index="11" unique_id=485605645]
+dot_params = ExtResource("16_whceh")
+rparams = SubResource("Resource_jeuia")
+
+[node name="Flood" parent="Modules/FloodManager" index="0" unique_id=196010068]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -91.74851)
+
+[node name="Flood2" parent="Modules/FloodManager" index="1" unique_id=1916672481]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -50.62569)
+
+[node name="Flood3" parent="Modules/FloodManager" index="2" unique_id=362759222]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 86.02586)
+
+[node name="Flood4" parent="Modules/FloodManager" index="3" unique_id=437283516]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 112.18367)
+
+[node name="Hull_Bow" parent="armor" parent_id_path=PackedInt32Array(1014971008) index="0" unique_id=1820414446]
+layers = 0
+
+[node name="Hull_Casemate" parent="armor" parent_id_path=PackedInt32Array(1014971008) index="1" unique_id=1918991945]
+layers = 0
+
+[node name="Hull_Citadel" parent="armor" parent_id_path=PackedInt32Array(1014971008) index="2" unique_id=265050383]
+layers = 0
+
+[node name="Hull_Stern" parent="armor" parent_id_path=PackedInt32Array(1014971008) index="3" unique_id=542908617]
+layers = 0
+
+[node name="Superstructure" parent="armor" parent_id_path=PackedInt32Array(1014971008) index="4" unique_id=1643894787]
+layers = 0
+
+[node name="GER_105mm_2b" parent="TurretMount_GER_105mm_2b" parent_id_path=PackedInt32Array(1691450306) index="0" unique_id=279287944 instance=ExtResource("2_cit4j")]
+slew_min_angle = 3.751473648080847
+slew_max_angle = 2.483953980456272
+
+[node name="GER_105mm_2b_001" parent="TurretMount_GER_105mm_2b_001" parent_id_path=PackedInt32Array(721148832) index="0" unique_id=821082893 instance=ExtResource("2_cit4j")]
+slew_min_angle = 4.008273744593548
+slew_max_angle = 2.727914447802684
+fire_arcs = Array[ExtResource("12_y1u82")]([SubResource("Resource_iib35"), SubResource("Resource_n0r6v")])
+
+[node name="GER_105mm_2b_002" parent="TurretMount_GER_105mm_2b_002" parent_id_path=PackedInt32Array(86698150) index="0" unique_id=2128780331 instance=ExtResource("2_cit4j")]
+slew_min_angle = 3.588296737553973
+slew_max_angle = 2.6821094540266017
+
+[node name="GER_105mm_2b_003" parent="TurretMount_GER_105mm_2b_003" parent_id_path=PackedInt32Array(1332939052) index="0" unique_id=1627598470 instance=ExtResource("2_cit4j")]
+slew_min_angle = 0.9284089214822124
+slew_max_angle = 5.530825935202037
+
+[node name="GER_105mm_2b_004" parent="TurretMount_GER_105mm_2b_004" parent_id_path=PackedInt32Array(1920062799) index="0" unique_id=2047569048 instance=ExtResource("2_cit4j")]
+slew_min_angle = 0.9607023251275048
+slew_max_angle = 5.451296915063835
+
+[node name="GER_105mm_2b_005" parent="TurretMount_GER_105mm_2b_005" parent_id_path=PackedInt32Array(1607603190) index="0" unique_id=2033105432 instance=ExtResource("2_cit4j")]
+slew_min_angle = 1.0090744098965931
+slew_max_angle = 5.494131974763745
+
+[node name="GER_150mm_2b_rf" parent="TurretMount_GER_150mm_2b_rf" parent_id_path=PackedInt32Array(1079812973) index="0" unique_id=1561814709 instance=ExtResource("5_0gh44")]
+slew_min_angle = 3.729324520216855
+slew_max_angle = 5.824790158721051
+
+[node name="GER_150mm_2b_rf_001" parent="TurretMount_GER_150mm_2b_rf_001" parent_id_path=PackedInt32Array(1792891271) index="0" unique_id=126256735 instance=ExtResource("5_0gh44")]
+slew_min_angle = 3.484940086591694
+slew_max_angle = 5.830126098219509
+
+[node name="GER_150mm_2b_rf_002" parent="TurretMount_GER_150mm_2b_rf_002" parent_id_path=PackedInt32Array(767828752) index="0" unique_id=1321647282 instance=ExtResource("5_0gh44")]
+slew_min_angle = 3.6236075413858497
+slew_max_angle = 5.8318092229386584
+
+[node name="GER_150mm_2b_rf_003" parent="TurretMount_GER_150mm_2b_rf_003" parent_id_path=PackedInt32Array(1708708905) index="0" unique_id=264614292 instance=ExtResource("5_0gh44")]
+slew_min_angle = 3.637807532494592
+slew_max_angle = 5.724861264160711
+
+[node name="GER_150mm_2b_rf_004" parent="TurretMount_GER_150mm_2b_rf_004" parent_id_path=PackedInt32Array(530530403) index="0" unique_id=427883168 instance=ExtResource("5_0gh44")]
+slew_min_angle = 0.4583951484585356
+slew_max_angle = 2.5538607869627312
+
+[node name="GER_150mm_2b_rf_005" parent="TurretMount_GER_150mm_2b_rf_005" parent_id_path=PackedInt32Array(259956725) index="0" unique_id=99820733 instance=ExtResource("5_0gh44")]
+slew_min_angle = 0.45305920896007734
+slew_max_angle = 2.798245220587892
+
+[node name="GER_150mm_2b_rf_006" parent="TurretMount_GER_150mm_2b_rf_006" parent_id_path=PackedInt32Array(1721573011) index="0" unique_id=817696478 instance=ExtResource("5_0gh44")]
+slew_min_angle = 0.4513760842409278
+slew_max_angle = 2.659577765793737
+
+[node name="GER_150mm_2b_rf_007" parent="TurretMount_GER_150mm_2b_rf_007" parent_id_path=PackedInt32Array(160696742) index="0" unique_id=138495468 instance=ExtResource("5_0gh44")]
+slew_min_angle = 0.5583240430188754
+slew_max_angle = 2.6453777746849942
+
+[node name="Launcher" type="Node3D" parent="." index="24" unique_id=609896696]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 12.768231, -97.60608)
+
+[node name="TrailEmitter4" type="Node3D" parent="." index="25" unique_id=2080069259]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 12.484497, 31.634008, -17.27306)
+script = ExtResource("29_pl0w1")
+template = ExtResource("30_8tg1i")
+emit_rate = 0.2
+size_multiplier = 10.0
+speed_scale = 0.4
+auto_start = true
+
+[node name="HullPhysicsCollision" type="CollisionShape3D" parent="." index="26" unique_id=1171254687]
+shape = SubResource("ConvexPolygonShape3D_pl0w1")
+
+[editable path="Modules"]
+[editable path="Modules/FireManager"]
+[editable path="Modules/FloodManager"]

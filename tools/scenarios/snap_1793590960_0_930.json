@@ -105,7 +105,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "speed": 53.44,
    "team": "0",
    "throttle": 4,
@@ -160,7 +160,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": 38.06,
    "team": "0",
    "throttle": 4
@@ -211,7 +211,7 @@
     0.405,
     0.401
    ],
-   "ship": "res://assets/Ships/H42/H42.tscn",
+   "ship": "H42",
    "speed": -3.5,
    "team": "0",
    "throttle": -1
@@ -262,7 +262,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/H42/H42.tscn",
+   "ship": "H42",
    "speed": 34.62,
    "team": "0",
    "throttle": 4
@@ -307,7 +307,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 33.77,
    "team": "0",
    "throttle": 4,
@@ -361,7 +361,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": -21.99,
    "team": "0",
    "throttle": -1
@@ -401,7 +401,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 36.74,
    "team": "0",
    "throttle": 4
@@ -446,7 +446,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "speed": 38.65,
    "team": "1",
    "throttle": 3,
@@ -501,7 +501,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": 34.12,
    "team": "1",
    "throttle": 4
@@ -546,7 +546,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 47.53,
    "team": "1",
    "throttle": 4,
@@ -596,7 +596,7 @@
     0.276,
     0.248
    ],
-   "ship": "res://assets/Ships/H44/H44.2.tscn",
+   "ship": "H44",
    "speed": 34.76,
    "team": "1",
    "throttle": 4
@@ -646,7 +646,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 30.37,
    "team": "1",
    "throttle": 4,

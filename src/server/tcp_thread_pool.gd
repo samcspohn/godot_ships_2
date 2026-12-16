@@ -72,19 +72,31 @@ class ConnectionThread:
 
 	func _init(p: StreamPeerTCP):
 		peer = p
+		peer.set_no_delay(true)
 		thread = Thread.new()
 		thread.start(Callable(self, "_run"))
 		init = false
 
 	func _run():
-		while not stop_requested and peer and peer.get_status() == StreamPeerTCP.STATUS_CONNECTED:
+		while not stop_requested and peer:
 			semaphore.wait()
+			if stop_requested:
+				break
+			peer.poll()
+			if peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+				break
 			mutex.lock()
-			while queue.size() > 0:
-				var bytes = queue.pop_front()
-				peer.put_u32(bytes.size())
-				peer.put_data(bytes)
+			var batch := queue
+			queue = []
 			mutex.unlock()
+			if batch.is_empty():
+				continue
+			var buf := StreamPeerBuffer.new()
+			for bytes in batch:
+				buf.put_u32(bytes.size())
+				buf.put_data(bytes)
+			if peer.put_data(buf.data_array) != OK:
+				break
 		print("Connection closed")
 		mutex.lock()
 		queue.clear()
@@ -132,6 +144,10 @@ func _process(_delta: float) -> void:
 			conn_thread.id = client_ids
 			client_ids += 1
 			threads.append(conn_thread)
+		for i in range(threads.size() - 1, -1, -1):
+			if not threads[i].thread.is_alive():
+				threads[i].thread.wait_to_finish()
+				threads.remove_at(i)
 
 
 
@@ -275,6 +291,7 @@ func start_client():
 		client.poll()
 		OS.delay_msec(10)
 	if client.get_status() == StreamPeerTCP.STATUS_CONNECTED:
+		client.set_no_delay(true)
 		print("Connected to server")
 		client_running = true
 		receive_thread = Thread.new()
@@ -377,18 +394,24 @@ func _stop_client():
 func _receive_loop():
 	while client_running and client and client.get_status() == StreamPeerTCP.STATUS_CONNECTED:
 		client.poll()
+		var got_any := false
 		while client.get_available_bytes() >= 4:
 			var length = client.get_u32()
 			while client.get_available_bytes() < length and client_running:
-				OS.delay_msec(10)
-			if not client_running:
+				client.poll()
+				if client.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+					break
+				OS.delay_msec(1)
+			if not client_running or client.get_status() != StreamPeerTCP.STATUS_CONNECTED:
 				break
 			var data = client.get_data(length)
 			if data[0] == OK:
 				client_queue_mutex.lock()
 				client_queue.append(data[1])
 				client_queue_mutex.unlock()
-		OS.delay_msec(10)
+				got_any = true
+		if not got_any:
+			OS.delay_msec(1)
 	print("Disconnected from server")
 	client_running = false
 

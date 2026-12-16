@@ -429,7 +429,7 @@ func fire_next_ready() -> void:
 			g.fire(target_mod)
 			return
 
-@rpc("any_peer", "call_remote")
+@rpc("any_peer", "call_remote", "reliable")
 func set_fire_held(held: bool) -> void:
 				fire_held = held
 				if !fire_held:

@@ -176,7 +176,7 @@ func fire_next_ready() -> void:
 			launcher.fire()
 			return
 
-@rpc("any_peer", "call_remote")
+@rpc("any_peer", "call_remote", "reliable")
 func set_fire_held(held: bool) -> void:
 	fire_held = held
 

@@ -69,6 +69,14 @@ var _pending_target_selection: Variant = null
 
 var current_weapon_controller: WeaponController = null
 
+const INPUT_SEND_INTERVAL: float = 1.0 / 30.0
+var _input_send_accum: float = INPUT_SEND_INTERVAL
+var _last_sent_throttle: int = 0
+var _last_sent_rudder: float = 0.0
+var _last_sent_manual_sec: bool = false
+var _last_sent_fire_held: bool = false
+var _last_fire_held_controller: WeaponController = null
+
 # Debug-fire-log toggle (F11). Forwards to server-side Gun.debug_fire_log
 # filtered to this player's ship so we only see denials for the local ship.
 var _debug_fire_log_enabled: bool = false
@@ -524,21 +532,24 @@ func _process(dt: float) -> void:
 	# 		sequential_fire_timer -= adjusted_sequential_fire_delay
 	# 		current_weapon_controller.fire_next_ready.rpc_id(1)
 
-	# Send fire held state to server for continuous firing to avoid input lag issues with holding to fire. Server will handle firing logic based on this state.
-	current_weapon_controller.set_fire_held.rpc_id(1, is_holding)
+	var fire_held_changed := _last_sent_fire_held != is_holding or _last_fire_held_controller != current_weapon_controller
 	current_weapon_controller.fire_held = is_holding
-	# Also update the aviation drop-pattern preview's drag anchor locally (no
-	# rpc) so it reacts instantly instead of waiting on the round-trip to the
-	# server.
 	if current_weapon_controller is AviationController:
 		current_weapon_controller.update_local_drag_state(is_holding)
 
-	# Update UI layout if viewport size changes
 	if get_viewport().size != view_port_size:
 		view_port_size = get_viewport().size
 
-	# Handle player input and send to server
-	process_player_input()
+	process_player_input(dt, fire_held_changed)
+
+	if fire_held_changed:
+		if _Utils.is_multiplayer_active():
+			if _last_fire_held_controller != null and _last_fire_held_controller != current_weapon_controller and _last_sent_fire_held:
+				_last_fire_held_controller.set_fire_held.rpc_id(1, false)
+				_last_fire_held_controller.fire_held = false
+			current_weapon_controller.set_fire_held.rpc_id(1, is_holding)
+		_last_sent_fire_held = is_holding
+		_last_fire_held_controller = current_weapon_controller
 
 	# # Show floating damage for the ship
 	# if ship.stats.damage_events.size() > 0:
@@ -555,7 +566,7 @@ class InputData:
 	var aim_position: Vector3
 	var frustum_planes: Array[Plane]
 
-func process_player_input() -> void:
+func process_player_input(dt: float = 0.0, force_send: bool = false) -> void:
 	# Handle throttle input with continuous adjustment
 	var throttle_input_active = false
 
@@ -624,30 +635,20 @@ func process_player_input() -> void:
 			Gun.debug_fire_log_ship = ship.name if _debug_fire_log_enabled else ""
 	elif not Input.is_key_pressed(KEY_F11):
 		_f11_held = false
-	# Create movement input array
-	var input_data = InputData.new()
-	input_data.throttle_level = throttle_level
-	input_data.rudder_value = target_rudder_value
-	input_data.aim_position = cam.aim_position
-	input_data.frustum_planes = cam.get_frustum()
-
-	# Get aiming point from ray
-	#var aim_point: Vector3
-	#if ray.is_colliding():
-		#aim_point = ray.get_collision_point()
-	#else:
-		#aim_point = ray.global_position + Vector3(ray.global_basis.z.x, 0, ray.global_basis.z.z).normalized() * -50000
-
-	# Send separated inputs to server
-
-	# if NetworkManager.is_connected:
-	if _Utils.is_multiplayer_active():
-		send_input.rpc_id(1, input_data.throttle_level,
-								input_data.rudder_value,
-								input_data.aim_position,
-								input_data.frustum_planes,
-								current_weapon_controller == ship.secondary_controller)
-	set_aim(input_data.aim_position, current_weapon_controller == ship.secondary_controller)
+	var manual_sec := current_weapon_controller == ship.secondary_controller
+	var aim_pos := cam.aim_position
+	_input_send_accum += dt
+	var discrete_changed := force_send \
+		or throttle_level != _last_sent_throttle \
+		or target_rudder_value != _last_sent_rudder \
+		or manual_sec != _last_sent_manual_sec
+	if _Utils.is_multiplayer_active() and (discrete_changed or _input_send_accum >= INPUT_SEND_INTERVAL):
+		_input_send_accum = 0.0
+		_last_sent_throttle = throttle_level
+		_last_sent_rudder = target_rudder_value
+		_last_sent_manual_sec = manual_sec
+		send_input.rpc_id(1, throttle_level, target_rudder_value, aim_pos, cam.get_frustum(), manual_sec)
+	set_aim(aim_pos, manual_sec)
 	# send_aim_input.rpc_id(1, cam.aim_position)
 
 	#print(cam.aim_position)
@@ -673,7 +674,7 @@ func set_aim(aim_position: Vector3, manual_sec: bool):
 	if ship.aviation_controller:
 		ship.aviation_controller.set_aim_input(aim_position)
 
-@rpc("any_peer", "call_remote", "unreliable_ordered", 1)
+@rpc("any_peer", "call_remote", "unreliable_ordered", 4)
 func send_input(_throttle_level: int, rudder_value: float, aim_position: Vector3, frustum_planes: Array[Plane], manual_sec: bool) -> void:
 	if _Utils.authority():
 		# Forward movement input to ship movement controller

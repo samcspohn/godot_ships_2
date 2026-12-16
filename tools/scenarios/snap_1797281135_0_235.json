@@ -57,7 +57,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1_t11.tscn",
+   "ship": "SP1_t11",
    "speed": 44.95,
    "team": "0",
    "throttle": 4
@@ -98,7 +98,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "ship": "MLK-16-130",
    "speed": 35.83,
    "team": "0",
    "throttle": 4
@@ -139,7 +139,7 @@
     0.636,
     0.629
    ],
-   "ship": "res://assets/Ships/H42/H42.tscn",
+   "ship": "H42",
    "speed": 22.64,
    "team": "0",
    "throttle": 4
@@ -180,7 +180,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "ship": "MLK-16-130",
    "speed": 19.74,
    "team": "0",
    "throttle": -1
@@ -201,7 +201,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 47.85,
    "team": "0",
    "throttle": 4
@@ -235,7 +235,7 @@
     0.34,
     0.336
    ],
-   "ship": "res://assets/Ships/H42/H42.tscn",
+   "ship": "H42",
    "speed": 23.04,
    "team": "0",
    "throttle": 2
@@ -269,7 +269,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "ship": "MLK-16-130",
    "speed": 29.96,
    "team": "0",
    "throttle": 2
@@ -309,7 +309,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 37.39,
    "team": "0",
    "throttle": 4
@@ -350,7 +350,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/H44/H44.2.tscn",
+   "ship": "H44",
    "speed": 34.64,
    "team": "0",
    "throttle": 3
@@ -391,7 +391,7 @@
     0.604,
     0.583
    ],
-   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "ship": "MLK-16-130",
    "speed": 38.37,
    "team": "0",
    "throttle": 4
@@ -431,7 +431,7 @@
     0.266,
     0.266
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 43.16,
    "team": "0",
    "throttle": 3
@@ -472,7 +472,7 @@
     0.44,
     0.433
    ],
-   "ship": "res://assets/Ships/H42/H42.tscn",
+   "ship": "H42",
    "speed": 28.62,
    "team": "0",
    "throttle": 3
@@ -513,7 +513,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "ship": "MLK-16-130",
    "speed": 37.98,
    "team": "1",
    "throttle": 4
@@ -535,7 +535,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1_t11.tscn",
+   "ship": "SP1_t11",
    "speed": 36.26,
    "team": "1",
    "throttle": 4
@@ -576,7 +576,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/H42/H42.tscn",
+   "ship": "H42",
    "speed": 7.0,
    "team": "1",
    "throttle": -1
@@ -617,7 +617,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "ship": "MLK-16-130",
    "speed": 31.37,
    "team": "1",
    "throttle": 3
@@ -638,7 +638,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 42.42,
    "team": "1",
    "throttle": 4
@@ -679,7 +679,7 @@
     0.37,
     0.36
    ],
-   "ship": "res://assets/Ships/H42/H42.tscn",
+   "ship": "H42",
    "speed": 15.91,
    "team": "1",
    "throttle": 2
@@ -701,7 +701,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "ship": "MLK-16-130",
    "speed": 12.32,
    "team": "1",
    "throttle": 4
@@ -741,7 +741,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 32.94,
    "team": "1",
    "throttle": 4
@@ -775,7 +775,7 @@
     0.978,
     0.975
    ],
-   "ship": "res://assets/Ships/H44/H44.2.tscn",
+   "ship": "H44",
    "speed": 37.24,
    "team": "1",
    "throttle": 4
@@ -809,7 +809,7 @@
     0.708,
     0.604
    ],
-   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "ship": "MLK-16-130",
    "speed": 34.2,
    "team": "1",
    "throttle": 4
@@ -849,7 +849,7 @@
     0.696,
     0.696
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 47.1,
    "team": "1",
    "throttle": 4
@@ -890,7 +890,7 @@
     0.939,
     0.929
    ],
-   "ship": "res://assets/Ships/H42/H42.tscn",
+   "ship": "H42",
    "speed": 31.15,
    "team": "1",
    "throttle": 4

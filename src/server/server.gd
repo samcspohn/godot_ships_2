@@ -115,6 +115,9 @@ var _spectator_params_sent: Dictionary[String, PackedByteArray] = {}
 var _spectator_params_next_ms: int = 0
 var _sync_queue: Dictionary[String, Array] = {}
 var _sync_per_frame: int = 1
+var _sync_seq: int = 0
+var _last_ship_seq: Dictionary[String, int] = {}
+const SYNC_CHUNK_MAX_BYTES: int = 1200
 var bot_match: bool = CmdArgs.has("--botmatch")
 var scenario: BotScenario = null
 var _sunk_at: Dictionary[Ship, float] = {}
@@ -466,9 +469,9 @@ func spawn_player(id, player_name):
 
 	var team_data = team_info["team"][player_name]
 
-	var ship = team_data["ship"]
+	var ship = ShipDirectory.normalize_config_key(String(team_data["ship"]))
 	var is_bot = team_data.get("is_bot", false)
-	var player: Ship = load(ship).instantiate()
+	var player: Ship = ShipDirectory.instantiate_ship(ship)
 	player.peer_id = id
 	#print(player_name)
 	player.name = player_name
@@ -665,7 +668,7 @@ func spawn_players_client(id, _player_name, _pos, rot_y, team_id, ship, is_bot):
 	if players.has(_player_name):
 		return
 
-	var player: Ship = load(ship).instantiate()
+	var player: Ship = ShipDirectory.instantiate_ship(String(ship))
 	player.name = _player_name
 	player.visible = false
 	player.peer_id = int(id)
@@ -748,10 +751,10 @@ func _load_ship_config_from_file(config_path: String) -> Dictionary:
 	var ship_config := {}
 	if config.has_section("ships"):
 		for ship_key in config.get_section_keys("ships"):
-			ship_config[ship_key] = config.get_value("ships", ship_key, {})
+			ship_config[ShipDirectory.normalize_config_key(ship_key)] = config.get_value("ships", ship_key, {})
 
 	return {
-		"selected_ship": config.get_value("game", "selected_ship", ""),
+		"selected_ship": ShipDirectory.normalize_config_key(String(config.get_value("game", "selected_ship", ""))),
 		"ship_config": ship_config,
 	}
 
@@ -785,7 +788,7 @@ func _load_and_apply_player_config(ship: Ship, player_name: String, ship_path: S
 	if settings.is_empty():
 		return
 
-	var config_ship_path: String = ship_path if not ship_path.is_empty() else settings["selected_ship"]
+	var config_ship_path: String = ShipDirectory.normalize_config_key(ship_path if not ship_path.is_empty() else settings["selected_ship"])
 	var ship_config: Dictionary = settings["ship_config"]
 
 	if not ship_config.has(config_ship_path):
@@ -1277,9 +1280,9 @@ func get_nearest_enemy_cluster(position: Vector3, team_id: int) -> Dictionary:
 
 
 
-func defer_sync_ship(friendly: int, player_name: String, ship_data: Variant):
+func defer_sync_ship(friendly: int, player_name: String, ship_data: Variant, age: float = 0.0):
 	if Ship.native_sync:
-		ShipSync.defer_sync_ship(players, friendly, player_name, ship_data)
+		ShipSync.defer_sync_ship(players, friendly, player_name, ship_data, age)
 		return
 	if not players.has(player_name):
 		return
@@ -1290,19 +1293,18 @@ func defer_sync_ship(friendly: int, player_name: String, ship_data: Variant):
 		ship._hide()
 		return
 	elif friendly == 2:
-		# partial update
 		var transform_data = ship_data
-		ship.parse_ship_transform(transform_data)
+		ship.parse_ship_transform(transform_data, age)
 	elif friendly == 3:
-		# aviation-only update (unspotted carrier, hull stays hidden)
 		ship.parse_ship_aviation(ship_data)
 	else:
-		ship.sync2(ship_data, friendly == 1)
+		ship.sync2(ship_data, friendly == 1, age)
 
 @rpc("any_peer", "unreliable_ordered", "call_remote", 1)
-func sync_game_state(bytes: PackedByteArray):
+func sync_game_state(bytes: PackedByteArray, seq: int = 0):
 	if not is_inside_tree():
 		return
+	var recv_sec := Time.get_ticks_usec() * 1e-6
 	var reader = StreamPeerBuffer.new()
 	reader.data_array = bytes
 	while reader.get_available_bytes() > 0:
@@ -1311,37 +1313,51 @@ func sync_game_state(bytes: PackedByteArray):
 		var ship_data = reader.get_var()
 		# Aviation records share a packet with the hull's hide record; both must survive.
 		var key := player_name + "#a" if friendly == 3 else player_name
-		_sync_queue[key] = [friendly, player_name, ship_data]
+		if seq < _last_ship_seq.get(key, -1):
+			continue
+		_last_ship_seq[key] = seq
+		_sync_queue[key] = [friendly, player_name, ship_data, recv_sec]
 	var frames_per_tick := Engine.get_frames_per_second() / float(Engine.physics_ticks_per_second)
 	_sync_per_frame = maxi(1, ceili(_sync_queue.size() / maxf(frames_per_tick * 0.75, 1.0)))
 
 func _process(_delta: float) -> void:
 	if _sync_queue.is_empty():
 		return
+	var now_sec := Time.get_ticks_usec() * 1e-6
 	var done: Array[String] = []
 	for key: String in _sync_queue:
 		if done.size() >= _sync_per_frame:
 			break
 		var r: Array = _sync_queue[key]
-		defer_sync_ship(r[0], r[1], r[2])
+		defer_sync_ship(r[0], r[1], r[2], now_sec - r[3])
 		done.append(key)
 	for key in done:
 		_sync_queue.erase(key)
 
-@rpc("any_peer", "reliable", "call_remote", 1)
-func sync_game_state_reliable(bytes: PackedByteArray):
-	sync_game_state(bytes)
+@rpc("any_peer", "reliable", "call_remote", 3)
+func sync_game_state_reliable(bytes: PackedByteArray, seq: int = 0):
+	sync_game_state(bytes, seq)
+
+func _send_state_chunks(peer_id: int, records: Array[PackedByteArray], seq: int) -> void:
+	var chunk := PackedByteArray()
+	for rec in records:
+		if not chunk.is_empty() and chunk.size() + rec.size() > SYNC_CHUNK_MAX_BYTES:
+			sync_game_state.rpc_id(peer_id, chunk, seq)
+			chunk = PackedByteArray()
+		chunk.append_array(rec)
+	if not chunk.is_empty():
+		sync_game_state.rpc_id(peer_id, chunk, seq)
 
 func is_aabb_in_frustum(aabb: AABB, planes: Array[Plane]) -> bool:
 	if planes.is_empty():
-		return true  # No frustum data yet, include the ship
+		return true
 	for plane in planes:
-		var positive_vertex = Vector3(
-			aabb.end.x if plane.normal.x >= 0 else aabb.position.x,
-			aabb.end.y if plane.normal.y >= 0 else aabb.position.y,
-			aabb.end.z if plane.normal.z >= 0 else aabb.position.z
+		var neg := Vector3(
+			aabb.position.x if plane.normal.x >= 0.0 else aabb.end.x,
+			aabb.position.y if plane.normal.y >= 0.0 else aabb.end.y,
+			aabb.position.z if plane.normal.z >= 0.0 else aabb.end.z
 		)
-		if plane.is_point_over(positive_vertex):
+		if plane.is_point_over(neg):
 			return false
 	return true
 
@@ -1350,6 +1366,13 @@ func is_point_in_frustum(point: Vector3, planes: Array[Plane]) -> bool:
 		if plane.is_point_over(point):
 			return false
 	return true
+
+func _is_ship_in_frustum(ship: Ship, planes: Array[Plane]) -> bool:
+	if planes.is_empty():
+		return true
+	var depth := maxf(0.0, -planes[0].distance_to(ship.global_position))
+	var pad := maxf(50.0, depth * 0.05)
+	return is_aabb_in_frustum(ship.get_aabb().grow(pad), planes)
 
 var consumable_toggled: Dictionary[Ship, bool] = {}
 var visible_toggled: Dictionary[Ship, bool] = {}
@@ -1922,8 +1945,10 @@ func _sync_clients() -> void:
 	var team_0_bytes_list: Array = []
 	var team_1_bytes_list: Array = []
 	var partial_bytes_list: Array = []
-	var spectator_bytes := PackedByteArray()
+	var spectator_records: Array[PackedByteArray] = []
+	var spectator_reliable := PackedByteArray()
 	var writer = StreamPeerBuffer.new()
+	_sync_seq += 1
 
 	for p_name: String in players:
 		var p: Ship = players[p_name][0]
@@ -1953,7 +1978,10 @@ func _sync_clients() -> void:
 			writer.put_u8(1)
 			writer.put_var(p_name)
 			writer.put_var(d0)
-			spectator_bytes += writer.data_array
+			if sunk_toggled.has(p):
+				spectator_reliable.append_array(writer.data_array)
+			else:
+				spectator_records.append(writer.data_array)
 			writer.clear()
 
 		if team_id == 0:
@@ -2010,40 +2038,38 @@ func _sync_clients() -> void:
 
 	_send_spectator_params()
 	for spectator_id in spectators:
-		if sunk_toggled.is_empty():
-			sync_game_state.rpc_id(spectator_id, spectator_bytes)
-		else:
-			sync_game_state_reliable.rpc_id(spectator_id, spectator_bytes)
+		if not spectator_reliable.is_empty():
+			sync_game_state_reliable.rpc_id(spectator_id, spectator_reliable, _sync_seq)
+		if not spectator_records.is_empty():
+			_send_state_chunks(spectator_id, spectator_records, _sync_seq)
 
 	for p_name in players:
 		var p: Ship = players[p_name][0]
 		var _p_id = players[p_name][2]
 		var team_list = team_0_bytes_list if p.team.team_id == 0 else team_1_bytes_list
 		if not p.team.is_bot:
-			var writer1 = StreamPeerBuffer.new()
+			var unreliable_records: Array[PackedByteArray] = []
+			var reliable_bytes := PackedByteArray()
 			var i = 0
 			for b in team_list:
 				var b0: Ship = b[0]
 				if p == b0:
 					pass
-				elif visible_toggled.has(b0) or consumable_toggled.has(b0) or sunk_toggled.has(b0) or is_point_in_frustum(b0.global_position, p.frustum_planes):
-					writer1.data_array += b[1]
+				elif visible_toggled.has(b0) or consumable_toggled.has(b0) or sunk_toggled.has(b0):
+					reliable_bytes.append_array(b[1])
+				elif _is_ship_in_frustum(b0, p.frustum_planes):
+					unreliable_records.append(b[1])
 				elif b0.team.team_id == p.team.team_id or b0.visible_to_enemy:
 					# Index 1 carries squadron routes, index 2 does not.
-					writer1.data_array += partial_bytes_list[i][1 if b0.team.team_id == p.team.team_id else 2]
+					unreliable_records.append(partial_bytes_list[i][1 if b0.team.team_id == p.team.team_id else 2])
 				elif b0.aviation_controller != null:
 					# unspotted carrier: always send its (hide + aviation) record
-					writer1.data_array += b[1]
+					unreliable_records.append(b[1])
 				i += 1
-			var team_0_bytes = writer1.data_array
-			if not team_0_bytes.is_empty():
-				if visible_toggled.size() > 0 or consumable_toggled.size() > 0 or sunk_toggled.size() > 0:
-					sync_game_state_reliable.rpc_id(_p_id, team_0_bytes)
-				else:
-					sync_game_state.rpc_id(_p_id, team_0_bytes)
-
-			consumable_toggled.clear()
-			sunk_toggled.clear()
+			if not reliable_bytes.is_empty():
+				sync_game_state_reliable.rpc_id(_p_id, reliable_bytes, _sync_seq)
+			if not unreliable_records.is_empty():
+				_send_state_chunks(_p_id, unreliable_records, _sync_seq)
 	consumable_toggled.clear()
 	sunk_toggled.clear()
 

@@ -121,56 +121,22 @@ func _create_armor_filter_panel():
 	add_child(armor_filter_panel)
 
 
-# todo: get name from ship scene instead of hardcoding
 func _load_ship_buttons():
-	# Only allow selection of Bismarck3 and H44
-	var available_ships = [
-		{"name": "Bismarck3", "path": "res://assets/Ships/Bismarck/Bismarck3.tscn"},
-		{"name": "Graf Zeppelin", "path": "res://assets/Ships/GrafZeppelin/GrafZeppelin.tscn"},
-		{"name": "Kaiser Wilhelm", "path": "res://assets/Ships/H42/H42.tscn"},
-		{"name": "SP1", "path": "res://assets/Ships/SP1/SP1.tscn"},
-		{"name": "Wotan", "path": "res://assets/Ships/H44/H44.2.tscn"},
-		{"name": "Jötunn", "path": "res://assets/Ships/SP1_t11.tscn"},
-		# {"name": "Götterdämmarung", "path": "res://assets/Ships/H45/H45.tscn"},
-		{"name": "Yamato", "path": "res://assets/Ships/Yamato/Yamato.tscn"},
-		{"name": "Shimakaze", "path": "res://assets/Ships/Shimakaze/Shimakaze.tscn"},
-		{"name": "Des Moines", "path": "res://assets/Ships/DesMoines/DesMoines.tscn"},
-		{"name": "Montana", "path": "res://assets/Ships/Montana/Montana.tscn"},
-		{"name": "Vermont", "path": "res://assets/Ships/Vermont/Montana_t11.tscn"},
-		{"name": "MLK-16-130", "path": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn"},
-		{"name": "MLK-24-130", "path": "res://assets/Ships/Bigensk.tscn"},
-	]
-
-	for ship_data in available_ships:
+	for entry in ShipDirectory.get_port_ships():
 		var button = Button.new()
-		button.text = ship_data.name
-		button.pressed.connect(_on_ship_button_pressed.bind(ship_data.path))
+		button.text = entry.display_name
+		button.pressed.connect(_on_ship_button_pressed.bind(entry.id))
 		ship_button_container.add_child(button)
 
-func _scan_directory(path: String):
-	var dir = DirAccess.open(path)
-	if dir:
-		dir.list_dir_begin()
-		var file_name = dir.get_next()
-		while file_name != "":
-			if dir.current_is_dir() and file_name != "." and file_name != "..":
-				var ship_path = path + file_name + "/" + "ship.tscn"
-				ship_scenes.append(ship_path)
-				var button = Button.new()
-				button.text = file_name.get_basename()
-				button.pressed.connect(_on_ship_button_pressed.bind(ship_path))
-				ship_button_container.add_child(button)
-			file_name = dir.get_next()
-		dir.list_dir_end()
-
-func _on_ship_button_pressed(ship_path):
+func _on_ship_button_pressed(ship_id_or_path):
+	var ship_id: String = ShipDirectory.normalize_config_key(String(ship_id_or_path))
 	if selected_ship != null:
 		selected_ship.queue_free()
-	var ship_asset = load(ship_path)
+	var ship_asset = ShipDirectory.load_scene(ship_id)
 	if ship_asset == null:
 		return
 	selected_ship = ship_asset.instantiate()
-	GameSettings.selected_ship = ship_path
+	GameSettings.selected_ship = ship_id
 	if dock_node:
 		dock_node.add_child(selected_ship)
 		selected_ship.position = Vector3(0,0,0)

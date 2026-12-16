@@ -85,8 +85,9 @@ func _initialize() -> void:
 			continue
 		var rot: float = float(st.rot_y)
 		var fwd := Vector3(-sin(rot), 0.0, -cos(rot))
+		var ship_id: String = _ship_id(m.scene_path)
 		var e := {
-			"team": str(m.team_id), "player_id": "p%02d" % sid, "ship": m.scene_path, "is_bot": true, "aptitude": 1,
+			"team": str(m.team_id), "player_id": "p%02d" % sid, "ship": ship_id, "is_bot": true, "aptitude": 1,
 			"pos": [snappedf(st.pos.x, 0.1), snappedf(st.pos.z, 0.1)],
 			"heading_deg": snappedf(rad_to_deg(wrapf(rot - PI, -PI, PI)), 0.1),
 			"speed": snappedf((st.velocity as Vector3).dot(fwd), 0.01),
@@ -176,9 +177,15 @@ static func _clock(s: String) -> float:
 static func _mmss(t: float) -> String:
 	return "%d:%02d" % [int(t) / 60, int(t) % 60]
 
+static func _ship_id(scene: String) -> String:
+	var base := scene.get_file().get_basename()
+	return "H44" if base == "H44.2" else base
+
 ## The scene root's ship_class, read from the file: instancing a hull is far heavier. Omitted is Ship's default, CA.
 static func _ship_class(scene: String) -> int:
-	var txt := FileAccess.get_file_as_string(scene)
+	var ship_reg = load("res://src/autoload/ship_directory.gd")
+	var resolved: String = ship_reg.resolve_unregistered_path(scene)
+	var txt := FileAccess.get_file_as_string(resolved if not resolved.is_empty() else scene)
 	var rx := RegEx.create_from_string("(?m)^ship_class = (\\d+)")
 	var m := rx.search(txt)
 	return int(m.get_string(1)) if m != null else 1

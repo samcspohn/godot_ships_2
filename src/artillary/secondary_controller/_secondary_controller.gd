@@ -244,7 +244,7 @@ func fire_next_ready():
 			_fire_manual(g)
 			return
 
-@rpc("any_peer", "call_remote")
+@rpc("any_peer", "call_remote", "reliable")
 func set_fire_held(held: bool) -> void:
 	fire_held = held
 

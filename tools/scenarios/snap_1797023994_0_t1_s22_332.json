@@ -56,7 +56,7 @@
     0.3,
     0.295
    ],
-   "ship": "res://assets/Ships/Yamato/Yamato.tscn",
+   "ship": "Yamato",
    "speed": 5.75,
    "team": "0",
    "throttle": 4
@@ -90,7 +90,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Montana/Montana.tscn",
+   "ship": "Montana",
    "speed": 27.87,
    "team": "0",
    "throttle": 4
@@ -131,7 +131,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/H42/H42.tscn",
+   "ship": "H42",
    "speed": 24.1,
    "team": "0",
    "throttle": 0
@@ -164,7 +164,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Yamato/Yamato.tscn",
+   "ship": "Yamato",
    "speed": 28.05,
    "team": "0",
    "throttle": 4
@@ -197,7 +197,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": 34.16,
    "team": "0",
    "throttle": 4
@@ -237,7 +237,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": 7.09,
    "team": "0",
    "throttle": -1
@@ -277,7 +277,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": 16.34,
    "team": "0",
    "throttle": 1
@@ -318,7 +318,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "ship": "MLK-16-130",
    "speed": 17.29,
    "team": "0",
    "throttle": 4
@@ -351,7 +351,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "speed": 39.53,
    "team": "0",
    "throttle": 4,
@@ -377,7 +377,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "speed": 45.5,
    "team": "0",
    "throttle": 1,
@@ -415,7 +415,7 @@
     0.795,
     0.78
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 46.43,
    "team": "0",
    "throttle": 4
@@ -455,7 +455,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 37.05,
    "team": "0",
    "throttle": 4
@@ -495,7 +495,7 @@
     0.205,
     0.2
    ],
-   "ship": "res://assets/Ships/Yamato/Yamato.tscn",
+   "ship": "Yamato",
    "speed": 29.34,
    "team": "1",
    "throttle": 0
@@ -529,7 +529,7 @@
     0.743,
     0.732
    ],
-   "ship": "res://assets/Ships/Montana/Montana.tscn",
+   "ship": "Montana",
    "speed": 26.7,
    "team": "1",
    "throttle": 3
@@ -570,7 +570,7 @@
     0.467,
     0.459
    ],
-   "ship": "res://assets/Ships/H42/H42.tscn",
+   "ship": "H42",
    "speed": 33.71,
    "team": "1",
    "throttle": 4
@@ -603,7 +603,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Yamato/Yamato.tscn",
+   "ship": "Yamato",
    "speed": 21.1,
    "team": "1",
    "throttle": 4
@@ -648,7 +648,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": 46.22,
    "team": "1",
    "throttle": 4
@@ -693,7 +693,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": 44.89,
    "team": "1",
    "throttle": 4
@@ -738,7 +738,7 @@
     0.602,
     0.584
    ],
-   "ship": "res://assets/Ships/DesMoines/DesMoines.tscn",
+   "ship": "DesMoines",
    "speed": 9.95,
    "team": "1",
    "throttle": -1
@@ -772,7 +772,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/MLK-16-130/MLK-16-130.tscn",
+   "ship": "MLK-16-130",
    "speed": 28.24,
    "team": "1",
    "throttle": 3
@@ -793,7 +793,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "speed": 41.39,
    "team": "1",
    "throttle": 4
@@ -826,7 +826,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/Shimakaze/Shimakaze.tscn",
+   "ship": "Shimakaze",
    "speed": 29.1,
    "team": "1",
    "throttle": -1
@@ -866,7 +866,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 37.76,
    "team": "1",
    "throttle": 4,
@@ -903,7 +903,7 @@
     1.0,
     1.0
    ],
-   "ship": "res://assets/Ships/SP1/SP1.tscn",
+   "ship": "SP1",
    "speed": 47.41,
    "team": "1",
    "throttle": 4
