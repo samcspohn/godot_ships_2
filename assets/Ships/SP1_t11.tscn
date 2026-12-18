@@ -76,7 +76,7 @@ damage = 1700.0
 size = 1.8
 caliber = 150.0
 mass = 42.0
-fire_buildup = 10.0
+fire_chance = 0.1
 fuze_delay = 0.001
 type = 0
 auto_bounce = 1.571
@@ -124,7 +124,7 @@ damage = 950.0
 size = 1.2
 caliber = 88.0
 mass = 9.0
-fire_buildup = 5.0
+fire_chance = 0.05
 fuze_delay = 0.001
 type = 0
 overmatch = 22
@@ -145,7 +145,7 @@ metadata/_custom_type_script = "uid://f5a1lbtgbbk7"
 script = ExtResource("14_6cmyv")
 speed_knts = 45.0
 damage = 12000.0
-flood_buildup = 140.0
+flood_chance = 1.4
 metadata/_custom_type_script = "uid://ckumdqdogqvlk"
 
 [sub_resource type="Resource" id="Resource_srb22"]
@@ -187,12 +187,12 @@ metadata/_custom_type_script = "uid://drnfyeps8j1r0"
 
 [sub_resource type="Resource" id="Resource_yrcy8"]
 script = ExtResource("26_3kvjx")
-max_buildup = 200.0
+resistance = 0.56
 metadata/_custom_type_script = "uid://kgwonrqfsvxk"
 
 [sub_resource type="Resource" id="Resource_gd6tn"]
 script = ExtResource("26_3kvjx")
-max_buildup = 200.0
+resistance = 0.56
 metadata/_custom_type_script = "uid://kgwonrqfsvxk"
 
 [sub_resource type="Resource" id="Resource_d4djb"]
@@ -309,72 +309,72 @@ transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 25.440266)
 [node name="Flood4" parent="Modules/FloodManager" index="3" unique_id=437283516]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 59.767902)
 
-[node name="Barbette" parent="armor" parent_id_path=PackedInt32Array(1031203659) index="0" unique_id=2109266923]
+[node name="Barbette" parent="armor" parent_id_path=PackedInt32Array(1710924281) index="0" unique_id=1463506619]
 layers = 0
 
-[node name="Barbette_001" parent="armor" parent_id_path=PackedInt32Array(1031203659) index="1" unique_id=1731170534]
+[node name="Barbette_001" parent="armor" parent_id_path=PackedInt32Array(1710924281) index="1" unique_id=1285509791]
 layers = 0
 
-[node name="Barbette_002" parent="armor" parent_id_path=PackedInt32Array(1031203659) index="2" unique_id=866916172]
+[node name="Barbette_002" parent="armor" parent_id_path=PackedInt32Array(1710924281) index="2" unique_id=1445742744]
 layers = 0
 
-[node name="Barbette_003" parent="armor" parent_id_path=PackedInt32Array(1031203659) index="3" unique_id=1313121835]
+[node name="Barbette_003" parent="armor" parent_id_path=PackedInt32Array(1710924281) index="3" unique_id=2031239953]
 layers = 0
 
-[node name="Barbette_004" parent="armor" parent_id_path=PackedInt32Array(1031203659) index="4" unique_id=973305374]
+[node name="Barbette_004" parent="armor" parent_id_path=PackedInt32Array(1710924281) index="4" unique_id=383614970]
 layers = 0
 
-[node name="Barbette_005" parent="armor" parent_id_path=PackedInt32Array(1031203659) index="5" unique_id=1351408217]
+[node name="Barbette_005" parent="armor" parent_id_path=PackedInt32Array(1710924281) index="5" unique_id=971518828]
 layers = 0
 
-[node name="Barbette_006" parent="armor" parent_id_path=PackedInt32Array(1031203659) index="6" unique_id=848581312]
+[node name="Barbette_006" parent="armor" parent_id_path=PackedInt32Array(1710924281) index="6" unique_id=868761216]
 layers = 0
 
-[node name="Barbette_007" parent="armor" parent_id_path=PackedInt32Array(1031203659) index="7" unique_id=1808544361]
+[node name="Barbette_007" parent="armor" parent_id_path=PackedInt32Array(1710924281) index="7" unique_id=1755984765]
 layers = 0
 
-[node name="Hull_Bow" parent="armor" parent_id_path=PackedInt32Array(1031203659) index="8" unique_id=996271914]
+[node name="Hull_Bow" parent="armor" parent_id_path=PackedInt32Array(1710924281) index="8" unique_id=1104241017]
 layers = 0
 
-[node name="Hull_Casemate" parent="armor" parent_id_path=PackedInt32Array(1031203659) index="9" unique_id=770350984]
+[node name="Hull_Casemate" parent="armor" parent_id_path=PackedInt32Array(1710924281) index="9" unique_id=2086515876]
 layers = 0
 
-[node name="Hull_Stern" parent="armor" parent_id_path=PackedInt32Array(1031203659) index="10" unique_id=1337317708]
+[node name="Hull_Stern" parent="armor" parent_id_path=PackedInt32Array(1710924281) index="10" unique_id=108094295]
 layers = 0
 
-[node name="Superstructure" parent="armor" parent_id_path=PackedInt32Array(1031203659) index="11" unique_id=2135294865]
+[node name="Superstructure" parent="armor" parent_id_path=PackedInt32Array(1710924281) index="11" unique_id=1689519655]
 layers = 0
 
-[node name="GER_105mm_2b" parent="TurretMount_GER_105mm_2b" parent_id_path=PackedInt32Array(380834674) index="0" unique_id=279287944 instance=ExtResource("28_jr5pw")]
+[node name="GER_105mm_2b" parent="TurretMount_GER_105mm_2b" parent_id_path=PackedInt32Array(1306223587) index="0" unique_id=279287944 instance=ExtResource("28_jr5pw")]
 slew_min_angle = 3.140178419816504
 slew_max_angle = 6.145131109428127
 
-[node name="GER_105mm_2b_001" parent="TurretMount_GER_105mm_2b_001" parent_id_path=PackedInt32Array(965954709) index="0" unique_id=1927461786 instance=ExtResource("28_jr5pw")]
+[node name="GER_105mm_2b_001" parent="TurretMount_GER_105mm_2b_001" parent_id_path=PackedInt32Array(282205375) index="0" unique_id=1927461786 instance=ExtResource("28_jr5pw")]
 slew_min_angle = 3.261955477305749
 slew_max_angle = 0.0
 fire_arcs = Array[ExtResource("29_bqmxc")]([SubResource("Resource_d4djb")])
 
-[node name="GER_105mm_2b_002" parent="TurretMount_GER_105mm_2b_002" parent_id_path=PackedInt32Array(852959383) index="0" unique_id=2140669623 instance=ExtResource("28_jr5pw")]
+[node name="GER_105mm_2b_002" parent="TurretMount_GER_105mm_2b_002" parent_id_path=PackedInt32Array(1017838137) index="0" unique_id=2140669623 instance=ExtResource("28_jr5pw")]
 slew_min_angle = 0.1380541977514591
 slew_max_angle = 3.1430068873630823
 
-[node name="GER_105mm_2b_003" parent="TurretMount_GER_105mm_2b_003" parent_id_path=PackedInt32Array(1363630947) index="0" unique_id=436343693 instance=ExtResource("28_jr5pw")]
+[node name="GER_105mm_2b_003" parent="TurretMount_GER_105mm_2b_003" parent_id_path=PackedInt32Array(781730687) index="0" unique_id=436343693 instance=ExtResource("28_jr5pw")]
 slew_max_angle = 3.021229829873837
 fire_arcs = Array[ExtResource("29_bqmxc")]([SubResource("Resource_3ohdh")])
 
-[node name="GER_150mm_2b_gerat60" parent="TurretMount_GER_150mm_2b_gerat60" parent_id_path=PackedInt32Array(448874028) index="0" unique_id=2145169824 instance=ExtResource("30_4sp8f")]
+[node name="GER_150mm_2b_gerat60" parent="TurretMount_GER_150mm_2b_gerat60" parent_id_path=PackedInt32Array(354599836) index="0" unique_id=2145169824 instance=ExtResource("30_4sp8f")]
 slew_min_angle = 3.6477381366681487
 slew_max_angle = 2.6354471705114375
 
-[node name="GER_150mm_2b_gerat60_001" parent="TurretMount_GER_150mm_2b_gerat60_001" parent_id_path=PackedInt32Array(279234306) index="0" unique_id=1010531805 instance=ExtResource("30_4sp8f")]
+[node name="GER_150mm_2b_gerat60_001" parent="TurretMount_GER_150mm_2b_gerat60_001" parent_id_path=PackedInt32Array(322854497) index="0" unique_id=1010531805 instance=ExtResource("30_4sp8f")]
 slew_min_angle = 0.4799675828200112
 slew_max_angle = 5.794493116621174
 
-[node name="GER_150mm_2b_gerat60_002" parent="TurretMount_GER_150mm_2b_gerat60_002" parent_id_path=PackedInt32Array(741575440) index="0" unique_id=2121818414 instance=ExtResource("30_4sp8f")]
+[node name="GER_150mm_2b_gerat60_002" parent="TurretMount_GER_150mm_2b_gerat60_002" parent_id_path=PackedInt32Array(656410620) index="0" unique_id=2121818414 instance=ExtResource("30_4sp8f")]
 slew_min_angle = 0.4886921905584123
 slew_max_angle = 5.794493116621174
 
-[node name="GER_150mm_2b_gerat60_003" parent="TurretMount_GER_150mm_2b_gerat60_003" parent_id_path=PackedInt32Array(12866608) index="0" unique_id=1437391415 instance=ExtResource("30_4sp8f")]
+[node name="GER_150mm_2b_gerat60_003" parent="TurretMount_GER_150mm_2b_gerat60_003" parent_id_path=PackedInt32Array(1392058781) index="0" unique_id=1437391415 instance=ExtResource("30_4sp8f")]
 slew_min_angle = 3.6477381366681487
 slew_max_angle = 2.6354471705114375
 
@@ -399,10 +399,10 @@ size_multiplier = 5.0
 speed_scale = 0.55
 auto_start = true
 
-[node name="IJN_610mm_5t" parent="TurretMount_IJN_610mm_5t" parent_id_path=PackedInt32Array(35225945) index="0" unique_id=1788921056 instance=ExtResource("31_nw8ij")]
+[node name="IJN_610mm_5t" parent="TurretMount_IJN_610mm_5t" parent_id_path=PackedInt32Array(388468585) index="0" unique_id=1788921056 instance=ExtResource("31_nw8ij")]
 fire_arcs = Array[ExtResource("29_bqmxc")]([SubResource("Resource_s68on"), SubResource("Resource_7xc8e")])
 
-[node name="IJN_610mm_5t_001" parent="TurretMount_IJN_610mm_5t_001" parent_id_path=PackedInt32Array(306042993) index="0" unique_id=918749107 instance=ExtResource("31_nw8ij")]
+[node name="IJN_610mm_5t_001" parent="TurretMount_IJN_610mm_5t_001" parent_id_path=PackedInt32Array(1569019504) index="0" unique_id=918749107 instance=ExtResource("31_nw8ij")]
 fire_arcs = Array[ExtResource("29_bqmxc")]([SubResource("Resource_tkj8g"), SubResource("Resource_dnqsa")])
 
 [editable path="Modules"]

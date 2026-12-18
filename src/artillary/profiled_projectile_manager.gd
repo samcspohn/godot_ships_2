@@ -184,6 +184,10 @@ func get_current_time() -> float:
 	return _impl.get_current_time()
 
 
+func get_client_time() -> float:
+	return _impl.get_client_time()
+
+
 func get_shell_time_multiplier() -> float:
 	return _impl.get_shell_time_multiplier()
 

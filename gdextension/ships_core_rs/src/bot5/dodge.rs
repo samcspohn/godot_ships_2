@@ -32,19 +32,20 @@ pub fn power(level: i32) -> f32 {
     [-0.5, 0.0, 0.25, 0.5, 0.75, 1.0][(level.clamp(-1, 4) + 1) as usize]
 }
 
-/// Full rudder to `side` until `turn_until`, then steered back to the lie; `level` throughout, until `until`.
+/// Full rudder to `side` until `turn_until`, then committed to `heading`; `level` throughout, until `until`.
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {
     pub side: f32,
     pub turn_until: f64,
     pub level: i32,
+    pub heading: f32,
     pub until: f64,
     pub kind: &'static str,
 }
 
 impl Plan {
-    pub fn rudder(&self, h: &Hull, p: &ShipParams, lie_h: f32, now: f64) -> f32 {
-        if now < self.turn_until { self.side } else { rudder_to_heading(h, p, lie_h, self.level < 0) }
+    pub fn rudder(&self, h: &Hull, p: &ShipParams, now: f64) -> f32 {
+        if now < self.turn_until { self.side } else { rudder_to_heading(h, p, self.heading, self.level < 0) }
     }
 }
 
@@ -109,8 +110,8 @@ struct Cand {
     level: i32,
 }
 
-/// Best (side, hold, level) against `shells`, None when the lie does as well; plus (lie cost, pick cost).
-pub fn plan(c: &Ctx, shells: &[(ShellLandingEntry, f32)]) -> (Option<(f32, f32, i32, &'static str)>, f64, f64) {
+/// Best (side, hold, level, out_h, kind) against `shells`, None when the lie does as well; plus (lie cost, pick cost).
+pub fn plan(c: &Ctx, shells: &[(ShellLandingEntry, f32)]) -> (Option<(f32, f32, i32, f32, &'static str)>, f64, f64) {
     let horizon = shells.iter().map(|(_, tr)| *tr).fold(0.0, f32::max).min(HORIZON_MAX_S);
     let n_h = (horizon / DT).ceil() as usize;
     let pack: Vec<f32> = shells.iter().flat_map(|(e, tr)| [e.landing_x, e.landing_z, e.landing_vx, e.landing_vz, *tr,
@@ -145,7 +146,7 @@ pub fn plan(c: &Ctx, shells: &[(ShellLandingEntry, f32)]) -> (Option<(f32, f32, 
             let rudder = match cand {
                 None => rudder_to_heading(&h, c.p, c.lie_h, pw < 0.0),
                 Some(k) if t < k.hold => k.side,
-                Some(_) => rudder_to_heading(&h, c.p, c.lie_h, pw < 0.0),
+                Some(_) => 0.0,
             };
             h.step(c.p, rudder, pw, DT);
         }
@@ -159,7 +160,7 @@ pub fn plan(c: &Ctx, shells: &[(ShellLandingEntry, f32)]) -> (Option<(f32, f32, 
         Some(r) => wrap(r - if level < 0 { wrap(h + PI) } else { h }).abs() <= CONE + 1e-4,
     };
     let lie_pw = power(c.lie_level) as f64;
-    let mut best: Option<(f64, f64, f32, f32, i32, &'static str)> = None;
+    let mut best: Option<(f64, f64, f32, f32, i32, f32, &'static str)> = None;
     for hold in HOLDS {
         let sides: &[f32] = if hold == 0.0 { &[0.0] } else { &[-1.0, 1.0] };
         for &side in sides {
@@ -172,13 +173,13 @@ pub fn plan(c: &Ctx, shells: &[(ShellLandingEntry, f32)]) -> (Option<(f32, f32, 
                 let score = cost + OFF_W * wrap(out_h - c.lie_h).abs() as f64 + GEAR_W * (power(level) as f64 - lie_pw).abs();
                 if best.is_none_or(|b| score < b.0) {
                     let kind = if level < 0 { "dodge_astern" } else if hold > 0.0 { "dodge_turn" } else if level > 0 { "dodge_forward" } else { "dodge_stop" };
-                    best = Some((score, cost, side, hold, level, kind));
+                    best = Some((score, cost, side, hold, level, out_h, kind));
                 }
             }
         }
     }
     match best {
-        Some((score, cost, side, hold, level, kind)) if lie.is_none() || score <= cost0 - MIN_GAIN => (Some((side, hold, level, kind)), cost0, cost),
+        Some((score, cost, side, hold, level, out_h, kind)) if lie.is_none() || score <= cost0 - MIN_GAIN => (Some((side, hold, level, out_h, kind)), cost0, cost),
         _ => (None, cost0, cost0),
     }
 }

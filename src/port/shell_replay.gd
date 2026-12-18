@@ -1066,7 +1066,7 @@ func extract_shell_params() -> Dictionary:
 		params.damage = float(processing_event.data["damage"])
 		params.size = float(processing_event.data["size"])
 		params.mass = float(processing_event.data["mass"])
-		params.fire_buildup = float(processing_event.data["fire_buildup"])
+		params.fire_chance = float(processing_event.data["fire_chance"])
 		params.fuze_delay = float(processing_event.data["fuze_delay"])
 		params.penetration_modifier = float(processing_event.data["pen_mod"])
 		params.auto_bounce = deg_to_rad(float(processing_event.data["auto_bounce"]))
@@ -1084,7 +1084,7 @@ func extract_shell_params() -> Dictionary:
 		params.size = 4.6
 		params.caliber = 460.0
 		params.mass = 1460.0
-		params.fire_buildup = 0.0
+		params.fire_chance = 0.0
 		params.fuze_delay = 0.035
 		params.type = ShellParams.ShellType.AP
 		params.penetration_modifier = 1.0

@@ -72,7 +72,7 @@ damage = 1800.0
 size = 1.68
 caliber = 130.0
 mass = 33.0
-fire_buildup = 8.0
+fire_chance = 0.08
 fuze_delay = 0.01
 type = 0
 overmatch = 21
@@ -93,7 +93,7 @@ metadata/_custom_type_script = "uid://f5a1lbtgbbk7"
 script = ExtResource("11_skbp2")
 speed_knts = 60.0
 damage = 14400.0
-flood_buildup = 140.0
+flood_chance = 1.4
 metadata/_custom_type_script = "uid://ckumdqdogqvlk"
 
 [sub_resource type="Resource" id="Resource_86407"]
@@ -117,12 +117,12 @@ metadata/_custom_type_script = "uid://bucnglt43enq8"
 
 [sub_resource type="Resource" id="Resource_elvyw"]
 script = ExtResource("16_sfeew")
-max_buildup = 200.0
+resistance = 0.5
 metadata/_custom_type_script = "uid://kgwonrqfsvxk"
 
 [sub_resource type="Resource" id="Resource_px7lc"]
 script = ExtResource("16_sfeew")
-max_buildup = 200.0
+resistance = 0.5
 metadata/_custom_type_script = "uid://kgwonrqfsvxk"
 
 [sub_resource type="ConvexPolygonShape3D" id="ConvexPolygonShape3D_ly65a"]

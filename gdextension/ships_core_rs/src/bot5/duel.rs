@@ -84,6 +84,8 @@ pub fn counter(name: &str) -> &'static str {
     match name {
         "bow-in" => "duel_bow_in",
         "bow-on" => "duel_bow_on",
+        "stern-in" => "duel_stern_in",
+        "stern-on" => "duel_stern_on",
         "broadside" => "duel_broadside",
         "stop" => "duel_stop",
         "reverse" => "duel_reverse",
@@ -361,7 +363,7 @@ fn taken(c: &Ctx, track: &[Pt], foe: &[Pt], cache: &mut SecCache, pm: &Projectil
         if !(g.lands)(q.pos) || !(c.seen)(q.pos) {
             continue;
         }
-        let w = if g.dark { dark_w } else { 1.0 } * (1.0 - AT_SPEED * q.speed.max(0.0) / vmax);
+        let w = if g.dark { dark_w } else { 1.0 } * (1.0 - AT_SPEED * q.speed.abs() / vmax);
         let d = q.pos.distance_to(gp);
         let a = wrap(bearing(q.pos, gp) - q.hdg).abs().to_degrees();
         let share = guns_on(&c.bear[&g.id], wrap(bearing(gp, q.pos) - gh).to_degrees());
@@ -525,7 +527,12 @@ pub fn choose(c: &Ctx, lie: (f32, f32), force: Option<&str>, now: f64, cache: &m
     let side = if wrap(hdg - to_t) != 0.0 { wrap(hdg - to_t).signum() } else { 1.0 };
     let opt = |name, h, throttle| Opt { name, h, throttle, then: None, after_s: 0.0, track: None };
     let tracked = |name, off: f32, throttle| Opt { track: Some(off), ..opt(name, wrap(to_t + off), throttle) };
-    let mut opts = vec![tracked("bow-in", side * ANGLE, 1.0), tracked("bow-on", 0.0, 1.0)];
+    let mut opts = vec![
+        tracked("bow-in", side * ANGLE, 1.0),
+        tracked("bow-on", 0.0, 1.0),
+        tracked("stern-in", side * (PI - ANGLE), 1.0),
+        tracked("stern-on", PI, 1.0),
+    ];
     if let Some(h) = nearer(nearest_bearing_of(c.guns, tp, hdg, hdg, true), hdg) {
         opts.push(tracked("broadside", wrap(h - to_t), 1.0));
     }

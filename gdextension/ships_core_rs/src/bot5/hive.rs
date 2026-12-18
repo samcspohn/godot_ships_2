@@ -220,8 +220,8 @@ pub struct Member<'a> {
     pub spot_dd: bool,
     /// Our spot contract.
     pub spot_for: Option<i64>,
-    /// A destroyer's spot point (contract: true) or the belief a dark torpedo boat sails at until it lights something.
-    pub hunt: Option<(i64, Vector2, bool)>,
+    /// A spot point (contract: true, dark) or the belief a dark torpedo boat sails at until it lights something.
+    pub hunt: Option<(i64, Vector2, bool, bool)>,
     /// v4 spot_holding's test: we light an enemy a friend has in gun range.
     pub spot_lights: bool,
     /// The torpedo rule's target (torp_pick); the torpedo run sails at it.
@@ -498,7 +498,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
     }
     assign.spot = Default::default();
 
-    if let Some((id, at, contract)) = m.hunt.filter(|_| posture == Posture::Engage) {
+    if let Some((id, at, contract, dark)) = m.hunt.filter(|_| posture == Posture::Engage) {
         let why = match m.plan {
             Some(p) if p.hunt => (p.anchor_id != Some(id)).then_some("hunt_next").or((p.station.distance_to(at) >= HUNT_MOVE_M).then_some("hunt_moved")),
             Some(p) if !contract && p.posture == Posture::Engage && p.station.distance_to(my) >= p.hold_radius => None,
@@ -507,7 +507,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         if why.is_some() || m.plan.is_some_and(|p| p.hunt) {
             assign.source = Some("src_hunt");
             let p = Plan { posture, station: at, anchor: at, heading: broadside(my, at, me.heading()), heading_weight: 0.0, hold_radius: HOLD_RADIUS_M,
-                set_at: now, hold_until: now + HOLD_S, serial: 0, shot: false, score: 0.0, dark: true, anchor_id: Some(id), kite: false,
+                set_at: now, hold_until: now + HOLD_S, serial: 0, shot: false, score: 0.0, dark, anchor_id: Some(id), kite: false,
                 cover: false, deep: false, hunt: true };
             return (Some(p), assign, why);
         }
@@ -521,7 +521,7 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
         let rescan = rescan_s().is_some() && p.posture == Posture::Engage && !p.cover;
         let arrived = p.posture == Posture::Engage && !rescan && p.station.distance_to(my) < p.hold_radius;
         let moved = p.posture == Posture::Engage && p.anchor.distance_to(anchor) >= ANCHOR_MOVE_M;
-        let recheck = moved || p.cover && p.posture == Posture::Disengage;
+        let recheck = !p.kite && moved || p.cover && p.posture == Posture::Disengage;
         let committed = m.ram_commit && p.cover;
         let fail = if p.posture != posture { Some("posture") }
             else if committed { None }
@@ -541,12 +541,17 @@ pub fn resolve(m: &Member, en: &EnemyService, committed: &[Committed], now: f64,
             assign.moved_fail = Some(fail.unwrap_or("kept"));
         }
         let again = fine && !rescan && (now >= p.hold_until || arrived) && posture == Posture::Engage
-            && still_good(&p, scan);
+            && (p.kite || (!(arrived && !p.cover && assign.target.is_none()) && still_good(&p, scan)));
         if fine && (committed || (now < p.hold_until && !arrived) || again) {
             assign.source = if committed { Some("src_ram_hold") } else { (p.posture == Posture::Engage).then_some(if p.cover { "src_held_cover" } else { "src_held" }) };
             let mut p = p;
             if again {
                 p.hold_until = now + HOLD_S;
+            }
+            if p.kite && (again || moved) {
+                if let Some(a) = kite {
+                    p.station = kite_leg(a);
+                }
             }
             p.heading = broadside(my, anchor, me.heading());
             if moved || p.posture != Posture::Engage {

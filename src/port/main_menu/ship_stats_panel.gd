@@ -137,7 +137,7 @@ func _populate_artillery() -> void:
 			_artillery.add_stat_row("  %s damage" % label, "%d" % int(sp.damage))
 			_artillery.add_stat_row("  %s DPM" % label,    "%s" % _fmt_int(dpm))
 			if sp.type == ShellParams.ShellType.HE:
-				_artillery.add_stat_row("  HE fire chance", "%.0f" % sp.fire_buildup)
+				_artillery.add_stat_row("  HE fire chance", "%.1f%%" % (sp.fire_chance * 100.0))
 				_artillery.add_stat_row("  HE penetration",   "%d mm" % (sp.overmatch * sp.penetration_modifier))
 			else:
 				_artillery.add_stat_row("  AP velocity",    "%.0f m/s" % sp.speed)
@@ -376,7 +376,7 @@ func _populate_torpedo() -> void:
 	_torpedo.add_subheader("Torpedo")
 	_torpedo.add_stat_row("  Damage",        _fmt_int(tp.damage))
 	_torpedo.add_stat_row("  Speed",         "%.0f kts" % tp.speed_knts)
-	_torpedo.add_stat_row("  Flood buildup", "%.0f" % tp.flood_buildup)
+	_torpedo.add_stat_row("  Flood chance", "%.0f%%" % (tp.flood_chance * 100.0))
 	_torpedo.add_stat_row("  Detect range",  "%.0f m" % tp.detection_range)
 	_torpedo.add_stat_row("  Arming dist",   "%.0f m" % tp.arming_distance)
 	# DPM (volley damage / reload) — sum across all tubes

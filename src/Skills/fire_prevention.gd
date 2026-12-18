@@ -3,9 +3,9 @@ extends Skill
 ## Fire Prevention — all classes, Tier 4.
 ## Harder to ignite, less fire damage, shorter burn duration.
 
-const BUILDUP_MOD: float = 1.10   # +10% fire resistance (harder to ignite)
-const DMG_MOD:     float = 0.9   # -10% fire damage rate
-const DUR_MOD:     float = 0.9   # -10% fire duration
+const CHANCE_MOD:  float = 0.9
+const DMG_MOD:     float = 0.9
+const DUR_MOD:     float = 0.9
 # const REDUCTION_RATE_MOD: float = 1.2   # +20% fire reduction block rate
 # const REDUCTION_BLOCK_MOD: float = 0.20  # -20% fire reduction block duration
 
@@ -18,9 +18,10 @@ func _init() -> void:
 	cost = 4
 	flavor_text = "Fire-retardant coatings and drilled damage-control crews."
 	tooltip_stats = [
-		{"stat": "Fire Resistance",      "value": fmt_mult_pct(BUILDUP_MOD), "positive": true},
-		{"stat": "Fire Damage Rate",     "value": fmt_mult_pct(DMG_MOD),     "positive": true},
-		{"stat": "Fire Duration",        "value": fmt_mult_pct(DUR_MOD),     "positive": true},
+		{"stat": "Incoming Fire Chance",        "value": fmt_mult_pct(CHANCE_MOD),           "positive": true},
+		{"stat": "Fire Damage Rate",            "value": fmt_mult_pct(DMG_MOD),              "positive": true},
+		{"stat": "Fire Duration",               "value": fmt_mult_pct(DUR_MOD),              "positive": true},
+		{"stat": "DC Cooldown per Active Fire", "value": fmt_mult_pct(DC_COOLDOWN_PER_FIRE), "positive": true},
 		# {"stat": "Fire Reduction Block Rate", "value": fmt_mult_pct(REDUCTION_BLOCK_MOD), "positive": true},
 		# {"stat": "Fire Reduction Rate", "value": fmt_mult_pct(REDUCTION_RATE_MOD), "positive": true},
 	]
@@ -28,7 +29,8 @@ func _init() -> void:
 var curr_fires := 0
 func _a(ship: Ship) -> void:
 	_ship = ship
-	# (ship.fire_manager.rparams.dynamic_mod as ResistanceParams).max_buildup *= BUILDUP_MOD
+	var rp := ship.fire_manager.rparams.dynamic_mod as ResistanceParams
+	rp.resistance = 1.0 - (1.0 - rp.resistance) * CHANCE_MOD
 	(ship.fire_manager.fparams.dynamic_mod as DOTParams).dmg_rate          *= DMG_MOD
 	(ship.fire_manager.fparams.dynamic_mod as DOTParams).dur               *= DUR_MOD
 

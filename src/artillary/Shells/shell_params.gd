@@ -19,7 +19,7 @@ enum ShellType {
 @export var size: float  # Visual rendering size
 @export var caliber: float # Shell caliber in mm for penetration calculations
 @export var mass: float  # Shell mass in kg for penetration calculations
-@export var fire_buildup: float
+@export_range(0.0, 1.0, 0.01) var fire_chance: float = 0.0
 @export var fuze_delay: float = 0.035  # Fuse delay in seconds after impact
 @export var type: ShellType = ShellType.AP
 @export var penetration_modifier: float = 1.0 # Multiplier for penetration calculations

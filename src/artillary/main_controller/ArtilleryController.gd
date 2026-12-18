@@ -189,7 +189,7 @@ func _build_tooltip_text(shell: int) -> String:
 		"  Mass: %.1f kg" % sp.mass,
 	]
 	if sp.type == ShellParams.ShellType.HE:
-		lines.append("  Fire chance buildup: %.0f" % sp.fire_buildup)
+		lines.append("  Fire chance: %.1f%%" % (sp.fire_chance * 100.0))
 		lines.append("  Overmatch: %d mm" % sp.overmatch)
 	else:
 		lines.append("  Arming threshold: %d mm" % sp.arming_threshold)

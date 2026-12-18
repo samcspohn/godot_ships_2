@@ -57,7 +57,7 @@ func _build_tooltip_text(_shell_index: int) -> String:
 		lines.append("  Range: %.1f km" % (gp._range / 1000.0))
 		lines.append("  Damage: %d  Velocity: %.0f m/s" % [int(sp.damage), sp.speed])
 		if sp.type == ShellParams.ShellType.HE:
-			lines.append("  Fire buildup: %.0f  Overmatch: %d mm" % [sp.fire_buildup, sp.overmatch])
+			lines.append("  Fire chance: %.1f%%  Overmatch: %d mm" % [sp.fire_chance * 100.0, sp.overmatch])
 		else:
 			lines.append("  Arming: %d mm  Fuze: %.3f s" % [sp.arming_threshold, sp.fuze_delay])
 		lines.append("")

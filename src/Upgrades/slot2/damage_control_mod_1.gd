@@ -4,6 +4,7 @@ class_name DamageControlMod1
 const COOLDOWN_MOD: float = 0.95
 const DOT_DMG_DELTA: float = 0.85
 const DOT_DUR_DELTA: float = 0.85
+const DOT_CHANCE_DELTA: float = 0.85
 
 func _init() -> void:
 	upgrade_id = "dc_mod_1"
@@ -16,6 +17,7 @@ func _init() -> void:
 		{"stat": "DC/RP Cooldown", "value": fmt_mult_pct(COOLDOWN_MOD), "positive": true},
 		{"stat": "DC Damage Reduction", "value": "-%.0f%%" % ((1.0 - DOT_DMG_DELTA) * 100), "positive": true},
 		{"stat": "DC DOT Duration", "value": "-%.0f%%" % ((1.0 - DOT_DUR_DELTA) * 100), "positive": true},
+		{"stat": "DC Fire/Flood Chance", "value": "-%.0f%%" % ((1.0 - DOT_CHANCE_DELTA) * 100), "positive": true},
 	]
 
 func _a(_ship: Ship) -> void:
@@ -24,5 +26,6 @@ func _a(_ship: Ship) -> void:
 			(consumable.static_mod as ConsumableItem).cooldown_time *= COOLDOWN_MOD
 			(consumable.static_mod as DamageControl).damage_reduction *= DOT_DMG_DELTA
 			(consumable.static_mod as DamageControl).duration_reduction *= DOT_DUR_DELTA
+			(consumable.static_mod as DamageControl).chance_reduction *= DOT_CHANCE_DELTA
 		elif consumable.type == ConsumableItem.ConsumableType.REPAIR_PARTY:
 			(consumable.static_mod as ConsumableItem).cooldown_time *= COOLDOWN_MOD

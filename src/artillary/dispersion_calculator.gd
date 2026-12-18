@@ -92,8 +92,8 @@ const CITADEL_GUARANTEE_NUM := 4
 # from a previous short salvo.
 const BATCH_SIZE := SHELL_COUNT if SHELL_COUNT > CITADEL_GUARANTEE_NUM else CITADEL_GUARANTEE_NUM
 
-enum Algorithm { POLAR, AXIS }
-var algorithm := Algorithm.POLAR
+enum Algorithm { POLAR, AXIS, POLAR_RAYLEIGH }
+var algorithm := Algorithm.POLAR_RAYLEIGH
 
 var _shell_index := 0
 var _h_offsets := PackedFloat64Array()
@@ -172,6 +172,38 @@ func _generate_axis(s: float, erf_bound: float) -> PackedFloat64Array:
 	return arr
 
 
+# Scales sigma inside _polar_rayleigh_salvo so sigma controls 2D radial spread rather than
+# per-axis 1D std (sqrt(2) ≈ 1.414 matches half-normal's radial RMS without its 1/r center spike).
+const RAYLEIGH_SIGMA_SCALE := 1.6
+
+# Radius is a truncated Rayleigh on [0, 1] (the radial distribution of a true 2D isotropic
+# Gaussian N(0, 1/s_eff²) on the unit disk, including the polar area factor r dr), drawn by
+# stratified CDF so each salvo of SHELL_COUNT puts one shell in each equal-probability ring.
+# Angle is one sector per shell, spun per salvo.
+func _polar_rayleigh_salvo(s: float) -> void:
+	var s_eff := s * RAYLEIGH_SIGMA_SCALE
+	var z := 1.0 - exp(-0.5 * s_eff * s_eff)
+	var start := 0
+	while start < BATCH_SIZE:
+		var n := mini(SHELL_COUNT, BATCH_SIZE - start)
+		var rings: Array[int] = []
+		for k in n:
+			rings.append(k)
+		rings.shuffle()
+		var rot := randf() * TAU
+		for i in n:
+			var u := (rings[i] + randf()) / n
+			var r: float
+			if z < 1e-6:
+				r = sqrt(u)
+			else:
+				r = minf(sqrt(-2.0 * log(maxf(1.0 - u * z, 1e-30))) / s_eff, 1.0)
+			var ang := rot + (i + randf()) * TAU / n
+			_h_offsets[start + i] = r * cos(ang)
+			_v_offsets[start + i] = r * sin(ang)
+		start += n
+
+
 # Radius is a half-normal N(0, 1/s²) on [0, 1], drawn by stratified CDF so each salvo of SHELL_COUNT
 # puts one shell in each equal-probability ring (2 shells: one inside the median radius, one outside).
 # Angle is one sector per shell, spun per salvo.
@@ -210,10 +242,13 @@ func _new_salvo(sigma: float) -> void:
 	var s := maxf(sigma, 0.01)
 	_h_offsets.resize(BATCH_SIZE)
 	_v_offsets.resize(BATCH_SIZE)
-	if algorithm == Algorithm.POLAR:
-		_polar_salvo(s)
-	else:
-		_axis_salvo(s)
+	match algorithm:
+		Algorithm.POLAR_RAYLEIGH:
+			_polar_rayleigh_salvo(s)
+		Algorithm.POLAR:
+			_polar_salvo(s)
+		Algorithm.AXIS:
+			_axis_salvo(s)
 	if _citadel_guarantee_enabled:
 		_apply_citadel_guarantee()
 

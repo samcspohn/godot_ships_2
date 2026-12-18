@@ -69,7 +69,7 @@ damage = 4400.0
 size = 3.04
 caliber = 380.0
 mass = 800.0
-fire_buildup = 33.0
+fire_chance = 0.33
 fuze_delay = 0.001
 type = 0
 auto_bounce = 1.571
@@ -107,13 +107,13 @@ metadata/_custom_type_script = "uid://cvrvionelmhv6"
 
 [sub_resource type="Resource" id="Resource_y4tl2"]
 script = ExtResource("13_kxwob")
-max_buildup = 160.0
+resistance = 0.375
 buildup_reduction_rate = 0.02
 metadata/_custom_type_script = "uid://kgwonrqfsvxk"
 
 [sub_resource type="Resource" id="Resource_mwddl"]
 script = ExtResource("13_kxwob")
-max_buildup = 180.0
+resistance = 0.4444
 metadata/_custom_type_script = "uid://kgwonrqfsvxk"
 
 [sub_resource type="Resource" id="Resource_mo7e3"]

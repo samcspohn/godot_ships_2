@@ -156,7 +156,13 @@ const SPOT_INSET_M: f32 = 500.0;
 const CHASE_INSET_M: f32 = 1200.0;
 const CHASE_STANCE_HYST_M: f32 = 300.0;
 const SPOT_BAND_OUT_M: f32 = 1500.0;
-/// A spotter's column grows this share of its width on each side: 20% wider, overlapping its neighbours.
+const SPOT_MARGIN_MAX_M: f32 = 900.0;
+const SPOT_HYST_R_M: f32 = 1500.0;
+const SPOT_HYST_BONUS_M: f32 = 2500.0;
+const SPOT_SIDE_HYST_M: f32 = 4000.0;
+const SPOT_BAND_RELAX_M: f32 = 600.0;
+const HUNT_RETRY_MOVE_M: f32 = 2000.0;
+const HUNT_TRIED_SOLO_S: f64 = 12.0;
 const SPOT_COLUMN_WIDEN: f32 = 0.1;
 const LANE_CLEARANCE_M: f32 = 300.0;
 /// Time to die under this share of the match left scores DISENGAGE_THREAT.
@@ -294,9 +300,11 @@ struct Bot {
     /// Last pass: pushing as a brawler, the enemy spotted for the flank, the trade band on the target.
     brawl: bool,
     spot_for: Option<i64>,
-    /// Where the spot contract lights `spot_for` from.
     spot_at: Vector2,
+    spot_dark: bool,
+    spot_standoff: f32,
     trade_band: Option<(f32, f32)>,
+    trade_holds: HashMap<i64, (f32, f32, f32)>,
     chase: Option<(i64, f32, f32)>,
     /// Last pass, per enemy: (ring, trade range), for metrics.
     ring_log: Vec<(i64, f32, f32)>,
@@ -334,7 +342,7 @@ struct Bot {
     lights: bool,
     motion_next: f64,
     /// Hunted beliefs reached without lighting anything, and when.
-    hunt_tried: HashMap<i64, f64>,
+    hunt_tried: HashMap<i64, (f64, Vector2)>,
     /// Last pass's station source, replan reason and torpedo-run decline, for replays.
     why: [&'static str; 3],
     gates: std::collections::BTreeMap<&'static str, u32>,
@@ -377,9 +385,10 @@ struct Bot {
     tube_traverse: f32,
     duel: Option<duel::Duel>,
     stance: Stance,
-    /// Kiting: the quarter (+1/-1) the guns on us sit on, and this tick's heading and point.
-    kite_side: f32,
+    /// Kiting: this tick's destination bearing and point, kited threats' (id, desired_m, hi_m), and last throttle notch.
     kite: Option<(f32, Vector2)>,
+    kite_bands: Vec<(i64, f32, f32)>,
+    kite_thr: i32,
     /// Enemy shells aimed near us are in the air until then.
     fired_on_until: f64,
     /// Navigator throttle sign, first and last flip of the current forward/reverse run, flips in it.
@@ -391,7 +400,6 @@ struct Bot {
     yield_land: bool,
     blk_at: f64,
     ram: Option<RamLeg>,
-    kite_fired: bool,
     veto_at: f64,
     dodge: dodge::Dodge,
     citadel: Rect2,
@@ -529,15 +537,9 @@ fn fire_of<'a>(curves: &'a Curves, gun: &'a ShipState, ship: &'a ShipState, keys
     c.iter().any(|c| c.is_some()).then(|| Fire::new(c, gun, ship))
 }
 
-/// The threat this far off the stern while kiting; opened to KITE_ANGLE_FIRED while its shells are in the air, which
-/// angles the belt further and throws its lead off the stern citadel.
-const KITE_ANGLE: f32 = 30.0 * std::f32::consts::PI / 180.0;
-const KITE_ANGLE_FIRED: f32 = 35.0 * std::f32::consts::PI / 180.0;
 const KITE_EVERY: i64 = 3;
 /// Summed sine of the turrets' swing off the centreline below which no beam is trained.
 const TRAINED_MIN: f32 = 0.5;
-/// Stance's window about the kite heading.
-const KITE_TOL: f32 = 0.0;
 const KITE_REACH_M: f32 = 3000.0;
 const KITE_REACH_TURNS: f32 = 8.0;
 const KITE_SWING: f32 = 15.0 * std::f32::consts::PI / 180.0;
@@ -545,6 +547,12 @@ const KITE_SWING_MAX: f32 = 150.0 * std::f32::consts::PI / 180.0;
 const KITE_SAMPLES: usize = 12;
 /// Open legs priced for a shot, nearest the wanted heading first.
 const KITE_LEGS: usize = 4;
+/// Distance-error time constant (s) for matching speed to hold desired range while kiting.
+const KITE_HOLD_TAU_S: f32 = 25.0;
+/// Hysteresis (in throttle notches) around notch boundaries while modulating kite throttle.
+const KITE_THR_HYST: f32 = 0.15;
+/// Minimum cosine alignment with the away vector before lowering kite throttle (keep full power while turning stern-out).
+const KITE_TURN_COS: f32 = 0.35;
 
 /// v4 _brawl: push to this, while the guns on us lie within BRAWL_CROSSFIRE.
 const BRAWL_CROSSFIRE: f32 = std::f32::consts::FRAC_PI_3;
@@ -1159,7 +1167,10 @@ impl World {
             brawl: false,
             spot_for: None,
             spot_at: Vector2::INF,
+            spot_dark: true,
+            spot_standoff: 0.0,
             trade_band: None,
+            trade_holds: HashMap::new(),
             chase: None,
             ring_log: Vec::new(),
             ease: Ease::default(),
@@ -1216,8 +1227,9 @@ impl World {
             tube_traverse: g("tube_traverse"),
             duel: None,
             stance: Stance::default(),
-            kite_side: 0.0,
             kite: None,
+            kite_bands: Vec::new(),
+            kite_thr: 4,
             fired_on_until: f64::NEG_INFINITY,
             osc: (0, 0.0, f64::NEG_INFINITY, 0),
             emerg: None,
@@ -1227,7 +1239,6 @@ impl World {
             yield_land: false,
             blk_at: f64::NEG_INFINITY,
             ram: None,
-            kite_fired: false,
             veto_at: f64::NEG_INFINITY,
             dodge: dodge::Dodge::default(),
             reads: shell_read::ShellReads::default(),
@@ -1395,32 +1406,32 @@ impl World {
         b.lights = lights;
         b.motion_next = now + 1.0;
         if let Some(p) = b.plan.filter(|p| p.hunt && !lights && p.station.distance_to(me.p2()) < p.hold_radius) {
-            b.hunt_tried.insert(p.anchor_id.unwrap_or(0), now);
+            b.hunt_tried.insert(p.anchor_id.unwrap_or(0), (now, p.station));
             self.tel.count("hunt_reached_dark");
         }
     }
 
-    /// A destroyer under spot contract sails to its spot point. A torpedo boat lighting nothing sails at a belief: its
+    /// Any ship under spot contract sails to its spot point. A torpedo boat lighting nothing sails at a belief: its
     /// torpedo target, then its gun target, then the nearest in its sector, then the nearest; none reached dark within
     /// HUNT_TRIED_S.
-    fn hunt_target(&self, i: usize, me: &ShipState, en: &EnemyService, sector: Option<&HashSet<i64>>, now: f64) -> Option<(i64, Vector2, bool)> {
+    fn hunt_target(&self, i: usize, me: &ShipState, en: &EnemyService, sector: Option<&HashSet<i64>>, now: f64) -> Option<(i64, Vector2, bool, bool)> {
         let b = &self.bots[i];
-        if me.class != HullClass::Dd || b.smoke_fight.is_some() || std::env::var("SHIPS_BOT5_DD_HUNT").is_ok_and(|v| v == "0") {
+        if b.smoke_fight.is_some() {
             return None;
         }
         if let Some(id) = b.spot_for {
-            return Some((id, b.spot_at, true));
+            return Some((id, b.spot_at, true, b.spot_dark));
         }
-        if b.lights || !me.torp_boat() {
+        if me.class != HullClass::Dd || b.lights || !me.torp_boat() || std::env::var("SHIPS_BOT5_DD_HUNT").is_ok_and(|v| v == "0") {
             return None;
         }
-        let open = |id: i64| b.hunt_tried.get(&id).is_none_or(|&t| now - t > HUNT_TRIED_S);
-        let ok: Vec<(i64, Vector2)> = en.tracks().filter(|t| t.ship.alive && open(t.ship.id)).map(|t| (t.ship.id, t.ship.p2())).collect();
+        let open = |id: i64, p: Vector2| b.hunt_tried.get(&id).is_none_or(|&(t, at)| now - t > HUNT_TRIED_S || p.distance_to(at) > HUNT_RETRY_MOVE_M);
+        let ok: Vec<(i64, Vector2)> = en.tracks().filter(|t| t.ship.alive && open(t.ship.id, t.ship.p2())).map(|t| (t.ship.id, t.ship.p2())).collect();
         let near = |it: &mut dyn Iterator<Item = &(i64, Vector2)>| it.min_by(|a, c| a.1.distance_to(me.p2()).total_cmp(&c.1.distance_to(me.p2()))).copied();
         [b.torp_target, b.assign.target].into_iter().flatten().find_map(|id| ok.iter().find(|t| t.0 == id).copied())
             .or_else(|| near(&mut ok.iter().filter(|t| sector.is_some_and(|s| s.contains(&t.0)))))
             .or_else(|| near(&mut ok.iter()))
-            .map(|(id, p)| (id, p, false))
+            .map(|(id, p)| (id, p, false, true))
     }
 
     fn update_beliefs(&mut self, now: f64) {
@@ -1867,6 +1878,13 @@ impl World {
                 [false, true].map(|ahead| threats_of(&h.field, bot, &h.enemies, &self.curves, &self.matrices, &mut Vec::new(), ahead))
             };
             let holds = self.holds(i, team, me, &p.spot, &base_threats[0]);
+            {
+                let th = &mut self.bots[i].trade_holds;
+                th.clear();
+                for (&id, h) in &holds {
+                    th.insert(id, (h.band.0, h.trade.range, h.ring));
+                }
+            }
             let focus = self.focus_of(i, team, now);
             let (danger, _) = self.danger(i, team, &p.spot, &focus, now, &base_threats[0], &base_threats[1]);
             let engage_r = smoothed_engagement_range(&mut self.bots[i], me, engagement_range(me, danger.threat), now);
@@ -1890,9 +1908,32 @@ impl World {
             if smoke_run && !danger.ttd.is_finite() {
                 self.tel.count("smoke_run_unthreatened");
             }
+            let was_kite = bot.plan.is_some_and(|p| p.posture == hive::Posture::Engage && p.kite);
+            let (kite_axis, kite_bands) = if me.seen || fired_on {
+                let mut urgent = Vector2::ZERO;
+                let mut hold = Vector2::ZERO;
+                let mut kbands = Vec::new();
+                for s in self.teams[&team].field.sources.iter().filter(|s| !s.ahead && !s.presumed) {
+                    let Some(h) = holds.get(&s.id).filter(|h| h.ring > 0.0) else { continue };
+                    let d = s.at.distance_to(me.p2());
+                    let hi = h.band.1.max(h.band.0 + RING_IN_M);
+                    let desired = h.trade.range.max(h.band.0 + RING_IN_M).min(hi);
+                    if d < h.band.0 {
+                        urgent += (me.p2() - s.at).normalized_or_zero();
+                        kbands.push((s.id, desired, hi));
+                    } else if was_kite && d < hi {
+                        hold += (me.p2() - s.at).normalized_or_zero();
+                        kbands.push((s.id, desired, hi));
+                    }
+                }
+                let away = if urgent.length() > 1e-3 { urgent } else { hold };
+                ((away.length() > 1e-3).then(|| away.x.atan2(away.y)), kbands)
+            } else {
+                (None, Vec::new())
+            };
             let m = Member { threat_axis, fired_on, me, engage_r, aggression: self.aggression(i), apt: bot.apt, plan: bot.plan, assign: bot.assign,
                 blocked_s: bot.blocked_s, torp: bot.torp.map(|t| (t.range, bot.inputs.torp_ready > 0)), flank: None, danger,
-                bands: bands.clone(), brawl: false, kite_axis: None, under_fire: now < bot.fired_on_until, pinned: bot.pinned, brawler: bot.brawler,
+                bands: bands.clone(), brawl: false, kite_axis, under_fire: now < bot.fired_on_until, pinned: bot.pinned, brawler: bot.brawler,
                 crossfire: 0.0, bounds: self.map.as_ref().map(|m| { let m = m.bind(); (Vector2::new(m.min_x, m.min_z), Vector2::new(m.max_x, m.max_z)) }),
                 cover_ok: me.class != HullClass::Dd, spot_dd: false, spot_for: None, spot_lights: false, torp_target: bot.torp_target,
                 hunt: self.hunt_target(i, me, en, sector_targets.as_ref(), now),
@@ -2045,10 +2086,11 @@ impl World {
                 self.tel.count(k);
             }
             if scan_trace() {
-                godot_print!("pass5 t={:.0} {} id={} my=({:.0},{:.0}) col={:?} st_u={:?} my_u={:?} st={:?} src={:?} reason={:?} posture={:?} threat={:.2} ttd={:.0} ttw={:?} seen={} shelled={}", now,
+                let hb: Vec<(i32, i32, i32, u8)> = holds.values().map(|h| (h.band.0 as i32, h.trade.range as i32, h.band.1 as i32, h.trade.desire as u8)).collect();
+                godot_print!("pass5 t={:.0} {} id={} my=({:.0},{:.0}) col={:?} st_u={:?} my_u={:?} st={:?} src={:?} reason={:?} posture={:?} threat={:.2} ttd={:.0} ttw={:?} seen={} shelled={} hb={:?} kthr={}", now,
                     self.bots[i].name, me.id, me.pos.x, me.pos.z, column.map(|c| ((c.a0.to_degrees() * 1000.0) as i32, (c.a1.to_degrees() * 1000.0) as i32)),
                     column.zip(plan).map(|(c, p)| (c.ang(p.station).to_degrees() * 1000.0) as i32), column.map(|c| (c.ang(me.p2()).to_degrees() * 1000.0) as i32),
-                    plan.map(|p| (p.station.x as i32, p.station.y as i32)), assign.source, reason, plan.map(|p| p.posture), danger.threat, danger.ttd, danger.ttw.map(|w| w as i32), me.seen, now < self.bots[i].fired_on_until);
+                    plan.map(|p| (p.station.x as i32, p.station.y as i32)), assign.source, reason, plan.map(|p| p.posture), danger.threat, danger.ttd, danger.ttw.map(|w| w as i32), me.seen, now < self.bots[i].fired_on_until, hb, self.bots[i].kite_thr);
             }
             if let Some(r) = reason {
                 self.tel.release(r);
@@ -2056,10 +2098,13 @@ impl World {
                     self.tel.shift(r, o.station.distance_to(n.station), o.anchor.distance_to(n.anchor), o.station.distance_to(me.p2()));
                 }
             }
-            let sight = me.conceal * snapshot::SPOT_SAFE;
+            let sight = me.conceal + (me.conceal * (snapshot::SPOT_SAFE - 1.0)).min(SPOT_MARGIN_MAX_M);
             let sight_walls: Vec<(Vector2, f32, f32)> = if plan.is_some_and(|p| stealthy(p, me)) {
                 en.tracks().filter(|t| t.know != enemies::Know::Never).map(|t| (t.ship.p2(), sight.max(t.ship.sensor_reach()), t.ship.sensor_reach())).collect()
             } else { Vec::new() };
+            let spot_wall = plan.filter(|p| p.hunt).and_then(|p| p.anchor_id)
+                .filter(|&id| self.bots[i].spot_for == Some(id) && self.bots[i].spot_standoff > 0.0)
+                .and_then(|id| en.ship(id).map(|e| (e.p2(), self.bots[i].spot_standoff, e.sensor_reach())));
             let bot = &mut self.bots[i];
             if let Some(r) = reason {
                 bot.last_release = Some((r, now));
@@ -2068,6 +2113,12 @@ impl World {
             bot.assign = assign;
             let chase_target = assign.target.or_else(|| plan.and_then(|p| p.anchor_id));
             bot.chase = chase_target.and_then(|id| holds.get(&id).filter(|h| h.chase).map(|h| (id, h.band.0, h.band.1)));
+            if plan.is_some_and(|p| p.posture == hive::Posture::Engage && p.kite) {
+                bot.kite_bands = kite_bands;
+            } else {
+                bot.kite_bands.clear();
+                bot.kite_thr = 4;
+            }
             bot.rings = rings.iter().filter(|r| r.2 > 0.0).map(|&(_, at, r)| (at, r)).collect();
             let cb = &mut bot.cover_blocked;
             cb.retain(|b| now < b.1);
@@ -2079,6 +2130,12 @@ impl World {
                     .filter(|&&(id, _, _)| chase_id.is_none_or(|c| c == id))
                     .map(|&(_, at, r)| (at, short(at, r), 0.0)).filter(|w| w.1 > 0.0).collect();
                 walls.extend(sight_walls.iter().map(|&(at, r, f)| (at, short(at, r), f)).filter(|w| w.1 > 0.0));
+                if let Some((at, r, f)) = spot_wall {
+                    let sr = short(at, r);
+                    if sr > 0.0 {
+                        walls.push((at, sr, f));
+                    }
+                }
                 if walls.len() != bot.walls.len() || walls.iter().zip(&bot.walls).any(|(a, b)| a.0.distance_to(b.0) > WALL_MOVE_M || (a.1 - b.1).abs() > WALL_MOVE_M) {
                     bot.walls = walls;
                     bot.walls_new = true;
@@ -2105,16 +2162,17 @@ impl World {
         }
     }
 
-    /// Destroyer spot contracts: planes on task and allies already lighting an enemy (now or from their held station)
-    /// cover it; the rest go greedily to the (destroyer, enemy) pair whose spot point unlocks the most allied fire for the
-    /// least exposure. A held contract keeps SPOT_KEEP_SHARE.
+    /// Surface-ship spot contracts: planes on task and allies already lighting an enemy (now or from their held station)
+    /// cover it; the rest go greedily to the (ship, enemy) pair whose spot point unlocks the most fire for the least
+    /// exposure and opportunity cost. A held contract keeps SPOT_KEEP_SHARE.
     fn match_spotters(&mut self, team: i32, spot: &HashMap<i64, SpotNeed>, now: f64) {
-        struct Cand { i: usize, id: i64, p: Vector2, score: f32 }
-        let Some(vis) = &self.vis else { return };
+        struct Cand { i: usize, id: i64, p: Vector2, score: f32, dark: bool, standoff: f32 }
+        let (Some(vis), Some(feats)) = (&self.vis, &self.features) else { return };
         let vis = vis.bind();
         let (field, en) = (&self.teams[&team].field, &self.teams[&team].enemies);
         let mates: Vec<usize> = (0..self.bots.len()).filter(|&i| self.bots[i].team == team
             && self.snap.get(self.bots[i].ship_id).is_some_and(|s| s.alive && s.class != HullClass::Cv)).collect();
+        let last_alive = mates.len() == 1;
         let foes: Vec<(&field::Source, &ShipState)> = field.sources.iter().filter(|s| !s.ahead).filter_map(|s| Some((s, en.ship(s.id)?))).collect();
         let sees = |from: Vector2, s: &field::Source, e: &ShipState| from.distance_to(s.at) <= e.conceal
             && vis.cell_of(from).is_some_and(|k| vis.visible_idx(k, s.cell));
@@ -2128,48 +2186,176 @@ impl World {
                     .filter_map(|b| b.plan.filter(|p| p.posture != Posture::Disengage && !p.hunt)).any(|p| sees(p.station, s, e))
         }).map(|(s, _)| s.id).collect();
         let mut cands: Vec<Cand> = Vec::new();
-        for &i in &mates {
-            let b = &self.bots[i];
-            let Some(me) = self.snap.get(b.ship_id).filter(|s| s.class == HullClass::Dd) else { continue };
-            let solo_lighting = spot.iter().any(|(&id, n)| b.spot_for != Some(id) && n.lit_by.len() == 1 && n.lit_by[0] == me.id);
-            if b.plan.is_some_and(|p| p.posture == Posture::Disengage) || b.chase.is_some() || (!me.torp_boat() && solo_lighting) {
-                continue;
-            }
-            let col = self.teams[&team].flanks.as_ref().filter(|_| columns_on(team)).and_then(|f| f.column(me.id))
-                .map(|(c, _)| c.with_margin(c.margin + b.sector_grow).widened(SPOT_COLUMN_WIDEN));
-            let cells = self.sector_cells(col, b.nav.bind().get_ship_clearance());
-            let my_hp = (me.hp_frac * me.hp_max).max(1.0);
-            let k_in = self.calib.k_in(me.class);
-            let shooters: Vec<(Vector2, f32, f32, f32, Fire)> = foes.iter()
-                .filter_map(|(s, e)| Some((s.at, s.weight, e.sensor_reach(), e.gun_range, fire_of(&self.curves, e, e, b.threats.get(&s.id))?))).collect();
-            for (s, e) in foes.iter().filter(|(s, _)| !covered.contains(&s.id) && b.hunt_tried.get(&s.id).is_none_or(|&t| now - t > HUNT_TRIED_S)) {
-                let hi = (e.conceal - SPOT_INSET_M).max(0.0);
-                let dark = (me.conceal * snapshot::SPOT_SAFE).max(e.sensor_reach());
-                let lo = if dark >= hi { (hi - SPOT_BAND_OUT_M).max(0.0) } else { dark };
-                let lit = |q: Vector2| shooters.iter().any(|f| f.0.distance_to(q) <= (me.conceal * snapshot::SPOT_SAFE).max(f.2));
-                // Our column's cells between its threat radius and its detection with sight of it: dark first, then nearest.
-                let Some((seen, p)) = cells.iter().copied()
-                    .filter(|q| (lo..=hi.max(lo)).contains(&q.distance_to(s.at)) && vis.cell_of(*q).is_some_and(|k| vis.visible_idx(k, s.cell)))
-                    .map(|q| (lit(q), q))
-                    .min_by(|a, c| a.0.cmp(&c.0).then(a.1.distance_to(me.p2()).total_cmp(&c.1.distance_to(me.p2())))) else { continue };
-                let cost = if seen {
-                    shooters.iter().filter(|f| f.0.distance_to(p) <= f.3).map(|f| f.4.mean_at(f.0.distance_to(p)) * f.1).sum::<f32>() * k_in / my_hp
-                } else { 0.0 };
-                let others: f32 = spot.get(&s.id).map_or(0.0, |n| n.fire.iter().filter(|f| f.0 != me.id).map(|f| f.1).sum());
-                let keep = if b.spot_for == Some(s.id) { 1.0 + SPOT_KEEP_SHARE } else { 1.0 };
-                let score = others * keep - b.risk() * cost;
-                if score > 0.0 {
-                    cands.push(Cand { i, id: s.id, p, score });
+        if foes.iter().any(|(s, _)| !covered.contains(&s.id)) {
+            for &i in &mates {
+                let b = &self.bots[i];
+                let Some(me) = self.snap.get(b.ship_id) else { continue };
+                let solo_lighting = spot.iter().any(|(&id, n)| b.spot_for != Some(id) && n.lit_by.len() == 1 && n.lit_by[0] == me.id);
+                if b.plan.is_some_and(|p| p.posture == Posture::Disengage) || b.smoke_fight.is_some()
+                        || (!me.torp_boat() && solo_lighting) {
+                    continue;
+                }
+                let my = me.p2();
+                let col = self.teams[&team].flanks.as_ref().filter(|_| columns_on(team)).and_then(|f| f.column(me.id))
+                    .map(|(c, _)| c.with_margin(c.margin + b.sector_grow).widened(SPOT_COLUMN_WIDEN));
+                let clearance = b.nav.bind().get_ship_clearance();
+                let cells: Vec<(usize, Vector2)> = feats.lattice.iter().map(|&k| k as usize)
+                    .filter(|&k| vis.sdf_c[k] >= clearance)
+                    .map(|k| (k, vis.centres[k]))
+                    .filter(|&(_, p)| col.is_none_or(|c| c.contains(p))).collect();
+                let my_hp = (me.hp_frac * me.hp_max).max(1.0);
+                let k_in = self.calib.k_in(me.class);
+                let dark_r = me.conceal + (me.conceal * (snapshot::SPOT_SAFE - 1.0)).min(SPOT_MARGIN_MAX_M);
+                let busy = if me.class == HullClass::Dd { 0.0 } else {
+                    b.assign.target
+                        .filter(|&tid| en.live_ship(tid).is_some_and(|t| t.p2().distance_to(my) <= me.gun_range))
+                        .and_then(|tid| spot.get(&tid))
+                        .and_then(|n| n.fire.iter().find(|f| f.0 == me.id).map(|f| f.1))
+                        .unwrap_or(0.0)
+                };
+                let shooters: Vec<(Vector2, usize, f32, &ShipState, Fire)> = foes.iter()
+                    .filter_map(|(s, e)| Some((s.at, s.cell, s.weight, *e, fire_of(&self.curves, e, e, b.threats.get(&s.id))?))).collect();
+                let lit = |q: Vector2| shooters.iter().any(|f| {
+                    let r = dark_r.max(f.3.sensor_reach());
+                    f.0.distance_squared_to(q) <= r * r
+                });
+                let tried_ttl = if last_alive { HUNT_TRIED_SOLO_S } else { HUNT_TRIED_S };
+                for (s, e) in foes.iter().filter(|(s, _)| !covered.contains(&s.id) && b.chase.is_none_or(|c| c.0 == s.id)) {
+                    let hi = (e.conceal - SPOT_INSET_M).max(0.0);
+                    let others: f32 = spot.get(&s.id).map_or(0.0, |n| n.fire.iter().filter(|f| f.0 != me.id).map(|f| f.1).sum());
+                    let (trade_lo, _trade_r, ring) = b.trade_holds.get(&s.id).copied().unwrap_or((0.0, 0.0, 0.0));
+                    let no_brawl = !b.brawler && (ring > 0.0 || me.torp_boat() || !b.trade_holds.contains_key(&s.id));
+                    let dark_floor = dark_r.max(e.sensor_reach());
+                    let standoff_r = if !no_brawl {
+                        e.sensor_reach()
+                    } else if others > 0.0 && dark_floor <= hi {
+                        dark_floor
+                    } else if trade_lo > 0.0 {
+                        dark_r.min(trade_lo).max(e.sensor_reach())
+                    } else {
+                        dark_floor
+                    };
+                    let lo = if standoff_r >= hi { (hi - SPOT_BAND_OUT_M).max(0.0) } else { standoff_r };
+                    let arc_r = if no_brawl { standoff_r.min(hi) } else { 0.0 };
+                    let my_off = my - s.at;
+                    let d_me = my_off.length();
+                    let prev_off = (b.spot_for == Some(s.id) && b.spot_at.is_finite()).then(|| b.spot_at - s.at).filter(|v| v.length_squared() > 1.0);
+                    let lit_pen = if others > 0.0 || me.torp_boat() || trade_lo <= 0.0 || trade_lo >= dark_r { 20_000.0 } else { 2_500.0 };
+                    let sail_d = |q: Vector2| -> f32 {
+                        let dq = q.distance_to(s.at);
+                        let mut d = if arc_r > 0.0 && d_me < arc_r + 500.0 && d_me > 1.0 {
+                            let ang = my_off.angle_to(q - s.at).abs();
+                            (dq - d_me).max(0.0) + arc_r * ang
+                        } else {
+                            let seg = q - my;
+                            let len2 = seg.length_squared();
+                            let base = len2.sqrt();
+                            if arc_r > 0.0 && len2 > 1.0 {
+                                let t = ((s.at - my).dot(seg) / len2).clamp(0.0, 1.0);
+                                let closest = (my + seg * t).distance_to(s.at);
+                                base + (arc_r - closest).max(0.0) * 2.0
+                            } else {
+                                base
+                            }
+                        };
+                        if no_brawl && trade_lo > lo && trade_lo <= hi && dq < trade_lo {
+                            d += (trade_lo - dq) * 0.5;
+                        }
+                        if let Some(po) = prev_off {
+                            d += po.angle_to(q - s.at).abs() * SPOT_SIDE_HYST_M;
+                            if q.distance_to(b.spot_at) <= SPOT_HYST_R_M {
+                                d = (d - SPOT_HYST_BONUS_M).max(0.0);
+                            }
+                        }
+                        d
+                    };
+                    let pick_in = |pool: &[(usize, Vector2)], lo_m: f32| {
+                        let (lo2, hi2) = (lo_m * lo_m, hi.max(lo_m) * hi.max(lo_m));
+                        pool.iter().copied()
+                            .filter(|&(k, q)| {
+                                let d2 = q.distance_squared_to(s.at);
+                                d2 >= lo2 && d2 <= hi2 && vis.visible_idx(k, s.cell)
+                            })
+                            .map(|(_, q)| {
+                                let is_lit = lit(q);
+                                let sd = sail_d(q);
+                                (is_lit, sd + if is_lit { lit_pen } else { 0.0 }, sd, q)
+                            })
+                            .min_by(|a, c| a.1.total_cmp(&c.1))
+                            .map(|(is_lit, _, sd, q)| (is_lit, sd, q))
+                    };
+                    let pick = pick_in(&cells, lo)
+                        .or_else(|| (lo > 0.0).then(|| pick_in(&cells, (lo - SPOT_BAND_RELAX_M).max(0.0))).flatten())
+                        .or_else(|| (col.is_some() && (last_alive || others == 0.0)).then(|| {
+                            let all: Vec<(usize, Vector2)> = feats.lattice.iter().map(|&k| k as usize)
+                                .filter(|&k| vis.sdf_c[k] >= clearance).map(|k| (k, vis.centres[k])).collect();
+                            pick_in(&all, lo).or_else(|| (lo > 0.0).then(|| pick_in(&all, (lo - SPOT_BAND_RELAX_M).max(0.0))).flatten())
+                        }).flatten());
+                    let Some((seen, sail, p)) = pick else { continue };
+                    if b.hunt_tried.get(&s.id).is_some_and(|&(t, at)| now - t <= tried_ttl && p.distance_to(at) <= HUNT_RETRY_MOVE_M) {
+                        continue;
+                    }
+                    let cost = if seen {
+                        shooters.iter().map(|f| {
+                            let d = f.0.distance_to(p);
+                            let gun = if d <= f.3.gun_range { f.4.mean_at(d) * f.2 * k_in / my_hp } else { 0.0 };
+                            let torp = trade::torp_rate(f.3, me, d, my_hp) * 60.0 * f.2;
+                            gun + torp
+                        }).sum::<f32>()
+                    } else { 0.0 };
+                    let own_at = |at: Vector2| {
+                        let dp = at.distance_to(s.at);
+                        if dp > me.gun_range { return 0.0; }
+                        let hp = (e.hp_frac * e.hp_max).max(1.0);
+                        fire_of(&self.curves, me, e, b.gun.pairs.get(&s.id).map(|q| &q.keys))
+                            .map_or(0.0, |f| f.mean_at(dp) * self.calib.k_out(me.class, e.class) * s.weight / hp)
+                    };
+                    let own: f32 = if others == 0.0 && !s.seen {
+                        spot.get(&s.id).and_then(|n| n.fire.iter().find(|f| f.0 == me.id).map(|f| f.1)).unwrap_or_else(|| own_at(p))
+                    } else { 0.0 };
+                    let value = if others > 0.0 { others } else { own };
+                    let mut spot_dark = true;
+                    if others > 0.0 && s.seen && !me.torp_boat() && d_me <= me.gun_range
+                            && d_me >= arc_r - 500.0 && b.danger.threat < hive::REENGAGE_THREAT {
+                        let own_now = own_at(my);
+                        let my_k = vis.cell_of(my);
+                        let bloom = me.conceal.max(me.gun_range);
+                        let seen_firing = my_k.is_some_and(|k| shooters.iter().any(|f| {
+                            let d = f.0.distance_to(my);
+                            d <= f.3.sensor_reach() || d <= bloom && vis.visible_idx(k, f.1)
+                        }));
+                        let cost_lit = if seen_firing {
+                            shooters.iter().filter(|f| {
+                                let d = f.0.distance_to(my);
+                                d <= f.3.gun_range && my_k.is_none_or(|k| vis.visible_idx(k, f.1))
+                            }).map(|f| {
+                                let d = f.0.distance_to(my);
+                                f.4.mean_at(d) * f.2 * k_in / my_hp * aim_share(&self.snap, team, me, f.0, f.3.gun_range)
+                            }).sum::<f32>()
+                        } else { 0.0 };
+                        if own_now > b.risk() * cost_lit && cost_lit < b.danger.safe_x {
+                            spot_dark = false;
+                        }
+                    }
+                    let keep = if b.spot_for == Some(s.id) { 1.0 + SPOT_KEEP_SHARE } else { 1.0 };
+                    let busy_here = if b.assign.target == Some(s.id) { 0.0 } else { busy };
+                    let net = value * keep - busy_here - b.risk() * cost;
+                    let must_solo = last_alive && !s.seen && value > 0.0;
+                    if net > 0.0 || must_solo {
+                        let eff = if net > 0.0 { net } else { value.min(1e-3) };
+                        let eta = sail / me.max_speed.max(1.0);
+                        cands.push(Cand { i, id: s.id, p, score: eff / (1.0 + eta / 120.0), dark: spot_dark, standoff: arc_r });
+                    }
                 }
             }
         }
         cands.sort_by(|a, b| b.score.total_cmp(&a.score));
-        let mut out: HashMap<usize, (i64, Vector2)> = HashMap::new();
+        let mut out: HashMap<usize, (i64, Vector2, bool, f32)> = HashMap::new();
         for c in cands {
             if out.contains_key(&c.i) || covered.contains(&c.id) {
                 continue;
             }
-            out.insert(c.i, (c.id, c.p));
+            out.insert(c.i, (c.id, c.p, c.dark, c.standoff));
             covered.insert(c.id);
             for (s, e) in &foes {
                 if sees(c.p, s, e) {
@@ -2183,11 +2369,16 @@ impl World {
         for &i in &mates {
             let b = &mut self.bots[i];
             let c = out.get(&i).copied();
-            if let Some((id, _)) = c {
+            if let Some((id, _, dark, standoff)) = c {
                 contracts.insert(id, b.ship_id);
                 self.tel.count(if b.spot_for != Some(id) { "spot_contract_new" } else { "spot_contract_kept" });
+                if !dark {
+                    self.tel.count("kite_spot_gunboat");
+                } else if standoff > 0.0 {
+                    self.tel.count("kite_spot_dark");
+                }
             }
-            (b.spot_for, b.spot_at) = c.map_or((None, Vector2::INF), |(id, p)| (Some(id), p));
+            (b.spot_for, b.spot_at, b.spot_dark, b.spot_standoff) = c.map_or((None, Vector2::INF, true, 0.0), |(id, p, dark, st)| (Some(id), p, dark, st));
         }
         self.teams.get_mut(&team).unwrap().contracts = contracts;
         for _ in 0..unmatched {
@@ -2609,7 +2800,7 @@ impl World {
         let wp = Vector2::new(wp.x, wp.z);
         let to = if wp.distance_to(my) > 1.0 { wp } else { p.station };
         let route = b.kite.map_or_else(|| stance::bearing(my, to), |k| k.0);
-        let half = if b.kite.is_some() { KITE_TOL } else { stance::CONE };
+        let half = stance::CONE;
         let side_ref = tgt.map(|t| stance::bearing(my, t.p2()))
             .or_else(|| threats.iter().min_by(|a, b| a.at.distance_to(my).total_cmp(&b.at.distance_to(my))).map(|t| stance::bearing(my, t.at)));
         let (hdg, speed) = (me.heading(), me.speed());
@@ -3060,33 +3251,27 @@ impl World {
         (1..=(POKE_MAX_M / POKE_STEP_M) as i32).map(|j| r.rest + n * (j as f32 * POKE_STEP_M)).take_while(|&q| land(q).0 > 0.0).find(|&q| ok(q))
     }
 
-    /// v4's kite, recomputed every tick relative to us: away from the guns on us, the threat held KITE_ANGLE off the
-    /// stern on the quarter it already sits on; swung toward open water (a shot preferred) when land is ahead.
-    fn kite_now(&mut self, i: usize, now: f64) {
+    /// Kite destination away from threats, swung toward open water (a shot preferred) when land is ahead.
+    fn kite_now(&mut self, i: usize, _now: f64) {
         let b = &self.bots[i];
         let (Some(me), Some(true)) = (self.snap.get(b.ship_id).filter(|s| s.alive), b.plan.map(|p| p.kite)) else {
-            let b = &mut self.bots[i];
-            (b.kite, b.kite_side) = (None, 0.0);
+            self.bots[i].kite = None;
             return;
         };
-        let fired = now < b.fired_on_until;
-        if b.kite.is_some() && (self.frame + i as i64) % KITE_EVERY != 0 && fired == b.kite_fired {
+        if b.kite.is_some() && (self.frame + i as i64) % KITE_EVERY != 0 {
             return;
         }
         let my = me.p2();
         let (field, en) = (&self.teams[&b.team].field, &self.teams[&b.team].enemies);
         let near: Vec<&field::Source> = field.sources.iter().filter(|s| !s.ahead && !s.presumed)
-            .filter(|s| en.ship(s.id).is_some_and(|e| s.at.distance_to(my) <= e.gun_range * 1.05)).collect();
+            .filter(|s| en.ship(s.id).is_some_and(|e| s.at.distance_to(my) <= e.gun_range * 1.05)
+                || b.kite_bands.iter().any(|&(id, _, _)| id == s.id)).collect();
         let away: Vector2 = near.iter().map(|s| (my - s.at).normalized_or_zero()).sum();
         if away.length() < 1e-3 {
             self.bots[i].kite = None;
             return;
         }
-        let tb = stance::wrap(away.x.atan2(away.y) + std::f32::consts::PI);
-        let side = if b.kite_side != 0.0 { b.kite_side } else {
-            trained_beam(&b.gun_nodes, me.heading()).unwrap_or(if stance::wrap(tb - me.heading()) >= 0.0 { 1.0 } else { -1.0 })
-        };
-        let want = stance::wrap(tb - side * (std::f32::consts::PI - if fired { KITE_ANGLE_FIRED } else { KITE_ANGLE }));
+        let want = away.x.atan2(away.y);
         let reach = KITE_REACH_M.max(KITE_REACH_TURNS * me.turn_radius);
         let clearance = b.nav.bind().get_ship_clearance();
         let aim = b.assign.target.and_then(|t| en.ship(t)).map(|t| t.p2()).or_else(|| near.first().map(|s| s.at));
@@ -3100,21 +3285,72 @@ impl World {
             .map(|h| (h, my + Vector2::new(h.sin(), h.cos()) * reach)).filter(|&(_, p)| open(p) && (spread_on() || b.column.is_none_or(|c| c.contains(p))))
             .take(KITE_LEGS).collect();
         let pick = legs.iter().copied().find(|&(_, p)| shot(p)).or_else(|| legs.first().copied());
+        self.bots[i].kite = pick;
+    }
+
+    /// Throttle notch (0..=4) for an Engage kite station to hold desired trade distance instead of always running at
+    /// full speed. Returns None when not kiting an Engage band.
+    fn kite_throttle(&mut self, i: usize, me: &ShipState) -> Option<i32> {
+        let b = &self.bots[i];
+        if !b.plan.is_some_and(|p| p.posture == Posture::Engage && p.kite) || b.kite.is_none() || b.kite_bands.is_empty() {
+            return None;
+        }
+        let en = &self.teams.get(&b.team)?.enemies;
+        let my = me.p2();
+        let fwd = Vector2::new(me.heading().sin(), me.heading().cos());
+        let mut need_v = f32::NEG_INFINITY;
+        let mut any = false;
+        for &(id, desired, _hi) in &b.kite_bands {
+            let Some(e) = en.ship(id) else { continue };
+            let to_me = my - e.p2();
+            let d = to_me.length();
+            any = true;
+            if d < 1.0 {
+                need_v = f32::INFINITY;
+                break;
+            }
+            let u = to_me / d;
+            let cos_a = fwd.dot(u);
+            if cos_a <= KITE_TURN_COS {
+                need_v = f32::INFINITY;
+                break;
+            }
+            let v_close = Vector2::new(e.vel.x, e.vel.z).dot(u);
+            let v_want = (v_close + (desired - d) / KITE_HOLD_TAU_S) / cos_a;
+            need_v = need_v.max(v_want);
+        }
+        if !any {
+            return None;
+        }
         let b = &mut self.bots[i];
-        b.kite_side = side;
-        b.kite = pick;
-        b.kite_fired = fired;
+        let f = (need_v / me.max_speed.max(1.0)).clamp(0.0, 1.0) * 4.0;
+        let prev = b.kite_thr.clamp(0, 4);
+        let raw = f.round() as i32;
+        let mut thr = if raw > prev && f < prev as f32 + 0.5 + KITE_THR_HYST {
+            prev
+        } else if raw < prev && f > prev as f32 - 0.5 - KITE_THR_HYST {
+            prev
+        } else {
+            raw.clamp(0, 4)
+        };
+        let need_turn = b.stance.active && stance::wrap(b.stance.heading - me.heading()).abs() > 0.14;
+        if thr == 0 && need_turn && me.speed().abs() < 4.0 {
+            thr = 1;
+        }
+        b.kite_thr = thr;
+        Some(thr)
     }
 
     fn drive(&mut self, i: usize, dt: f32, now: f64) {
         self.kite_now(i, now);
         self.ram_now(i, now);
         let frame = self.frame;
-        let b = &mut self.bots[i];
-        let Some(me) = self.snap.get(b.ship_id).copied().filter(|s| s.alive) else {
-            b.cmd = Command::default();
+        let Some(me) = self.snap.get(self.bots[i].ship_id).copied().filter(|s| s.alive) else {
+            self.bots[i].cmd = Command::default();
             return;
         };
+        let kite_thr = self.kite_throttle(i, &me);
+        let b = &mut self.bots[i];
         let slot = i as i64;
         let mut nav = b.nav.bind_mut();
         nav.allow_ram = bounce_on(b.team);
@@ -3307,6 +3543,11 @@ impl World {
         if b.stance.active && b.stance.holding && !nav.torpedo_override_active && !bouncing && b.cmd.throttle > 0 {
             b.cmd.throttle = b.cmd.throttle.min((stance::HOLD_POWER * 4.0) as i32);
         }
+        if let Some(thr) = kite_thr {
+            if !nav.torpedo_override_active && !bouncing && nav.nav_state != NavState::Emergency && b.cmd.throttle > 0 {
+                b.cmd.throttle = b.cmd.throttle.min(thr);
+            }
+        }
         if let Some(r) = b.ram.filter(|_| !nav.torpedo_override_active) {
             let to = r.ram.coast - me.p2();
             let h = Hull { pos: me.p2(), vel: Vector2::new(me.vel.x, me.vel.z), heading: me.heading(), yaw: me.yaw_rate,
@@ -3341,8 +3582,7 @@ impl World {
         } else if let Some(d) = b.dodge.active(now) {
             let h = Hull { pos: me.p2(), vel: Vector2::new(me.vel.x, me.vel.z), heading: me.heading(), yaw: me.yaw_rate,
                 rudder: b.inputs.rudder, power: b.inputs.engine_power };
-            let lie = if b.stance.active { b.stance.heading } else { b.kite.map_or(me.heading(), |k| k.0) };
-            b.cmd.rudder = d.rudder(&h, &b.hull, lie, now);
+            b.cmd.rudder = d.rudder(&h, &b.hull, now);
             b.cmd.throttle = d.level;
             self.tel.count("dodge_frames");
         }
@@ -3423,8 +3663,8 @@ impl World {
         let (pick, cost0, cost) = dodge::plan(&c, &shells);
         drop(nav);
         let until = now + shells.iter().map(|(_, tr)| *tr as f64).fold(0.0, f64::max);
-        b.dodge.plan = pick.map(|(side, hold, level, kind)| dodge::Plan { side, turn_until: now + hold as f64, level, until, kind });
-        self.tel.count(pick.map_or("dodge_lie", |p| p.3));
+        b.dodge.plan = pick.map(|(side, hold, level, heading, kind)| dodge::Plan { side, turn_until: now + hold as f64, level, heading, until, kind });
+        self.tel.count(pick.map_or("dodge_lie", |p| p.4));
         for row in aspect_w.chunks_exact(dodge::ASPECTS) {
             self.tel.count(if row.iter().all(|&v| v == 1.0) { "dodge_shell_unmatched" } else { "dodge_shell_matched" });
         }

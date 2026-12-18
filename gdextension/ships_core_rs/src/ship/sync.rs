@@ -11,7 +11,7 @@ names!(
     artillery_controller, secondary_controller, torpedo_controller, aviation_controller,
     movement_controller, fire_manager, flood_manager, concealment, skills, stats, guns,
     sub_controllers, launchers, active, from_bytes, throttle_level, rudder_input, fparams,
-    rparams, dot_params, fires, floods, curr_buildup, lifetime, _hide, apply_net_transform;
+    rparams, dot_params, fires, floods, lifetime, _hide, apply_net_transform;
 );
 
 thread_local! {
@@ -121,10 +121,8 @@ fn dots_from_bytes(r: &mut Reader, n: &Names, mgr: &Gd<Object>, dot: &StringName
     sub_from_bytes(mgr, &n.rparams, n, b);
     let items = mgr.get(list).to_any_array();
     for i in 0..count.max(0) as usize {
-        let bu = r.f32() as f64;
         let lt = r.f32() as f64;
         if let Some(mut it) = element(&items, i) {
-            it.set(&n.curr_buildup, &bu.to_variant());
             it.set(&n.lifetime, &lt.to_variant());
         }
     }

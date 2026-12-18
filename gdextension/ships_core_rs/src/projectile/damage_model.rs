@@ -19,7 +19,7 @@ struct Ammo {
     overmatch: f32,
     is_he: bool,
     damage: f32,
-    fire_buildup: f32,
+    fire_chance: f32,
     caliber: f32,
     auto_bounce: f32,
 }
@@ -43,7 +43,7 @@ struct Hull {
     /// Baked chunks by aspect bucket * n_descent + descent bucket.
     chunks: Arc<EvChunks>,
     max_hp: f32,
-    max_buildup: f32,
+    fire_resistance: f32,
     fire_dps: f32,
     /// Seconds a fire burns before damage control: BotGunnery.fire_burn_s.
     fire_burn_s: f32,
@@ -330,7 +330,7 @@ impl DamageModel {
         let mut ap_ev = value[0];
         let ap_pure_dps = value[0] * s.rate;
         let fires_per_s = s.ammo[1].as_ref().map_or(0.0, |a| {
-            let chance = if h.max_buildup > 0.0 { (a.fire_buildup / h.max_buildup).clamp(0.0, 1.0) } else { 0.0 };
+            let chance = (a.fire_chance * (1.0 - h.fire_resistance.clamp(0.0, 1.0))).clamp(0.0, 1.0);
             // A salvo's shells at one aim point build up one zone, which lights once: one fire a salvo at most.
             (chance * landed_he * s.salvo).min(1.0) * s.rate / s.salvo
         });
@@ -371,7 +371,7 @@ impl DamageModel {
     }
 
     /// `curve`: per `step` metres from `step`, [desc0, pen0, desc1, pen1, half_h, half_v]
-    /// (NaN for a missing ammo). `ammo`: [overmatch, is_he, damage, fire_buildup, caliber, auto_bounce] x 2,
+    /// (NaN for a missing ammo). `ammo`: [overmatch, is_he, damage, fire_chance, caliber, auto_bounce] x 2,
     /// damage <= 0 where the slot is empty. `rate`: shells per second.
     #[func]
     fn set_shooter(&mut self, id: i64, step: f32, curve: PackedFloat32Array, rate: f32, sigma: f32, guarantee: f32,
@@ -379,7 +379,7 @@ impl DamageModel {
         let a = ammo.as_slice();
         let slot = |k: usize| -> Option<Ammo> {
             let b = &a.get(6 * k..6 * k + 6)?;
-            (b[2] > 0.0).then(|| Ammo { overmatch: b[0], is_he: b[1] != 0.0, damage: b[2], fire_buildup: b[3], caliber: b[4],
+            (b[2] > 0.0).then(|| Ammo { overmatch: b[0], is_he: b[1] != 0.0, damage: b[2], fire_chance: b[3], caliber: b[4],
                 auto_bounce: b[5] })
         };
         self.grids.retain(|k, _| k.0 != id);
@@ -406,7 +406,7 @@ impl DamageModel {
 
     /// `ev`: the hull table's "ev" dictionary, bucket id -> chunk. `key` names the table's content; empty for none.
     #[func]
-    fn set_hull(&mut self, id: i64, ev: VarDictionary, max_hp: f32, max_buildup: f32, fire_dps: f32, fire_burn_s: f32, fire_zones: f32,
+    fn set_hull(&mut self, id: i64, ev: VarDictionary, max_hp: f32, fire_resistance: f32, fire_dps: f32, fire_burn_s: f32, fire_zones: f32,
         lead: PackedFloat32Array, mass: f32, key: GString) {
         let key = key.to_string();
         let chunks = match self.tables.get(&key) {
@@ -422,7 +422,7 @@ impl DamageModel {
         self.grids.retain(|k, _| k.1 != id);
         let repair = self.hulls.get(&id).map_or(DEFAULT_REPAIR, |h| h.repair);
         let pools = self.hulls.get(&id).map_or(Vec::new(), |h| h.pools.clone());
-        self.hulls.insert(id, Hull { chunks, max_hp, max_buildup, fire_dps, fire_burn_s, fire_zones, repair, lead: lead.to_vec(), mass, pools });
+        self.hulls.insert(id, Hull { chunks, max_hp, fire_resistance, fire_dps, fire_burn_s, fire_zones, repair, lead: lead.to_vec(), mass, pools });
     }
 
     /// Repairable shares of light, medium and heavy damage on hull `id` (HpParams).

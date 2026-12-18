@@ -6,7 +6,7 @@ extends Skill
 ## and all secondary sub-controllers.
 
 const PEN_MOD:  float = 1.30   # +30% HE penetration
-const FIRE_MOD: float = 0.60   # -40% HE fire buildup
+const FIRE_MOD: float = 0.60   # -40% HE fire chance
 
 func _init() -> void:
 	skill_id = "ifhe"
@@ -16,7 +16,7 @@ func _init() -> void:
 	flavor_text = "Improved fuze and cap design penetrates thinner deck armor at the cost of fire risk."
 	tooltip_stats = [
 		{"stat": "HE Penetration",   "value": fmt_mult_pct(PEN_MOD),  "positive": true},
-		{"stat": "HE Fire Buildup",  "value": fmt_mult_pct(FIRE_MOD), "positive": false},
+		{"stat": "HE Fire Chance",   "value": fmt_mult_pct(FIRE_MOD), "positive": false},
 	]
 
 func _a(ship: Ship) -> void:
@@ -26,7 +26,7 @@ func _a(ship: Ship) -> void:
 			continue
 		if shell.type == ShellParams.ShellType.HE:
 			shell.overmatch 	= ceil(shell.overmatch * PEN_MOD)
-			shell.fire_buildup	*= FIRE_MOD
+			shell.fire_chance	*= FIRE_MOD
 
 	for sec: SecSubController in ship.secondary_controller.sub_controllers:
 		var params := sec.params.dynamic_mod as GunParams
@@ -35,4 +35,4 @@ func _a(ship: Ship) -> void:
 				continue
 			if shell.type == ShellParams.ShellType.HE:
 				shell.overmatch 	= ceil(shell.overmatch * PEN_MOD)
-				shell.fire_buildup	*= FIRE_MOD
+				shell.fire_chance	*= FIRE_MOD

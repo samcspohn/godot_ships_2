@@ -176,7 +176,7 @@ impl ProjectileManager {
         sync_time_rpc.set("rpc_mode", RpcMode::AUTHORITY);
         sync_time_rpc.set("transfer_mode", TransferMode::UNRELIABLE_ORDERED);
         sync_time_rpc.set("call_local", false);
-        sync_time_rpc.set("channel", 0);
+        sync_time_rpc.set("channel", 6);
         self.base_mut().rpc_config("sync_time", &sync_time_rpc.to_variant());
 
         self.projectiles = Self::single_nil_slot_array();
@@ -230,27 +230,26 @@ shell_grid_cells={}",
     }
 
     fn process_inner(&mut self, delta: f64) {
+        if self.time_synced {
+            const MAX_EXTRAP_S: f64 = 0.5;
+            const DRIFT_GAIN: f64 = 2.0;
+            const MIN_RATE: f64 = 0.85;
+            const MAX_RATE: f64 = 1.25;
+
+            self.time_since_sync = (self.time_since_sync + delta).min(MAX_EXTRAP_S);
+            let est_server_time = self.current_time + self.time_since_sync;
+            let err = est_server_time - self.client_time;
+            let rate = if self.time_since_sync >= MAX_EXTRAP_S && err <= 0.0 {
+                0.0
+            } else {
+                (1.0 + err * DRIFT_GAIN).clamp(MIN_RATE, MAX_RATE)
+            };
+            self.client_time += delta * rate;
+        }
         if self.camera.is_none() {
             return;
         }
-        let physics_fps = ProjectSettings::singleton()
-            .get_setting("physics/common/physics_ticks_per_second")
-            .to_i32();
-
-        // Update shell positions in GPU renderer and trail particles
         self.process_trails_only_impl(self.client_time);
-
-        // Predict current_time for the next physics step to reduce perceived latency.
-        let predicted_time = self.current_time + 1.0 / physics_fps as f64;
-        if self.client_time > predicted_time {
-            self.client_time += (delta / (1.0 + self.client_time - self.current_time).powf(2.0))
-                .min(self.client_time - self.current_time);
-        } else if self.client_time < predicted_time {
-            // Increment client_time faster as the difference increases, to catch up to
-            // current_time, avoiding long delays.
-            self.client_time += (delta * (1.0 + self.current_time - self.client_time).powf(2.0))
-                .min(predicted_time - self.client_time);
-        }
     }
 
     pub(crate) fn process_trails_only_impl(&mut self, current_time: f64) {
@@ -281,6 +280,17 @@ shell_grid_cells={}",
                 continue;
             };
             let t = (current_time - start_time) * self.shell_time_multiplier;
+            if t < 0.0 {
+                if let Some(gpu) = self.gpu_renderer.as_mut() {
+                    if frame_count >= 0 {
+                        gpu.call(
+                            "update_shell_position",
+                            &[frame_count.to_variant(), start_position.to_variant(), false.to_variant()],
+                        );
+                    }
+                }
+                continue;
+            }
 
             // Calculate position for rendering and trail emission using the native
             // ProjectilePhysicsWithDragV2 static method directly.
@@ -296,7 +306,10 @@ shell_grid_cells={}",
             let gpu_id = frame_count; // GPU slot ID stored in frame_count
             if let Some(gpu) = self.gpu_renderer.as_mut() {
                 if gpu_id >= 0 {
-                    gpu.call("update_shell_position", &[gpu_id.to_variant(), new_position.to_variant()]);
+                    gpu.call(
+                        "update_shell_position",
+                        &[gpu_id.to_variant(), new_position.to_variant(), true.to_variant()],
+                    );
                 }
             }
 
@@ -351,7 +364,13 @@ shell_grid_cells={}",
     }
 
     pub(crate) fn sync_time_impl(&mut self, server_time: f64) {
+        let snap = !self.time_synced || (server_time - self.client_time).abs() > 0.5;
         self.current_time = server_time;
+        self.time_since_sync = 0.0;
+        if snap {
+            self.client_time = server_time;
+            self.time_synced = true;
+        }
     }
 
     pub(crate) fn clear_all_impl(&mut self) {
@@ -386,6 +405,8 @@ shell_grid_cells={}",
         self.next_id = 0;
         self.bullet_id = 0;
         self.next_shell_uid = 1;
+        self.time_since_sync = 0.0;
+        self.time_synced = false;
 
         // Clear shell landing grid
         self.shell_landings.clear();

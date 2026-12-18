@@ -121,12 +121,12 @@ static func salvo_fire_share(shells: int, landed: float, chance: float) -> float
 
 static func raw_fire_chance(shell: ShellParams, target: Ship) -> float:
 	var fm = target.fire_manager
-	if shell.fire_buildup <= 0.0 or fm == null or fm.rparams == null:
+	if shell.fire_chance <= 0.0 or fm == null or fm.rparams == null:
 		return 0.0
 	var rp := fm.rparams.p() as ResistanceParams
-	if rp == null or rp.max_buildup <= 0.0:
+	if rp == null:
 		return 0.0
-	return clampf(shell.fire_buildup / rp.max_buildup, 0.0, 1.0)
+	return clampf(shell.fire_chance * (1.0 - clampf(rp.resistance, 0.0, 1.0)), 0.0, 1.0)
 
 
 ## live_payouts with every pool full, for the baked expected-damage summary.

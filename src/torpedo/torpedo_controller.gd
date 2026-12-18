@@ -92,7 +92,7 @@ func _build_tooltip_text() -> String:
 		"Torpedo:",
 		"  Damage: %d" % int(tp.damage),
 		"  Speed: %.0f kt (%.1f m/s)" % [tp.speed_knts, tp.speed],
-		"  Flood buildup: %.0f" % tp.flood_buildup,
+		"  Flood chance: %.0f%%" % (tp.flood_chance * 100.0),
 		"  Detection range: %.0f m" % tp.detection_range,
 		"  Arming distance: %.0f m" % tp.arming_distance,
 	]

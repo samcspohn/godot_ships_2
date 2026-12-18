@@ -15,7 +15,7 @@ func _init() -> void:
 	allowed_classes = [Ship.ShipClass.BB]
 	flavor_text = "Incendiary rounds sacrifice punch for pyromania."
 	tooltip_stats = [
-		{"stat": "Secondary Fire Buildup", "value": fmt_mult_pct(FIRE_MOD),   "positive": true},
+		{"stat": "Secondary Fire Chance", "value": fmt_mult_pct(FIRE_MOD),   "positive": true},
 		{"stat": "Secondary Damage",       "value": fmt_mult_pct(DAMAGE_MOD), "positive": false},
 	]
 
@@ -23,8 +23,8 @@ func _a(ship: Ship) -> void:
 	for sec: SecSubController in ship.secondary_controller.sub_controllers:
 		var params := sec.params.dynamic_mod as GunParams
 		if params.shell1 != null:
-			params.shell1.fire_buildup *= FIRE_MOD
+			params.shell1.fire_chance *= FIRE_MOD
 			params.shell1.damage       *= DAMAGE_MOD
 		if params.shell2 != null:
-			params.shell2.fire_buildup *= FIRE_MOD
+			params.shell2.fire_chance *= FIRE_MOD
 			params.shell2.damage       *= DAMAGE_MOD

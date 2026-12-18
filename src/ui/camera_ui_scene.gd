@@ -20,9 +20,7 @@ var player_controller: PlayerController
 @export var valid_can_fire_color_mod: float = 1.0
 @export var valid_cannot_fire_color_mod: float = 0.7
 @export var invalid_cannot_fire_color_mod: float = 0.4
-@export var fire_buildup_color: Color = Color(0.65, 0.32, 0.08)
 @export var fire_burning_color: Color = Color(1.0, 0.55, 0.05)
-@export var flood_buildup_color: Color = Color(0.08, 0.22, 0.5)
 @export var flood_active_color: Color = Color(0.1, 0.55, 1.0)
 
 # Properties that BattleCamera sets directly - these need to match the interface
@@ -1821,17 +1819,6 @@ func update_fire_bars():
 			fill.bg_color = fire_burning_color
 			label.text = "%.0f" % (fire.lifetime * fire._params.dur)
 			label.visible = true
-		elif fire.curr_buildup > 0.0:
-			bar.modulate.a = 1.0
-			var max_buildup: float = fire._rparams.max_buildup
-			var buildup_frac: float = clamp(fire.curr_buildup / max_buildup, 0.0, 1.0)
-			bar.value = buildup_frac
-			fill.bg_color = fire_buildup_color
-			if Input.is_key_pressed(KEY_ALT):
-				label.text = "%.0f%%" % (buildup_frac * 100.0)
-				label.visible = true
-			else:
-				label.visible = false
 		else:
 			bar.modulate.a = 0.0
 
@@ -1872,17 +1859,6 @@ func update_flood_bars():
 			fill.bg_color = flood_active_color
 			label.text = "%.0f" % (flood.lifetime * flood._params.dur)
 			label.visible = true
-		elif flood.curr_buildup > 0.0:
-			bar.modulate.a = 1.0
-			var max_buildup: float = flood._rparams.max_buildup
-			var buildup_frac: float = clamp(flood.curr_buildup / max_buildup, 0.0, 1.0)
-			bar.value = buildup_frac
-			fill.bg_color = flood_buildup_color
-			if Input.is_key_pressed(KEY_ALT):
-				label.text = "%.0f%%" % (buildup_frac * 100.0)
-				label.visible = true
-			else:
-				label.visible = false
 		else:
 			bar.modulate.a = 0.0
 

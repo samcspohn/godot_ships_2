@@ -139,6 +139,7 @@ impl ProjectileManager {
         if let Some(gpu) = self.gpu_renderer.as_mut() {
             let drag = shell.get("drag").to_f64();
             let size = shell.get("size").to_f64();
+            let visible = self.client_time >= t;
             gpu_id = gpu
                 .call(
                     "fire_shell",
@@ -149,6 +150,7 @@ impl ProjectileManager {
                         size.to_variant(),
                         shell_type.to_variant(),
                         shell_color.to_variant(),
+                        visible.to_variant(),
                     ],
                 )
                 .to_i32();
@@ -445,8 +447,8 @@ impl ProjectileManager {
             return;
         };
 
-        let fire_buildup = params.get("fire_buildup").to_f64();
-        if fire_buildup <= 0.0 {
+        let fire_chance = params.get("fire_chance").to_f64();
+        if fire_chance <= 0.0 {
             return;
         }
 
@@ -456,7 +458,7 @@ impl ProjectileManager {
             return;
         };
         let fire_manager_var = ship.get("fire_manager");
-        let Ok(fire_manager) = fire_manager_var.try_to::<Gd<Object>>() else {
+        let Ok(mut fire_manager) = fire_manager_var.try_to::<Gd<Object>>() else {
             return;
         };
 
@@ -478,9 +480,9 @@ impl ProjectileManager {
             }
         }
 
-        if let Some(mut closest_fire) = closest_fire {
+        if let Some(closest_fire) = closest_fire {
             let owner = projectile.bind().owner.clone();
-            closest_fire.call("_apply_build_up", &[fire_buildup.to_variant(), owner.to_variant()]);
+            fire_manager.call("apply_hit", &[closest_fire.to_variant(), fire_chance.to_variant(), owner.to_variant()]);
         }
     }
 

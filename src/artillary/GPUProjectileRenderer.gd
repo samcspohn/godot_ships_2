@@ -132,7 +132,7 @@ func _process(_delta: float):
 ## Fire a new shell and return its ID
 ## Returns -1 if no slots available
 func fire_shell(start_position: Vector3, _launch_velocity: Vector3, _drag: float,
-				shell_size: float, shell_type: int, color: Color) -> int:
+				shell_size: float, shell_type: int, color: Color, visible: bool = true) -> int:
 	if not is_ready:
 		push_warning("GPUProjectileRenderer: fire_shell called before ready!")
 		return -1
@@ -142,8 +142,7 @@ func fire_shell(start_position: Vector3, _launch_velocity: Vector3, _drag: float
 		push_warning("GPUProjectileRenderer: No available shell slots!")
 		return -1
 
-	# Write initial position to position texture (active = 1.0)
-	shell_position_image.set_pixel(0, slot, Color(start_position.x, start_position.y, start_position.z, 1.0))
+	shell_position_image.set_pixel(0, slot, Color(start_position.x, start_position.y, start_position.z, 1.0 if visible else 0.0))
 
 	# Write shell visual data to data texture
 	# Pixel 0: color.rgba
@@ -160,15 +159,14 @@ func fire_shell(start_position: Vector3, _launch_velocity: Vector3, _drag: float
 	return slot
 
 ## Update the position of a shell (called every frame by projectile_manager)
-func update_shell_position(id: int, position: Vector3):
+func update_shell_position(id: int, position: Vector3, visible: bool = true):
 	if id < 0 or id >= MAX_SHELLS:
 		return
 
 	if not shell_slots[id]:
 		return  # Shell not active
 
-	# Update position in position texture (keep active = 1.0)
-	shell_position_image.set_pixel(0, id, Color(position.x, position.y, position.z, 1.0))
+	shell_position_image.set_pixel(0, id, Color(position.x, position.y, position.z, 1.0 if visible else 0.0))
 
 	# Mark position texture as dirty
 	position_texture_dirty = true

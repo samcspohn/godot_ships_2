@@ -75,7 +75,7 @@ damage = 2000.0
 size = 1.6
 caliber = 127.0
 mass = 20.3
-fire_buildup = 14.0
+fire_chance = 0.14
 type = 0
 overmatch = 21
 metadata/_custom_type_script = "uid://d0r4vucnli08f"
@@ -95,7 +95,7 @@ metadata/_custom_type_script = "uid://f5a1lbtgbbk7"
 script = ExtResource("14_56jcx")
 speed_knts = 52.0
 damage = 20000.0
-flood_buildup = 190.0
+flood_chance = 1.9
 arming_distance = 200.0
 metadata/_custom_type_script = "uid://ckumdqdogqvlk"
 
@@ -138,13 +138,13 @@ metadata/_custom_type_script = "uid://drnfyeps8j1r0"
 
 [sub_resource type="Resource" id="Resource_s4v2q"]
 script = ExtResource("9_cvobt")
-max_buildup = 200.0
+resistance = 0.5
 buildup_reduction_rate = 0.02
 metadata/_custom_type_script = "uid://kgwonrqfsvxk"
 
 [sub_resource type="Resource" id="Resource_y7d2n"]
 script = ExtResource("9_cvobt")
-max_buildup = 200.0
+resistance = 0.5
 metadata/_custom_type_script = "uid://kgwonrqfsvxk"
 
 [sub_resource type="Resource" id="Resource_7j2mj"]

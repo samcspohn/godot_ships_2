@@ -77,6 +77,8 @@ pub struct ProjectileManager {
     pub(crate) shell_time_multiplier: f64,
     pub(crate) current_time: f64,
     pub(crate) client_time: f64,
+    pub(crate) time_since_sync: f64,
+    pub(crate) time_synced: bool,
 
     #[var(get = get_next_id, set = set_next_id)]
     pub(crate) next_id: i32,
@@ -141,6 +143,8 @@ impl INode for ProjectileManager {
             shell_time_multiplier: 2.0,
             current_time: 0.0,
             client_time: 0.0,
+            time_since_sync: 0.0,
+            time_synced: false,
             next_id: 0,
             projectiles: VarArray::new(),
             ids_reuse: VarArray::new(),
@@ -200,6 +204,10 @@ impl ProjectileManager {
     #[func]
     pub(crate) fn get_current_time(&self) -> f64 {
         self.current_time
+    }
+    #[func]
+    pub(crate) fn get_client_time(&self) -> f64 {
+        self.client_time
     }
     #[func]
     pub(crate) fn get_next_id(&self) -> i32 {

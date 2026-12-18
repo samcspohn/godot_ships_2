@@ -66,7 +66,7 @@ damage = 23000.0
 size = 6.4
 caliber = 800.0
 mass = 4800.0
-fire_buildup = 85.0
+fire_chance = 0.85
 type = 0
 overmatch = 200
 metadata/_custom_type_script = "uid://d0r4vucnli08f"
@@ -102,7 +102,7 @@ damage = 3060.0
 size = 2.16
 caliber = 240.0
 mass = 170.0
-fire_buildup = 16.0
+fire_chance = 0.16
 fuze_delay = 0.001
 type = 0
 overmatch = 60
@@ -149,7 +149,7 @@ damage = 1500.0
 size = 1.6
 caliber = 128.0
 mass = 30.0
-fire_buildup = 6.0
+fire_chance = 0.06
 fuze_delay = 0.001
 type = 0
 overmatch = 32
@@ -206,7 +206,7 @@ metadata/_custom_type_script = "uid://byu8jc1u74qlu"
 
 [sub_resource type="Resource" id="Resource_t0c1y"]
 script = ExtResource("18_kgkxf")
-max_buildup = 400.0
+resistance = 0.75
 metadata/_custom_type_script = "uid://kgwonrqfsvxk"
 
 [sub_resource type="Resource" id="Resource_nqm6r"]
@@ -217,7 +217,7 @@ metadata/_custom_type_script = "uid://byu8jc1u74qlu"
 
 [sub_resource type="Resource" id="Resource_h205a"]
 script = ExtResource("18_kgkxf")
-max_buildup = 300.0
+resistance = 0.6667
 metadata/_custom_type_script = "uid://kgwonrqfsvxk"
 
 [sub_resource type="ConvexPolygonShape3D" id="ConvexPolygonShape3D_bwbcp"]

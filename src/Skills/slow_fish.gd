@@ -6,7 +6,7 @@ extends Skill
 
 const speed_mod      = 0.90   # -10% torpedo speed
 const damage_mod     = 1.15   # +15% torpedo damage
-const flood_mod      = 1.20   # +20% flood buildup
+const flood_mod      = 1.20   # +20% flood chance
 const detection_mod  = 1.15   # +15% torpedo detection range (enemies see them sooner)
 
 func _init():
@@ -18,7 +18,7 @@ func _init():
 	flavor_text = "Bigger warheads, longer fuses. They take their time getting there."
 	tooltip_stats = [
 		{"stat": "Torpedo Damage", "value": fmt_mult_pct(damage_mod), "positive": true},
-		{"stat": "Flood Buildup", "value": fmt_mult_pct(flood_mod), "positive": true},
+		{"stat": "Flood Chance", "value": fmt_mult_pct(flood_mod), "positive": true},
 		{"stat": "Torpedo Speed", "value": fmt_mult_pct(speed_mod), "positive": false},
 		{"stat": "Torpedo Detection Range", "value": fmt_mult_pct(detection_mod), "positive": false},
 	]
@@ -31,5 +31,5 @@ func _a(ship: Ship) -> void:
 		return
 	tl.torpedo_params.speed_knts      *= speed_mod
 	tl.torpedo_params.damage          *= damage_mod
-	tl.torpedo_params.flood_buildup   *= flood_mod
+	tl.torpedo_params.flood_chance    *= flood_mod
 	tl.torpedo_params.detection_range *= detection_mod

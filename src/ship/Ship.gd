@@ -721,7 +721,6 @@ func sync_player_data() -> PackedByteArray:
 	writer.put_var(fire_manager.rparams.to_bytes())
 
 	for f: Fire in fire_manager.fires:
-		writer.put_float(f.curr_buildup)
 		writer.put_float(f.lifetime)
 
 	# Flood buildup / lifetime for the owning player's HUD
@@ -729,7 +728,6 @@ func sync_player_data() -> PackedByteArray:
 	writer.put_var(flood_manager.dot_params.to_bytes())
 	writer.put_var(flood_manager.rparams.to_bytes())
 	for f: Flood in flood_manager.floods:
-		writer.put_float(f.curr_buildup)
 		writer.put_float(f.lifetime)
 
 	# Artillery data
@@ -807,10 +805,8 @@ func sync_player(b: PackedByteArray):
 	fire_manager.rparams.from_bytes(reader.get_var())
 
 	for i in fire_count:
-		var bu: float = reader.get_float()
 		var lt: float = reader.get_float()
 		if i < fire_manager.fires.size():
-			fire_manager.fires[i].curr_buildup = bu
 			fire_manager.fires[i].lifetime = lt
 
 	# Flood buildup / lifetime for the owning player's HUD
@@ -818,10 +814,8 @@ func sync_player(b: PackedByteArray):
 	flood_manager.dot_params.from_bytes(reader.get_var())
 	flood_manager.rparams.from_bytes(reader.get_var())
 	for i in flood_count:
-		var bu: float = reader.get_float()
 		var lt: float = reader.get_float()
 		if i < flood_manager.floods.size():
-			flood_manager.floods[i].curr_buildup = bu
 			flood_manager.floods[i].lifetime = lt
 
 	# Artillery data

@@ -207,7 +207,7 @@ func _setup_torpedo_indicators() -> void:
 	_torpedo_indicators = indicators
 
 func _process(_delta: float) -> void:
-	var current_time = ProjectileManager.get_current_time()
+	var current_time = ProjectileManager.get_client_time()
 
 	if camera == null:
 		return
@@ -623,20 +623,17 @@ func track_torpedo_damage_dealt(owner_ship: Ship, damage: float, position: Vecto
 		})
 
 func apply_flood_damage(torpedo: TorpedoData, ship: Ship, hit_position: Vector3) -> void:
-	"""Apply flooding buildup to the ship when hit by a torpedo"""
 	if torpedo == null or ship == null:
 		return
 
-	var flood_buildup: float = torpedo.params.flood_buildup
-	if flood_buildup <= 0:
+	var flood_chance: float = torpedo.params.flood_chance
+	if flood_chance <= 0.0:
 		return
 
-	# Get flood manager from ship
 	var flood_manager = ship.flood_manager
 	if flood_manager == null:
 		return
 
-	# Find closest flood point
 	var floods = flood_manager.floods
 	var closest_flood: Flood = null
 	var closest_flood_dist: float = 1e9
@@ -651,4 +648,4 @@ func apply_flood_damage(torpedo: TorpedoData, ship: Ship, hit_position: Vector3)
 			closest_flood = f
 
 	if closest_flood != null:
-		closest_flood._apply_build_up(flood_buildup, torpedo.owner)
+		flood_manager.apply_hit(closest_flood, flood_chance, torpedo.owner)

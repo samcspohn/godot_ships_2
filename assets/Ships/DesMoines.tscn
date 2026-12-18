@@ -64,7 +64,7 @@ damage = 2800.0
 size = 2.0
 caliber = 203.0
 mass = 118.0
-fire_buildup = 18.0
+fire_chance = 0.18
 fuze_delay = 0.001
 type = 0
 auto_bounce = 1.5708
@@ -94,13 +94,13 @@ rudder_response_time = 5.0
 
 [sub_resource type="Resource" id="Resource_d0r0t"]
 script = ExtResource("10_rqfqd")
-max_buildup = 200.0
+resistance = 0.5
 buildup_reduction_rate = 0.02
 metadata/_custom_type_script = "uid://kgwonrqfsvxk"
 
 [sub_resource type="Resource" id="Resource_pgbjw"]
 script = ExtResource("10_rqfqd")
-max_buildup = 200.0
+resistance = 0.5
 metadata/_custom_type_script = "uid://kgwonrqfsvxk"
 
 [sub_resource type="ConvexPolygonShape3D" id="ConvexPolygonShape3D_vp8fe"]

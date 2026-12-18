@@ -70,7 +70,7 @@ damage = 1800.0
 size = 1.68
 caliber = 130.0
 mass = 33.0
-fire_buildup = 8.0
+fire_chance = 0.08
 fuze_delay = 0.01
 type = 0
 overmatch = 21
@@ -91,7 +91,7 @@ metadata/_custom_type_script = "uid://f5a1lbtgbbk7"
 script = ExtResource("12_4gday")
 speed_knts = 60.0
 damage = 14400.0
-flood_buildup = 140.0
+flood_chance = 1.4
 metadata/_custom_type_script = "uid://ckumdqdogqvlk"
 
 [sub_resource type="Resource" id="Resource_fgdfs"]
@@ -115,12 +115,11 @@ metadata/_custom_type_script = "uid://bucnglt43enq8"
 
 [sub_resource type="Resource" id="Resource_ntir3"]
 script = ExtResource("21_kiadh")
-max_buildup = 200.0
 metadata/_custom_type_script = "uid://kgwonrqfsvxk"
 
 [sub_resource type="Resource" id="Resource_8v22s"]
 script = ExtResource("21_kiadh")
-max_buildup = 200.0
+resistance = 0.56
 metadata/_custom_type_script = "uid://kgwonrqfsvxk"
 
 [sub_resource type="ConvexPolygonShape3D" id="ConvexPolygonShape3D_bjp1g"]
@@ -136,7 +135,7 @@ script = ExtResource("26_qac1o")
 min_angle = 3.4818271629690702
 max_angle = 5.856732865638026
 
-[node name="ship" unique_id=2077206010 instance=ExtResource("1_n88ha")]
+[node name="ship2" unique_id=2077206010 instance=ExtResource("1_n88ha")]
 collision_layer = 4
 collision_mask = 5
 contact_monitor = true
