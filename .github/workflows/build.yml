@@ -44,6 +44,9 @@ jobs:
       - name: Build Rust extension
         run: make native
 
+      - name: Build particle-system extension
+        run: make -C addons/Godot-Unified-Particle-System linux
+
       - name: Import and export
         run: |
           mkdir -p build/linux
